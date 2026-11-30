@@ -23,12 +23,15 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from urllib.parse import urlsplit
 
 from pypdf import PdfReader
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject, PdfObject
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NameObject, PdfObject, StreamObject, read_object
 
 
 logger = logging.getLogger(__name__)
@@ -186,6 +189,7 @@ def validate_upload_file(
     allowed_extensions: Iterable[str],
     run_malware_scan: bool = True,
     malware_scan_mode: Optional[str] = None,
+    repair_pdf_xref: bool = False,
 ) -> UploadSecurityVerdict:
     """
     Validate a saved quarantine file before it is promoted to clean storage.
@@ -215,6 +219,12 @@ def validate_upload_file(
 
     detected_type = normalized_extension.lstrip(".")
     if normalized_extension == ".pdf":
+        # Repair is opt-in for the private quarantine ingestion paths only.
+        # Never normalize a caller's file when scanning has been disabled.
+        if repair_pdf_xref and run_malware_scan:
+            repaired = _repair_shifted_pdf_xref(source)
+            if repaired is not None:
+                return repaired
         _assert_safe_pdf(source)
         detected_type = "pdf"
     elif normalized_extension == ".docx":
@@ -563,6 +573,262 @@ def _assert_safe_pdf(path: Path) -> None:
         raise
     except Exception as exc:
         raise UploadSecurityError("PDF could not be safely parsed.") from exc
+
+
+# Compatibility is intentionally restricted to a single known scanner defect:
+# a classic, contiguous xref subsection starts at 1 instead of 0 even though
+# its first row is the canonical free object 0. No object/stream is rewritten.
+_PDF_REPAIR_MAX_BYTES = 100 * 1024 * 1024
+_PDF_REPAIR_MAX_OBJECTS = 4096
+_PDF_REPAIR_TAIL_BYTES = 128 * 1024
+_PDF_REPAIR_TIMEOUT = 30
+_PDF_REPAIR_WORKER_SLOT = threading.BoundedSemaphore(1)
+_PDF_REPAIR_WHITESPACE = rb"[\x09\x0a\x0c\x0d\x20]"
+_PDF_REPAIR_ROW = re.compile(rb"([0-9]{10}) ([0-9]{5}) ([nf]) ?(?:\r\n|\r|\n)")
+_PDF_REPAIR_EOF = re.compile(rb"startxref[\x09\x0a\x0c\x0d\x20]+([0-9]{1,12})[\x09\x0a\x0c\x0d\x20]+%%EOF[\x09\x0a\x0c\x0d\x20]*\Z")
+_PDF_REPAIR_FORBIDDEN = frozenset({
+    "/sig", "/byterange", "/docmdp", "/fieldmdp", "/perms", "/dss", "/acroform",
+    "/encrypt", "/crypt", "/xref", "/objstm", "/embeddedfiles", "/filespec", "/ef",
+    # Recovery is for static PDFs only; interactive and external content needs
+    # a trusted re-export rather than automatic repair. Normal PDFs keep the
+    # existing feature policy.
+    "/aa", "/openaction", "/annots", "/uri", "/gotor", "/gotoe", "/fileattachment",
+    "/collection", "/3d", "/screen", "/movie", "/sound", "/richmedia",
+})
+
+
+def _pdf_repair_rejected() -> UploadSecurityError:
+    return UploadSecurityError("PDF could not be safely parsed; cross-reference recovery was rejected.")
+
+
+def _classic_repair_index(path: Path, *, shifted: bool):
+    """Return exact offsets only for the supported single classic xref layout.
+
+    A non-matching PDF uses the existing strict validator. A recognized but
+    inconsistent layout fails closed. No global byte search/replace is used.
+    """
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        base = max(0, size - _PDF_REPAIR_TAIL_BYTES)
+        stream.seek(base)
+        tail = stream.read(_PDF_REPAIR_TAIL_BYTES)
+    eof = _PDF_REPAIR_EOF.search(tail)
+    if eof is None:
+        return None
+    xref = int(eof.group(1))
+    if not base <= xref < base + eof.start():
+        return None
+    local = xref - base
+    expected = b"1" if shifted else b"0"
+    header = re.match(rb"xref(?:\r\n|\r|\n)(" + expected + rb") ([1-9][0-9]{0,5})(?:\r\n|\r|\n)", tail[local:])
+    if header is None:
+        return None
+    count = int(header.group(2))
+    if size > _PDF_REPAIR_MAX_BYTES or not 2 <= count <= _PDF_REPAIR_MAX_OBJECTS + 1:
+        raise _pdf_repair_rejected()
+    pos = local + header.end()
+    offsets = []
+    for index in range(count):
+        row = _PDF_REPAIR_ROW.match(tail, pos)
+        if row is None:
+            raise _pdf_repair_rejected()
+        offset, generation, flag = int(row[1]), int(row[2]), row[3]
+        if index == 0:
+            if (offset, generation, flag) != (0, 65535, b"f"):
+                raise _pdf_repair_rejected()
+        else:
+            if generation != 0 or flag != b"n" or not 0 < offset < xref or (offsets and offset <= offsets[-1]):
+                raise _pdf_repair_rejected()
+            offsets.append(offset)
+        pos = row.end()
+    trailer = re.match(rb"trailer" + _PDF_REPAIR_WHITESPACE + rb"+(?=<<)", tail[pos:])
+    if trailer is None:
+        raise _pdf_repair_rejected()
+    return (xref, xref + header.start(1), tuple(offsets), base + pos + trailer.end(), size)
+
+
+def _inspect_repair_object(root, count: int) -> None:
+    # Every reference must target an indexed generation-zero object. No
+    # implicit lookup, missing-object recovery or signature invalidation.
+    pending = [root]
+    visited = 0
+    while pending:
+        obj = pending.pop()
+        visited += 1
+        if visited > 200_000:
+            raise _pdf_repair_rejected()
+        if isinstance(obj, IndirectObject):
+            if obj.generation != 0 or not 1 <= obj.idnum <= count:
+                raise _pdf_repair_rejected()
+        elif isinstance(obj, NameObject):
+            if obj.lower() in _PDF_REPAIR_FORBIDDEN:
+                raise _pdf_repair_rejected()
+        elif isinstance(obj, DictionaryObject):
+            if isinstance(obj, StreamObject) and any(key in obj for key in ("/F", "/FFilter", "/FDecodeParms")):
+                raise _pdf_repair_rejected()
+            for key, value in obj.items():
+                pending.extend((key, value))
+        elif isinstance(obj, ArrayObject):
+            pending.extend(obj)
+    _check_pdf_object_names(root)
+
+
+def _validate_repaired_pdf(path: Path) -> None:
+    """Worker-only validation of all physical objects, not just reachable pages."""
+    info = _classic_repair_index(path, shifted=False)
+    if info is None:
+        raise _pdf_repair_rejected()
+    xref, _, offsets, trailer_pos, size = info
+    expected = dict(enumerate(offsets, 1))
+    with path.open("rb") as stream, PdfReader(stream, strict=True) as reader:
+        if reader.is_encrypted or reader.xref_objStm or reader.xref_index != 0 or reader.xref.get(0) != expected:
+            raise _pdf_repair_rejected()
+        if any(entries for gen, entries in reader.xref.items() if gen != 0):
+            raise _pdf_repair_rejected()
+        if not 0 < offsets[0] <= 1024:
+            raise _pdf_repair_rejected()
+        stream.seek(0)
+        if not re.fullmatch(rb"%PDF-(?:1\.[0-7]|2\.0)(?:\r\n|\r|\n)(?:%[^\r\n]*(?:\r\n|\r|\n))*[ \t\r\n]*", stream.read(offsets[0])):
+            raise _pdf_repair_rejected()
+        stream.seek(trailer_pos)
+        trailer = read_object(stream, reader)
+        if not isinstance(trailer, DictionaryObject) or not {"/Root", "/Size"}.issubset(trailer) or set(trailer) - {"/Root", "/Size", "/Info", "/ID"}:
+            raise _pdf_repair_rejected()
+        if trailer.get("/Size") != len(offsets) + 1 or not isinstance(trailer.raw_get("/Root"), IndirectObject):
+            raise _pdf_repair_rejected()
+        if not _PDF_REPAIR_EOF.fullmatch(stream.read().lstrip(b"\t\n\f\r ")):
+            raise _pdf_repair_rejected()
+        _inspect_repair_object(trailer, len(offsets))
+        for number, (start, end) in enumerate(zip(offsets, (*offsets[1:], xref)), 1):
+            stream.seek(start)
+            if not re.match(rb"%d[ \t]+0[ \t]+obj(?=[\x09\x0a\x0c\x0d\x20<\[/])" % number, stream.read(min(64, end - start))):
+                raise _pdf_repair_rejected()
+            stream.seek(start)
+            if reader.read_object_header(stream) != (number, 0):
+                raise _pdf_repair_rejected()
+            obj = read_object(stream, reader)
+            remaining = end - stream.tell()
+            if not 0 < remaining <= 256 or not re.fullmatch(_PDF_REPAIR_WHITESPACE + rb"*endobj" + _PDF_REPAIR_WHITESPACE + rb"*", stream.read(remaining)):
+                raise _pdf_repair_rejected()
+            _inspect_repair_object(obj, len(offsets))
+        if reader.xref.get(0) != expected or reader.xref_objStm or reader.xref_index:
+            raise _pdf_repair_rejected()
+        count = len(reader.pages)
+        if reader.xref.get(0) != expected or reader.xref_objStm or reader.xref_index:
+            raise _pdf_repair_rejected()
+        if not 1 <= count <= len(offsets):
+            raise _pdf_repair_rejected()
+    # Independent parser must no longer need recovery. Reuse all existing
+    # encryption/active-content checks as an additional gate.
+    _assert_safe_pdf(path)
+    with fitz.open(path) as pdf:
+        if pdf.is_repaired or pdf.page_count != count or pdf.xref_length() != len(offsets) + 1:
+            raise _pdf_repair_rejected()
+
+
+def _repair_validation_worker(path: Path) -> None:
+    if not _PDF_REPAIR_WORKER_SLOT.acquire(timeout=15):
+        raise UploadSecurityInfrastructureError("PDF security validation is temporarily unavailable.")
+    try:
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "--validate-repaired-pdf", str(path.resolve())],
+            # Do not inherit cloud credentials or application secrets. This is
+            # resource/process isolation, not an OS security sandbox.
+            env={"PATH": os.defpath, "LANG": "C.UTF-8", "OMP_NUM_THREADS": "1",
+                 "OPENBLAS_NUM_THREADS": "1"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=_PDF_REPAIR_TIMEOUT, check=False,
+        )
+    except OSError as exc:
+        raise UploadSecurityInfrastructureError("PDF security validation is temporarily unavailable.") from exc
+    except subprocess.TimeoutExpired as exc:
+        logger.warning("PDF xref recovery rejected: validation_timeout")
+        raise _pdf_repair_rejected() from exc
+    finally:
+        _PDF_REPAIR_WORKER_SLOT.release()
+    if result.returncode != 0:
+        logger.warning("PDF xref recovery rejected: validation_worker_status=%s", result.returncode)
+        raise _pdf_repair_rejected()
+
+
+def _require_repair_scanner_ready() -> None:
+    """Repair never uses best-effort scanning or a bytecode-only local daemon.
+
+    The deployment owns the trusted signature directory. VERSION confirms the
+    daemon reports the installed daily database version; the main database must
+    also be present. This is a readiness check, not a malware-free guarantee.
+    """
+    scanner = _resolve_scanner_binary()
+    unavailable = "File security scanning is temporarily unavailable; PDF recovery requires complete malware signature databases."
+    if not scanner or Path(scanner).name != "clamdscan":
+        raise MalwareScannerUnavailableError(unavailable)
+    directory = Path(os.getenv("CLAMAV_DB_DIR", "/var/lib/clamav"))
+
+    def versions(name: str) -> set[int]:
+        found = set()
+        for suffix in ("cvd", "cld"):
+            candidate = directory / f"{name}.{suffix}"
+            try:
+                if candidate.stat().st_size <= 512:
+                    continue
+                with candidate.open("rb") as handle:
+                    parts = handle.read(512).split(b":")
+                # ClamAV database header: magic, build time, version, signatures.
+                if len(parts) >= 4 and parts[0] == b"ClamAV-VDB" and int(parts[2]) > 0 and int(parts[3]) > 0:
+                    found.add(int(parts[2]))
+            except (OSError, ValueError):
+                continue
+        return found
+
+    daily = versions("daily")
+    if not daily or not versions("main"):
+        raise MalwareScannerUnavailableError(unavailable)
+    try:
+        result = subprocess.run([scanner, "--version"], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=5, check=False)
+        version = re.search(rb"ClamAV\s+[^/\s]+/(\d+)/", result.stdout)
+        if result.returncode != 0 or version is None or int(version[1]) not in daily:
+            raise MalwareScannerUnavailableError(unavailable)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise MalwareScannerUnavailableError(unavailable) from exc
+
+
+def _repair_shifted_pdf_xref(source: Path) -> Optional[UploadSecurityVerdict]:
+    info = _classic_repair_index(source, shifted=True)
+    if info is None:
+        return None
+    _, digit, _, _, size = info
+    # A private temporary file in the same quarantine directory permits atomic
+    # replacement. The original is untouched unless all gates succeed.
+    candidate = None
+    try:
+        fd, name = tempfile.mkstemp(prefix=".pdf-xref-", suffix=".pdf", dir=source.parent)
+        candidate = Path(name)
+        with os.fdopen(fd, "w+b") as target, source.open("rb") as original:
+            shutil.copyfileobj(original, target, length=1024 * 1024)
+            if target.tell() != size:
+                raise _pdf_repair_rejected()
+            target.seek(digit)
+            if target.read(1) != b"1":
+                raise _pdf_repair_rejected()
+            target.seek(digit)
+            target.write(b"0")
+            target.flush()
+        _repair_validation_worker(candidate)
+        _require_repair_scanner_ready()
+        # Mandatory independent verdicts for both byte sequences. A failed,
+        # missing, disabled or best-effort scanner cannot authorize recovery.
+        original_scanner = scan_with_malware_scanner(source, mode="required")
+        normalized_scanner = scan_with_malware_scanner(candidate, mode="required")
+        if not original_scanner or not normalized_scanner:
+            raise MalwareScannerUnavailableError("File security scanning is temporarily unavailable; PDF recovery requires both scans.")
+        digest = sha256_file(candidate)
+        os.replace(candidate, source)
+        logger.info("PDF upload normalized: classic_xref_origin_1_to_0")
+        return UploadSecurityVerdict(sha256=digest, extension=".pdf", detected_type="pdf", scanner=normalized_scanner)
+    finally:
+        if candidate is not None:
+            candidate.unlink(missing_ok=True)
 
 
 def _assert_safe_docx(path: Path) -> None:
@@ -930,3 +1196,18 @@ __all__ = [
     "scan_with_malware_scanner",
     "sha256_file",
 ]
+
+
+if __name__ == "__main__":
+    # Internal bounded worker only. No network calls or document logging.
+    if len(sys.argv) != 3 or sys.argv[1] != "--validate-repaired-pdf":
+        sys.exit(2)
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_CPU, (20, 21))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        _validate_repaired_pdf(Path(sys.argv[2]))
+    except Exception:
+        sys.exit(2)
+    sys.exit(0)

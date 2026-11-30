@@ -214,6 +214,7 @@ def save_uploaded_file(
         _copy_upload_with_limit(upload, quarantine_path, max_bytes=max_bytes)
         _validate_quarantined_file(
             quarantine_path, suffix=suffix, allowed_extensions=allowed,
+            repair_pdf_xref=(suffix == ".pdf"),
             **({"malware_scan_mode": malware_scan_mode} if malware_scan_mode is not None else {}),
         )
         shutil.move(str(quarantine_path), str(destination_path))
@@ -282,6 +283,7 @@ def save_pdf_tool_upload(
             quarantine_path,
             suffix=".pdf",
             allowed_extensions={".pdf"},
+            repair_pdf_xref=True,
         )
         shutil.move(str(quarantine_path), str(destination_path))
         register_upload_path(destination_path)
@@ -393,6 +395,7 @@ def _validate_quarantined_file(
     suffix: str,
     allowed_extensions: set[str],
     malware_scan_mode: Optional[str] = None,
+    repair_pdf_xref: bool = False,
 ) -> None:
     try:
         validate_upload_file(
@@ -400,6 +403,7 @@ def _validate_quarantined_file(
             extension=suffix,
             allowed_extensions=allowed_extensions,
             run_malware_scan=True,
+            repair_pdf_xref=repair_pdf_xref,
             **({"malware_scan_mode": malware_scan_mode} if malware_scan_mode is not None else {}),
         )
     except UploadSecurityInfrastructureError as exc:
