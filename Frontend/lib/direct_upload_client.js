@@ -27,19 +27,19 @@ export async function prepareAnalyzerUpload(feature, formData, { headers = {}, s
   const metadataEntries = Array.from(metadata.entries());
   const metadataText = JSON.stringify(metadataEntries);
   const metadataBytes = new TextEncoder().encode(metadataText).length;
-  // 4 MiB of binary plus a modest multipart envelope remains on the legacy path.
+  // Only binary totals strictly below 4 MiB may use the legacy path.
   // A large edit JSON or unusually large form envelope must also bypass Vercel.
   const overhead = 1024 + 512 * (files.length + metadataEntries.length)
     + files.reduce((n, {field,file}) => n + 4 * (field.length + file.name.length + file.type.length), 0);
-  const stageMetadata = metadataBytes + overhead + (totalBytes <= DIRECT_UPLOAD_THRESHOLD ? totalBytes : 0) > 4_400_000
+  const stageMetadata = metadataBytes + overhead + (totalBytes < DIRECT_UPLOAD_THRESHOLD ? totalBytes : 0) > 4_400_000
     || metadataEntries.some(([,value]) => new TextEncoder().encode(value).length > 900_000);
-  if (totalBytes <= DIRECT_UPLOAD_THRESHOLD && !stageMetadata) return { body: formData, headers };
+  if (totalBytes < DIRECT_UPLOAD_THRESHOLD && !stageMetadata) return { body: formData, headers };
   if (stageMetadata) {
     if (metadataBytes > 16 * 1024 * 1024) throw new Error("Upload form metadata is too large.");
     files.push({field:"_redocx_form_metadata",file:new File([metadataText],"form.json",{type:"application/json"})});
   }
   const manifest = files.map(({ field, file }) => ({ field, filename: file.name,
-    size: file.size, content_type: file.type || "application/octet-stream" }));
+    size: file.size, content_type: file.type.split(";", 1)[0].trim() || "application/octet-stream" }));
   const ticket = await requestStage(feature, manifest);
   if (!ticket || typeof ticket.upload_id !== "string" || !Array.isArray(ticket.uploads) || ticket.uploads.length !== files.length) {
     throw new Error("Invalid large-upload authorization response.");

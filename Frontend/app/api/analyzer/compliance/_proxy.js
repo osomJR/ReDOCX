@@ -168,6 +168,10 @@ export async function proxyComplianceRequest(
     );
   }
 
+  const stagedUpload = includeFormData ? req.headers.get("x-redocx-staged-upload") : null;
+  if (stagedUpload !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(stagedUpload)) {
+    return jsonNoStore({ detail: { error: "invalid_staged_upload", message: "Invalid upload reference." } }, 400);
+  }
   let body;
   if (includeFormData) {
     try {
@@ -204,6 +208,7 @@ export async function proxyComplianceRequest(
   }, method === "GET" ? 15_000 : 240_000);
   try {
     const headers = await Promise.race([backendHeaders(req), aborted]);
+    if (stagedUpload !== null) headers["X-ReDOCX-Staged-Upload"] = stagedUpload;
     const backendResponse = await fetch(`${baseUrl}${backendPath}`, {
       method,
       headers,

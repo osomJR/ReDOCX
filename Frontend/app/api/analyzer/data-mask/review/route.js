@@ -173,6 +173,10 @@ async function getBackendAccessToken(req) {
 }
 
 export async function POST(req) {
+  const stagedUpload = req.headers.get("x-redocx-staged-upload");
+  if (stagedUpload !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(stagedUpload)) {
+    return NextResponse.json({ detail: { error: "invalid_staged_upload", message: "Invalid upload reference." } }, { status: 400 });
+  }
   let incomingFormData;
 
   try {
@@ -216,6 +220,8 @@ export async function POST(req) {
     return backendUrlNotConfiguredResponse();
   }
 
+  const headers = buildBackendHeaders(req, accessToken);
+  if (stagedUpload !== null) headers["X-ReDOCX-Staged-Upload"] = stagedUpload;
   let backendRes;
 
   try {
@@ -223,7 +229,7 @@ export async function POST(req) {
       `${backendBaseUrl}/api/v1/analyzer/data-mask/review`,
       {
         method: "POST",
-        headers: buildBackendHeaders(req, accessToken),
+        headers,
         body: outboundFormData,
         cache: "no-store",
       },

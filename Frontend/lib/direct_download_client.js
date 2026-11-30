@@ -1,7 +1,9 @@
 // Preserve normal Response semantics, including status and Content-Disposition.
 // Never forward cookies, bearer tokens or signing tokens to the bucket.
 export async function fetchReDOCXDownload(url, options = {}) {
-  if (typeof window === "undefined" || process.env.NEXT_PUBLIC_RAILWAY_BUCKET_UPLOADS !== "true") return fetch(url, options);
+  // The server decides whether an authorized output needs the bucket.
+  // Do not couple download negotiation to a build-time upload flag.
+  if (typeof window === "undefined") return fetch(url, options);
   const target = new URL(url, window.location.origin);
   const isDownload = target.origin === window.location.origin && (
     /^\/api\/(?:v1\/)?analyzer\/artifacts\//u.test(target.pathname)
@@ -13,9 +15,10 @@ export async function fetchReDOCXDownload(url, options = {}) {
   const res = await fetch(target.href,{...options,credentials:"same-origin",headers,redirect:"error",cache:"no-store"});
   if (!res.ok || res.headers.get("X-ReDOCX-Bucket-Delivery") !== "1") return res;
   const {download_url} = await res.json();
+  if (typeof download_url !== "string" || !download_url) throw new Error("Invalid temporary download location.");
   const signed = new URL(download_url);
-  if(signed.protocol!=="https:" || signed.username || signed.password || !signed.searchParams.has("X-Amz-Signature")) throw new Error("Invalid temporary download location.");
+  if(signed.protocol!=="https:" || signed.username || signed.password || signed.hash || !/\/redocx-delivery\/v1\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(signed.pathname) || !signed.searchParams.get("X-Amz-Signature") || !signed.searchParams.get("X-Amz-Expires")) throw new Error("Invalid temporary download location.");
   const downloadHeaders=new Headers();
   if(headers.has("Range")) downloadHeaders.set("Range",headers.get("Range"));
-  return fetch(signed.href,{method:"GET",headers:downloadHeaders,credentials:"omit",cache:"no-store",redirect:"error",signal:options.signal,referrerPolicy:"no-referrer"});
+  return fetch(download_url,{method:"GET",headers:downloadHeaders,credentials:"omit",cache:"no-store",redirect:"error",signal:options.signal,referrerPolicy:"no-referrer"});
 }

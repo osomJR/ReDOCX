@@ -171,6 +171,10 @@ async function getBackendAccessToken(req) {
 }
 
 export async function POST(req) {
+  const stagedUpload = req.headers.get("x-redocx-staged-upload");
+  if (stagedUpload !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(stagedUpload)) {
+    return NextResponse.json({ detail: { error: "invalid_staged_upload", message: "Invalid upload reference." } }, { status: 400 });
+  }
   const incomingFormData = await req.formData();
   const outboundFormData = new FormData();
 
@@ -201,6 +205,7 @@ export async function POST(req) {
   }
 
   const headers = buildBackendHeaders(req, accessToken);
+  if (stagedUpload !== null) headers["X-ReDOCX-Staged-Upload"] = stagedUpload;
 
   const backendRes = await fetch(
     `${backendBaseUrl}/api/v1/analyzer/redact/review`,

@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request, Response
 from fastapi.routing import APIRoute
-from starlette.responses import FileResponse, RedirectResponse
+from starlette.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import FormData, Headers, UploadFile
 
@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 MB = 1024 * 1024
 THRESHOLD = 4 * MB
 DOWNLOAD_HEADER = 'x-redocx-bucket-download'
+DOWNLOAD_DESCRIPTOR_HEADER = 'x-redocx-bucket-descriptor'
 DOWNLOAD_PREFIX = 'redocx-delivery/v1/'
 METADATA_FIELD = '_redocx_form_metadata'
 MAX_METADATA_BYTES = 16 * MB
@@ -159,7 +160,7 @@ def validate_manifest(feature, raw, user):
             raise error(403,f'VAULT_{vault_plan.upper()}_UPLOAD_COUNT_EXCEEDED','Vault file count exceeds your plan.')
         if sum(f['size'] for f in result if f['field'] != METADATA_FIELD)>cap:
             raise error(403,f'VAULT_{vault_plan.upper()}_UPLOAD_SIZE_EXCEEDED','Vault size exceeds your plan.')
-    if (total <= THRESHOLD and not counts.get(METADATA_FIELD)) or total > number('RAILWAY_UPLOAD_MAX_REQUEST_BYTES', 10*1024*MB):
+    if (total < THRESHOLD and not counts.get(METADATA_FIELD)) or total > number('RAILWAY_UPLOAD_MAX_REQUEST_BYTES', 10*1024*MB):
         raise error(413,'staged_upload_size_exceeded','Selection is outside the staged upload size limits.')
     return result,total
 
@@ -290,7 +291,10 @@ class StagedUploadRoute(APIRoute):
                         owner = 'sign:' + str(request.headers.get('x-redocx-signing-token',''))
                     if not owner:
                         raise error(503,'staged_download_unavailable','Download authorization is unavailable.')
-                    return await run_in_threadpool(maybe_stage_file_response, result, owner)
+                    return await run_in_threadpool(
+                        maybe_stage_file_response, result, owner,
+                        descriptor=request.headers.get(DOWNLOAD_DESCRIPTOR_HEADER) == '1',
+                    )
                 return result
             if not enabled() or feature not in FIELDS or request.method != 'POST':
                 raise error(400,'invalid_staged_upload','Staged uploads are not supported for this route.')
@@ -399,9 +403,9 @@ def stop_cleanup(worker):
         thread.join(timeout=2)
 
 
-def stage_download(handle, size, headers, content_type, owner):
+def stage_download(handle, size, headers, content_type, owner, *, descriptor=False):
     """Called only AFTER the original owner/token/integrity checks. No permanent storage."""
-    if size <= THRESHOLD:
+    if size < THRESHOLD:
         return None
     # Single PutObject, no abandoned multipart sessions. The cap is configurable downward.
     if size > min(5_000_000_000, number('RAILWAY_DOWNLOAD_MAX_BYTES', 5_000_000_000)):
@@ -427,7 +431,7 @@ def stage_download(handle, size, headers, content_type, owner):
                 cur.execute("INSERT INTO redocx_staged_downloads(id,size_bytes,owner_digest,cleanup_at) VALUES (%s,%s,%s,now()+interval '2 hours')",(ticket,size,owner_digest))
             conn.commit()
         # Never render arbitrary Vault/HTML/SVG content inline on the storage origin.
-        safe_inline = {'application/pdf','image/jpeg','image/png','audio/mpeg','audio/mp4','audio/ogg','audio/webm','audio/wav','audio/aac','audio/flac','video/mp4','video/webm'}
+        safe_inline = {'application/pdf','image/jpeg','image/png','audio/mpeg','audio/mp4','audio/ogg','audio/webm','audio/wav','audio/aac','audio/flac','audio/opus','audio/x-wav','audio/x-flac','audio/x-m4a','video/mp4','video/webm'}
         mime = str(content_type or 'application/octet-stream').split(';',1)[0].strip().lower()
         disposition = headers.get('content-disposition','attachment')
         if mime not in safe_inline:
@@ -445,7 +449,14 @@ def stage_download(handle, size, headers, content_type, owner):
             with conn.cursor() as cur:
                 cur.execute("UPDATE redocx_staged_downloads SET cleanup_at=now()+(%s+900)*interval '1 second' WHERE id=%s",(ttl,ticket))
             conn.commit()
-        return RedirectResponse(url,status_code=302,headers={'Cache-Control':'private, no-store, max-age=0','Referrer-Policy':'no-referrer','X-ReDOCX-Bucket-Delivery':'1'})
+        delivery_headers = {'Cache-Control':'private, no-store, max-age=0',
+                            'Referrer-Policy':'no-referrer','X-ReDOCX-Bucket-Delivery':'1'}
+        if descriptor:
+            # An explicit, small JSON response is the server-to-server contract.
+            # No proxy follows a storage redirect or waits for its response body.
+            return JSONResponse({'download_url':url}, headers=delivery_headers)
+        # Compatibility for existing clients that explicitly request the old contract.
+        return RedirectResponse(url,status_code=302,headers=delivery_headers)
     except HTTPException:
         raise
     except Exception:
@@ -453,10 +464,10 @@ def stage_download(handle, size, headers, content_type, owner):
         raise error(503,'staged_download_unavailable','Large download is temporarily unavailable. Please try again.') from None
 
 
-def maybe_stage_file_response(response, owner):
+def maybe_stage_file_response(response, owner, *, descriptor=False):
     with open(response.path,'rb') as handle:
         size=os.fstat(handle.fileno()).st_size
-        return stage_download(handle,size,response.headers,response.media_type,owner) or response
+        return stage_download(handle,size,response.headers,response.media_type,owner,descriptor=descriptor) or response
 
 
 def sweep_downloads():

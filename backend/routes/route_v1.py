@@ -181,7 +181,7 @@ from backend.src.storage.artifacts import (
 
 API_V1_ANALYZER_PREFIX = "/analyzer"
 
-from backend.railway_direct_upload import StagedUploadRoute, issue_ticket, stage_download, enabled as bucket_enabled, DOWNLOAD_HEADER
+from backend.railway_direct_upload import StagedUploadRoute, issue_ticket, stage_download, enabled as bucket_enabled, DOWNLOAD_HEADER, DOWNLOAD_DESCRIPTOR_HEADER
 from starlette.datastructures import Headers
 
 router = APIRouter(prefix=API_V1_ANALYZER_PREFIX, tags=["analyzer-v1"], route_class=StagedUploadRoute)
@@ -3467,7 +3467,8 @@ def vault_download_route(
     }
     if bucket_enabled() and http_request.headers.get(DOWNLOAD_HEADER) == "1":
         try:
-            delivery = stage_download(handle, int(metadata.file_size_bytes), Headers(headers), metadata.content_type or "application/octet-stream", "user:" + str(current_user.user_id))
+            delivery = stage_download(handle, int(metadata.file_size_bytes), Headers(headers), metadata.content_type or "application/octet-stream", "user:" + str(current_user.user_id),
+                                      descriptor=http_request.headers.get(DOWNLOAD_DESCRIPTOR_HEADER) == "1")
         except BaseException:
             handle.close()
             raise
@@ -5390,6 +5391,13 @@ def download_artifact(
         "audio/mp4",
         "audio/ogg",
         "audio/webm",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/aac",
+        "audio/flac",
+        "audio/x-flac",
+        "audio/opus",
+        "audio/x-m4a",
         "video/mp4",
         "video/webm",
     }

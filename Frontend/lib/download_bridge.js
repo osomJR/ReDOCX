@@ -1,4 +1,6 @@
 import { NextResponse } from "next/server";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { auth0 } from "@/lib/auth0";
 function getBackendBaseUrl() {
   return String(
@@ -118,11 +120,6 @@ function forwardBackendSetCookies(backendRes, response) {
   return response;
 }
 
-function jsonWithBackendCookies(data, backendRes) {
-  const response = NextResponse.json(data, { status: backendRes.status });
-  return forwardBackendSetCookies(backendRes, response);
-}
-
 
 function cleanArtifactStorageKey(value) {
   let key = String(value || "")
@@ -173,6 +170,10 @@ const INLINE_PREVIEW_CONTENT_TYPES = new Set([
   "audio/wav",
   "audio/aac",
   "audio/flac",
+  "audio/opus",
+  "audio/x-wav",
+  "audio/x-flac",
+  "audio/x-m4a",
   "video/mp4",
   "video/webm",
 ]);
@@ -216,16 +217,131 @@ function checkedBucketUrl(value) {
     const expected = new URL(process.env.RAILWAY_BUCKET_PUBLIC_ORIGIN || "");
     if (expected.protocol !== "https:" || url.protocol !== "https:" || url.origin !== expected.origin
         || url.username || url.password || url.hash
-        || !/\/redocx-delivery\/v1\/[0-9a-f-]{36}$/u.test(url.pathname)
-        || !url.searchParams.has("X-Amz-Signature") || !url.searchParams.has("X-Amz-Expires")) return null;
-    return url.href;
+        || !/\/redocx-delivery\/v1\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(url.pathname)
+        || !url.searchParams.get("X-Amz-Signature") || !url.searchParams.get("X-Amz-Expires")) return null;
+    return value;
   } catch { return null; }
 }
 
-export async function bridgeDownload(req, path, { signing = false, query = new URLSearchParams(), wantsInlinePreview = false, fallbackName = "artifact" } = {}) {
+// The original Next fetch + manual redirect path timed out even after Railway
+// returned a 302. Use Node's non-redirecting HTTP client and complete a bounded
+// response before returning it to Vercel. No upstream stream or cancellation
+// promise is handed to the platform. Large bytes must NEVER traverse this bridge.
+const DIRECT_DOWNLOAD_THRESHOLD = 4 * 1024 * 1024;
+const DOWNLOAD_DEADLINE_MS = 240_000; // Below the observed 300 s function limit.
+const NO_STORE = { "Cache-Control": "private, no-store, max-age=0", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff" };
+
+function deliveryError(status, error, message) {
+  return NextResponse.json({ detail: { error, message } }, { status, headers: NO_STORE });
+}
+
+function upstreamError(code) {
+  return Object.assign(new Error(code), { code });
+}
+
+function upstreamDownload(url, method, headers, signal) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const send = target.protocol === "https:" ? httpsRequest : target.protocol === "http:" ? httpRequest : null;
+    if (!send) { reject(upstreamError("INVALID_BACKEND_URL")); return; }
+    let request;
+    let timer;
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      if (error) reject(error); else resolve(value);
+    };
+    const abort = () => {
+      const error = upstreamError("DOWNLOAD_ABORTED");
+      finish(error);
+      request?.destroy();
+    };
+    if (signal?.aborted) { abort(); return; }
+    signal?.addEventListener("abort", abort, { once: true });
+    timer = setTimeout(() => {
+      finish(upstreamError("DOWNLOAD_TIMEOUT"));
+      request?.destroy();
+    }, DOWNLOAD_DEADLINE_MS);
+    try {
+      request = send(target, { method, headers: { ...headers, "Accept-Encoding": "identity" } }, (response) => {
+        response.once("error", (error) => finish(error));
+        const responseHeaders = new Headers();
+        for (let i = 0; i < response.rawHeaders.length; i += 2) {
+          responseHeaders.append(response.rawHeaders[i], response.rawHeaders[i + 1]);
+        }
+        const status = response.statusCode || 502;
+        const base = { status, headers: responseHeaders };
+        // Old Railway deployments may still return a 302. Headers suffice:
+        // don't wait for, cancel asynchronously, or follow a redirect body.
+        if (method === "HEAD" || (status >= 300 && status < 400)) {
+          finish(null, { ...base, body: null });
+          response.destroy();
+          return;
+        }
+        const contentLength = responseHeaders.get("content-length");
+        const rangeTotal = /\/(\d+)$/u.exec(responseHeaders.get("content-range") || "")?.[1];
+        const isSuccess = status >= 200 && status < 300;
+        const descriptor = responseHeaders.get("x-redocx-bucket-delivery") === "1";
+        const cap = descriptor ? 64 * 1024 : DIRECT_DOWNLOAD_THRESHOLD - 1;
+        if ((contentLength !== null && Number(contentLength) > cap) ||
+            (isSuccess && !descriptor && rangeTotal && Number(rangeTotal) >= DIRECT_DOWNLOAD_THRESHOLD)) {
+          finish(upstreamError("DOWNLOAD_REQUIRES_BUCKET"));
+          response.destroy();
+          return;
+        }
+        let bytes = 0;
+        const chunks = [];
+        response.on("data", (chunk) => {
+          bytes += chunk.length;
+          if (bytes > cap) {
+            finish(upstreamError("DOWNLOAD_REQUIRES_BUCKET"));
+            response.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.once("aborted", () => finish(upstreamError("DOWNLOAD_TRUNCATED")));
+        response.once("close", () => {
+          if (!response.complete) finish(upstreamError("DOWNLOAD_TRUNCATED"));
+        });
+        response.once("end", () => {
+          if (contentLength !== null && Number(contentLength) !== bytes) {
+            finish(upstreamError("DOWNLOAD_TRUNCATED"));
+            return;
+          }
+          finish(null, { ...base, body: Buffer.concat(chunks, bytes) });
+        });
+      });
+      request.once("error", (error) => finish(error));
+      request.end();
+    } catch (error) { finish(error); request?.destroy(); }
+  });
+}
+
+export async function bridgeDownload(req, path, { signing = false, query = new URLSearchParams(), wantsInlinePreview = false, fallbackName = "artifact", requireAuth = false, backendError = "artifact_backend_unreachable" } = {}) {
   const backendBaseUrl = getBackendBaseUrl();
   if (!backendBaseUrl) return backendUrlNotConfiguredResponse();
-  const headers = signing ? {} : buildBackendHeaders(req, await getBackendAccessToken(req));
+  let accessToken = "";
+  if (!signing) {
+    let authTimer;
+    try {
+      accessToken = await Promise.race([
+        getBackendAccessToken(req),
+        new Promise((_, reject) => {
+          authTimer = setTimeout(() => reject(upstreamError("DOWNLOAD_AUTH_TIMEOUT")), 15_000);
+        }),
+      ]);
+    } catch {
+      return deliveryError(503, "download_authorization_unavailable", "Could not verify the download session. Please try again.");
+    } finally {
+      clearTimeout(authTimer);
+    }
+  }
+  if (requireAuth && !accessToken) return deliveryError(401, "authorization_required", "You must be signed in.");
+  const headers = signing ? {} : buildBackendHeaders(req, accessToken);
   if (signing) {
     const token = req.headers.get("x-redocx-signing-token");
     const ip = getClientIp(req);
@@ -237,54 +353,70 @@ export async function bridgeDownload(req, path, { signing = false, query = new U
     if (range) headers.Range = range;
   }
   const descriptor = req.headers.get("x-redocx-download-link") === "1";
-  // A recipient's custom signing header must never follow a cross-origin redirect.
-  // Legacy recipient callers keep streaming; the explicit descriptor client opts in.
-  if (req.method === "GET" && process.env.RAILWAY_BUCKET_DOWNLOADS === "true" && (!signing || descriptor)) {
+  const bucketRequested = req.method === "GET" && process.env.RAILWAY_BUCKET_DOWNLOADS === "true" && (!signing || descriptor);
+  if (bucketRequested) {
     headers["X-ReDOCX-Bucket-Download"] = "1";
+    headers["X-ReDOCX-Bucket-Descriptor"] = "1";
   }
   let backendRes;
   try {
-    backendRes = await fetch(`${backendBaseUrl}${path}${query.size ? `?${query}` : ""}`, {
-      method: req.method === "HEAD" ? "HEAD" : "GET", headers, cache: "no-store", redirect: "manual",
-    });
-  } catch {
-    return NextResponse.json({detail:{error:"artifact_backend_unreachable",message:"Could not reach backend download service."}}, {status:502});
+    backendRes = await upstreamDownload(`${backendBaseUrl}${path}${query.size ? `?${query}` : ""}`,
+      req.method === "HEAD" ? "HEAD" : "GET", headers, req.signal);
+  } catch (error) {
+    if (error?.code === "DOWNLOAD_REQUIRES_BUCKET") return deliveryError(503, "staged_download_unavailable", "Large downloads require temporary bucket delivery. Please try again.");
+    if (error?.code === "DOWNLOAD_TIMEOUT") return deliveryError(504, "staged_download_timeout", "The download service took too long. Please try again.");
+    return deliveryError(502, backendError, "Could not reach backend download service.");
   }
-  if (backendRes.status >= 300 && backendRes.status < 400) {
-    const url = backendRes.status === 302 && backendRes.headers.get("x-redocx-bucket-delivery") === "1"
-      ? checkedBucketUrl(backendRes.headers.get("location")) : null;
-    await backendRes.body?.cancel().catch(() => {});
-    if (!url) return NextResponse.json({detail:{error:"staged_download_unavailable",message:"Invalid temporary download location."}}, {status:502});
-    const h = {"Cache-Control":"private, no-store, max-age=0","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff"};
+  const { status, body } = backendRes;
+  const marked = backendRes.headers.get("x-redocx-bucket-delivery") === "1";
+  if (marked || (status >= 300 && status < 400)) {
+    let value = null;
+    if (bucketRequested && marked) {
+      if (status === 302) value = backendRes.headers.get("location");
+      else if (status === 200 && (backendRes.headers.get("content-type") || "").includes("application/json")) {
+        try { value = JSON.parse(body.toString("utf8")).download_url; } catch { /* reject below */ }
+      }
+    }
+    const url = typeof value === "string" ? checkedBucketUrl(value) : null;
+    if (!url) return deliveryError(502, "staged_download_unavailable", "Invalid temporary download location.");
+    // Never redirect a signing-token fetch across origins. Only the browser
+    // descriptor client may make the second request, without any credentials.
     const response = descriptor
-      ? NextResponse.json({download_url:url}, {status:200, headers:{...h,"X-ReDOCX-Bucket-Delivery":"1"}})
-      : new NextResponse(null,{status:302,headers:{...h,Location:url}});
-    return forwardBackendSetCookies(backendRes,response);
+      ? NextResponse.json({ download_url: url }, { status: 200, headers: { ...NO_STORE, "X-ReDOCX-Bucket-Delivery": "1" } })
+      : new NextResponse(null, { status: 302, headers: { ...NO_STORE, Location: url, "Content-Length": "0" } });
+    return forwardBackendSetCookies(backendRes, response);
   }
-  if (!backendRes.ok) {
+  if (status < 200 || status >= 300) {
+    if (req.method === "HEAD") return forwardBackendSetCookies(backendRes, new NextResponse(null, { status, headers: NO_STORE }));
     const type = backendRes.headers.get("content-type") || "";
-    const data = type.includes("application/json") ? await backendRes.json().catch(() => ({})) : {detail:{message:await backendRes.text().catch(() => "")}};
-    const response = jsonWithBackendCookies(data,backendRes);
-    response.headers.set("Cache-Control","private, no-store");
-    return response;
+    let data;
+    try { data = type.includes("application/json") ? JSON.parse(body.toString("utf8")) : { detail: { message: body.toString("utf8") } }; }
+    catch { data = { detail: { message: "Download failed." } }; }
+    const response = NextResponse.json(data, { status, headers: NO_STORE });
+    for (const key of ["retry-after", "content-range"]) {
+      const value = backendRes.headers.get(key); if (value) response.headers.set(key, value);
+    }
+    return forwardBackendSetCookies(backendRes, response);
   }
   const contentType = backendRes.headers.get("content-type") || "application/octet-stream";
   const backendContentDisposition = backendRes.headers.get("content-disposition") || fallbackContentDisposition(fallbackName);
   const contentDisposition = wantsInlinePreview && INLINE_PREVIEW_CONTENT_TYPES.has(normalizeContentType(contentType))
     ? inlineContentDisposition(backendContentDisposition) : backendContentDisposition;
   const responseHeaders = {
-    "content-type":contentType, "content-disposition":contentDisposition, "cache-control":"private, no-store",
-    "x-content-type-options":"nosniff", "content-security-policy":"sandbox", "cross-origin-resource-policy":"same-origin", "referrer-policy":"no-referrer",
+    ...NO_STORE, "content-type": contentType, "content-disposition": contentDisposition,
+    "content-security-policy": "sandbox", "cross-origin-resource-policy": "same-origin",
   };
-  for (const key of ["accept-ranges","content-range","content-length"]) {
-    const value=backendRes.headers.get(key); if(value) responseHeaders[key]=value;
+  for (const key of ["accept-ranges", "content-range", "content-length", "content-encoding"]) {
+    const value = backendRes.headers.get(key); if (value) responseHeaders[key] = value;
   }
-  return forwardBackendSetCookies(backendRes,new NextResponse(req.method === "HEAD" ? null : backendRes.body,{status:backendRes.status,headers:responseHeaders}));
+  if (req.method !== "HEAD" && body !== null) responseHeaders["content-length"] = String(body.length);
+  return forwardBackendSetCookies(backendRes, new NextResponse(req.method === "HEAD" || status === 204 || status === 205 ? null : body, { status, headers: responseHeaders }));
 }
 
 export async function bridgeArtifact(req, context) {
   const params = await context.params;
-  const storageKey = Array.isArray(params?.storageKey) ? params.storageKey.join("/") : String(params?.storageKey || "");
+  const rawKey = params?.storageKey ?? params?.storagekey;
+  const storageKey = Array.isArray(rawKey) ? rawKey.join("/") : String(rawKey || "");
   const cleanStorageKey = cleanArtifactStorageKey(storageKey);
   if (!cleanStorageKey || cleanStorageKey.split("/").some(x => x === "." || x === "..")) {
     return NextResponse.json({detail:{error:"missing_storage_key",message:"Invalid artifact storage key."}},{status:400});
