@@ -583,11 +583,14 @@ export default function ProjectsTeamPage() {
   const routeCallLinkHandledRef = useRef("");
   const pendingMessageRetryTimersRef = useRef(new Map());
   const lastReadMessageByConversationRef = useRef(new Map());
+  const unreadRequestVersionRef = useRef(0);
+  const callLinksRequestVersionRef = useRef(0);
+  const [pageVisible, setPageVisible] = useState(true);
   const attachmentInputRef = useRef(null);
   const documentShareInputRef = useRef(null);
   const [messages, setMessages] = useState([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
-  const [presence, setPresence] = useState([]);
+  const [, setPresence] = useState([]);
   const [messageDraft, setMessageDraft] = useState("");
   const [attachmentFiles, setAttachmentFiles] = useState([]);
   const [attachmentUploadProgress, setAttachmentUploadProgress] =
@@ -611,6 +614,8 @@ export default function ProjectsTeamPage() {
   const [messageSearching, setMessageSearching] = useState(false);
   const [callLinkComposerOpen, setCallLinkComposerOpen] = useState(false);
   const [callLinks, setCallLinks] = useState([]);
+  const [callLinkNotice, setCallLinkNotice] = useState(null);
+  const [createdCallLink, setCreatedCallLink] = useState(null);
   const [recordingsCallId, setRecordingsCallId] = useState(null);
   const [callRecordings, setCallRecordings] = useState([]);
   const [callLinkDraft, setCallLinkDraft] = useState({
@@ -651,11 +656,6 @@ export default function ProjectsTeamPage() {
   const memberByUserId = useMemo(
     () => new Map(activeMembers.map((member) => [member.user_id, member])),
     [activeMembers],
-  );
-
-  const presenceByUserId = useMemo(
-    () => new Map(presence.map((entry) => [entry.user_id, entry])),
-    [presence],
   );
 
   const selectedConversation = useMemo(
@@ -776,10 +776,6 @@ export default function ProjectsTeamPage() {
     return `${organizationName} ${t.groupChat}`;
   }
 
-  function getMemberPresenceStatus(userId) {
-    return presenceByUserId.get(userId)?.status || "offline";
-  }
-
   async function loadOrganizationDetails(nextOrganizationId) {
     const data = await fetchJson(`/api/organizations/${nextOrganizationId}`);
     setOrganizationDetails(data);
@@ -843,9 +839,17 @@ export default function ProjectsTeamPage() {
   const loadUnreadCounts = useCallback(
     async (nextOrganizationId = organizationId) => {
       if (!nextOrganizationId) return [];
+      const version = ++unreadRequestVersionRef.current;
       const data = await getOrganizationUnreadCounts(nextOrganizationId);
       const nextCounts = Array.isArray(data?.counts) ? data.counts : [];
-      setUnreadCounts(nextCounts);
+      if (version === unreadRequestVersionRef.current) {
+        setUnreadCounts(nextCounts.map((entry) => {
+          const readThrough = lastReadMessageByConversationRef.current.get(Number(entry.conversation_id));
+          const latest = Number(entry.latest_message_id || 0);
+          return readThrough && latest > 0 && latest <= readThrough
+            ? { ...entry, unread_count: 0 } : entry;
+        }));
+      }
       return nextCounts;
     },
     [organizationId],
@@ -854,13 +858,14 @@ export default function ProjectsTeamPage() {
   const loadCallLinks = useCallback(
     async (nextOrganizationId = organizationId) => {
       if (!nextOrganizationId) return [];
+      const version = ++callLinksRequestVersionRef.current;
       const data = await listOrganizationCallLinks(nextOrganizationId, {
         includePast: true,
       });
       const nextLinks = Array.isArray(data?.call_links)
         ? data.call_links.filter((item) => item?.status !== "cancelled")
         : [];
-      setCallLinks(nextLinks);
+      if (version === callLinksRequestVersionRef.current) setCallLinks(nextLinks);
       return nextLinks;
     },
     [organizationId],
@@ -895,6 +900,9 @@ export default function ProjectsTeamPage() {
         limit: TEAM_MESSAGE_INITIAL_LIMIT,
       });
       const nextMessages = data.messages || [];
+      // A response from a previously selected conversation must not mark the
+      // newly selected conversation as read or display the previous chat.
+      if (Number(selectedConversationIdRef.current) !== Number(conversationId)) return nextMessages;
       setMessages(nextMessages);
       updateWorkspaceCache((current) => ({
         ...current,
@@ -906,7 +914,9 @@ export default function ProjectsTeamPage() {
       }));
       return nextMessages;
     } finally {
-      setMessagesLoading(false);
+      if (Number(selectedConversationIdRef.current) === Number(conversationId)) {
+        setMessagesLoading(false);
+      }
     }
   }
 
@@ -1216,10 +1226,12 @@ export default function ProjectsTeamPage() {
       if (
         event.type === "message.created" &&
         eventConversationId > 0 &&
-        eventConversationId !==
-          Number(selectedConversationIdRef.current || 0) &&
-        senderUserId !== String(currentUserId || "")
+        (eventConversationId !== Number(selectedConversationIdRef.current || 0) ||
+          document.visibilityState !== "visible") &&
+        senderUserId !== String(currentUserId || "") &&
+        Number(event.message?.id || 0) > (lastReadMessageByConversationRef.current.get(eventConversationId) || 0)
       ) {
+        unreadRequestVersionRef.current += 1;
         setUnreadCounts((current) => {
           const exists = current.some(
             (entry) => Number(entry.conversation_id) === eventConversationId,
@@ -1227,7 +1239,7 @@ export default function ProjectsTeamPage() {
           if (!exists) {
             return [
               ...current,
-              { conversation_id: eventConversationId, unread_count: 1 },
+              { conversation_id: eventConversationId, unread_count: 1, latest_message_id: event.message?.id },
             ];
           }
           return current.map((entry) =>
@@ -1235,6 +1247,7 @@ export default function ProjectsTeamPage() {
               ? {
                   ...entry,
                   unread_count: Number(entry.unread_count || 0) + 1,
+                  latest_message_id: Math.max(Number(entry.latest_message_id || 0), Number(event.message?.id || 0)),
                 }
               : entry,
           );
@@ -1357,17 +1370,21 @@ export default function ProjectsTeamPage() {
       maxParticipants: Math.max(2, Math.min(500, activeMembers.length)),
       mediaType: "video",
     });
+    setCallLinkNotice(null);
+    setCreatedCallLink(null);
     setCallLinkComposerOpen(true);
     void loadCallLinks(organizationId).catch((error) =>
-      setNotice(getErrorMessage(error, language)),
+      setCallLinkNotice({ error: true, message: getErrorMessage(error, language) }),
     );
   }
 
   async function handleCreateCallLink() {
     if (!organizationId || busy === "create-call-link") return;
+    setCallLinkNotice(null);
+    setCreatedCallLink(null);
     const scheduledStart = new Date(callLinkDraft.scheduledStartLocal);
     if (!Number.isFinite(scheduledStart.getTime())) {
-      setNotice(t.callLinkDateTime);
+      setCallLinkNotice({ error: true, message: t.callLinkDateTime });
       return;
     }
     setBusy("create-call-link");
@@ -1380,7 +1397,20 @@ export default function ProjectsTeamPage() {
         mediaType: callLinkDraft.mediaType,
       });
       const created = data?.call_link;
-      if (created) {
+      if (!created?.public_id || typeof created.share_url !== "string" || !created.share_url) {
+        setCallLinkNotice({ error: true, message: language === "fr"
+          ? "Le lien n’a pas été confirmé. Actualisez la liste avant de réessayer."
+          : "The link was not confirmed. Refresh the scheduled calls list before trying again." });
+        return;
+      }
+      {
+        callLinksRequestVersionRef.current += 1;
+        const shareUrl = new URL(created.share_url, window.location.origin);
+        if (!["https:", "http:"].includes(shareUrl.protocol) || shareUrl.username || shareUrl.password) {
+          throw new Error("Invalid scheduled call link.");
+        }
+        setCreatedCallLink({ ...created, share_url: shareUrl.toString() });
+        setCallLinkNotice({ error: false, message: language === "fr" ? "Lien d’appel créé." : "Call link created." });
         setCallLinks((current) =>
           [created, ...current.filter((item) => item.id !== created.id)].sort(
             (a, b) =>
@@ -1391,7 +1421,7 @@ export default function ProjectsTeamPage() {
         setCallLinkDraft((current) => ({ ...current, title: "" }));
       }
     } catch (error) {
-      setNotice(getErrorMessage(error, language));
+      setCallLinkNotice({ error: true, message: getErrorMessage(error, language) });
     } finally {
       setBusy("");
     }
@@ -1404,9 +1434,11 @@ export default function ProjectsTeamPage() {
         window.location.origin,
       ).toString();
       await navigator.clipboard.writeText(absoluteUrl);
-      setNotice(t.callLinkCopied);
-    } catch (error) {
-      setNotice(getErrorMessage(error, language));
+      setCallLinkNotice({ error: false, message: t.callLinkCopied });
+    } catch {
+      setCallLinkNotice({ error: true, message: language === "fr"
+        ? "Copie automatique indisponible. Sélectionnez et copiez le lien affiché."
+        : "Automatic copy is unavailable. Select and copy the displayed link." });
     }
   }
 
@@ -1427,17 +1459,20 @@ export default function ProjectsTeamPage() {
   async function cancelScheduledCall(callLink) {
     if (!organizationId || busy === `cancel-call-link:${callLink.id}`) return;
     if (!window.confirm(t.cancelScheduledCall)) return;
+    setCallLinkNotice(null);
     setBusy(`cancel-call-link:${callLink.id}`);
     try {
       await cancelOrganizationCallLink(
         organizationId,
         callLink.public_id,
       );
+      callLinksRequestVersionRef.current += 1;
+      setCreatedCallLink((current) => current?.id === callLink.id ? null : current);
       setCallLinks((current) =>
         current.filter((item) => item.id !== callLink.id),
       );
     } catch (error) {
-      setNotice(getErrorMessage(error, language));
+      setCallLinkNotice({ error: true, message: getErrorMessage(error, language) });
     } finally {
       setBusy("");
     }
@@ -2150,9 +2185,17 @@ export default function ProjectsTeamPage() {
   }, [messageSearchQuery, organizationId]);
 
   useEffect(() => {
-    if (!organizationId || !selectedConversationId || !messages.length) return;
+    const syncVisibility = () => setPageVisible(document.visibilityState === "visible");
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => document.removeEventListener("visibilitychange", syncVisibility);
+  }, []);
+
+  useEffect(() => {
+    if (!organizationId || !selectedConversationId || !messages.length || !pageVisible || document.visibilityState !== "visible") return;
 
     const latestMessageId = messages.reduce((latest, message) => {
+      if (Number(message?.conversation_id) !== Number(selectedConversationId)) return latest;
       const messageId = Number(message?.id);
       return Number.isSafeInteger(messageId) && messageId > latest
         ? messageId
@@ -2161,13 +2204,14 @@ export default function ProjectsTeamPage() {
     if (latestMessageId < 1) return;
 
     const previous = lastReadMessageByConversationRef.current.get(
-      selectedConversationId,
+      Number(selectedConversationId),
     );
     if (previous && previous >= latestMessageId) return;
     lastReadMessageByConversationRef.current.set(
-      selectedConversationId,
+      Number(selectedConversationId),
       latestMessageId,
     );
+    unreadRequestVersionRef.current += 1;
     setUnreadCounts((current) =>
       current.map((entry) =>
         Number(entry.conversation_id) === Number(selectedConversationId)
@@ -2179,9 +2223,12 @@ export default function ProjectsTeamPage() {
     updateConversationReadState(selectedConversationId, latestMessageId)
       .then(() => loadUnreadCounts(organizationId))
       .catch(() => {
-        lastReadMessageByConversationRef.current.delete(selectedConversationId);
+        if (lastReadMessageByConversationRef.current.get(Number(selectedConversationId)) === latestMessageId) {
+          lastReadMessageByConversationRef.current.delete(Number(selectedConversationId));
+        }
+        void loadUnreadCounts(organizationId).catch(() => {});
       });
-  }, [loadUnreadCounts, organizationId, selectedConversationId, messages]);
+  }, [loadUnreadCounts, organizationId, selectedConversationId, messages, pageVisible]);
 
   useEffect(() => {
     selectedConversationIdRef.current = selectedConversationId;
@@ -2487,6 +2534,27 @@ export default function ProjectsTeamPage() {
                 </button>
               </div>
 
+              <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+              {callLinkNotice ? (
+                <p role={callLinkNotice.error ? "alert" : "status"}
+                  className={`mt-3 shrink-0 rounded-xl border px-3 py-2 text-sm ${callLinkNotice.error ? "border-red-400/40 text-red-600 dark:text-red-300" : "border-emerald-500/40 app-text"}`}>
+                  {callLinkNotice.message}
+                </p>
+              ) : null}
+              {createdCallLink ? (
+                <div className="mt-3 shrink-0 rounded-xl border border-emerald-500/40 app-surface p-3">
+                  <label className="block text-xs font-semibold app-text-muted">
+                    {language === "fr" ? "Nouveau lien d’appel" : "New call link"}
+                    <input readOnly value={createdCallLink.share_url}
+                      onFocus={(event) => event.target.select()}
+                      className="mt-1 w-full rounded-lg border app-surface-strong px-2 py-2 text-sm app-text" />
+                  </label>
+                  <button type="button" onClick={() => void copyCallLink(createdCallLink)}
+                    className="mt-2 inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold app-text">
+                    <Clipboard className="h-3.5 w-3.5" />{t.copyCallLink}
+                  </button>
+                </div>
+              ) : null}
               <div className="mt-5 grid gap-3 rounded-2xl border app-surface p-4 md:grid-cols-2">
                 <label className="md:col-span-2">
                   <span className="text-xs font-semibold app-text-muted">
@@ -2604,7 +2672,7 @@ export default function ProjectsTeamPage() {
                 </button>
               </div>
 
-              <div className="mt-5 min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+              <div className="mt-5 space-y-2">
                 {callLinks.length ? (
                   callLinks.map((callLink) => {
                     const canCancel =
@@ -2635,6 +2703,12 @@ export default function ProjectsTeamPage() {
                                 language === "fr" ? "fr-FR" : "en-NG",
                               )} · {callLink.duration_minutes} {getPageRuntimeCopy("projectsTeam", language).minuteUnit} {callLink.max_participants} {t.teamMembers.toLowerCase()}
                             </p>
+                            {callLink.share_url && !callLinkEnded ? (
+                              <input readOnly value={callLink.share_url.startsWith("/") ? `${window.location.origin}${callLink.share_url}` : callLink.share_url}
+                                aria-label={t.copyCallLink}
+                                onFocus={(event) => event.target.select()}
+                                className="mt-2 w-full rounded-lg border app-surface-strong px-2 py-1 text-xs app-text" />
+                            ) : null}
                           </div>
                           <div className="flex flex-wrap gap-2">
                             <button
@@ -2697,6 +2771,7 @@ export default function ProjectsTeamPage() {
                     {t.noScheduledCalls}
                   </p>
                 )}
+              </div>
               </div>
             </section>
           </div>
@@ -3142,11 +3217,9 @@ export default function ProjectsTeamPage() {
                     </span>
                     {getUnreadCount(groupConversation.id) > 0 ? (
                       <span
-                        className="min-w-6 rounded-full bg-rose-500 px-1.5 py-0.5 text-center text-[11px] font-bold text-white"
+                        className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500"
                         aria-label={`${getUnreadCount(groupConversation.id)} ${t.unreadMessages}`}
-                      >
-                        {Math.min(getUnreadCount(groupConversation.id), 99)}
-                      </span>
+                      />
                     ) : null}
                   </button>
                 ) : isOwner ? (
@@ -3215,18 +3288,15 @@ export default function ProjectsTeamPage() {
                     </span>
                     {getUnreadCount(conversation.id) > 0 ? (
                       <span
-                        className="min-w-6 rounded-full bg-rose-500 px-1.5 py-0.5 text-center text-[11px] font-bold text-white"
+                        className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500"
                         aria-label={`${getUnreadCount(conversation.id)} ${t.unreadMessages}`}
-                      >
-                        {Math.min(getUnreadCount(conversation.id), 99)}
-                      </span>
+                      />
                     ) : null}
                   </button>
                 ))}
 
                 {otherMembers.length ? (
                   otherMembers.map((member) => {
-                    const status = getMemberPresenceStatus(member.user_id);
                     const memberConversation = conversations.find(
                       (conversation) => {
                         if (conversation.type !== "dm") return false;
@@ -3264,26 +3334,10 @@ export default function ProjectsTeamPage() {
                         {memberConversation &&
                         getUnreadCount(memberConversation.id) > 0 ? (
                           <span
-                            className="min-w-6 rounded-full bg-rose-500 px-1.5 py-0.5 text-center text-[11px] font-bold text-white"
+                            className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500"
                             aria-label={`${getUnreadCount(memberConversation.id)} ${t.unreadMessages}`}
-                          >
-                            {Math.min(
-                              getUnreadCount(memberConversation.id),
-                              99,
-                            )}
-                          </span>
+                      />
                         ) : null}
-                        <span
-                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                            status === "online"
-                              ? "bg-emerald-400"
-                              : status === "in_call"
-                                ? "bg-purple-400"
-                                : "bg-neutral-500"
-                          }`}
-                          aria-label={t[status] || titleCase(status)}
-                          title={t[status] || titleCase(status)}
-                        />
                       </button>
                     );
                   })
@@ -3416,7 +3470,7 @@ export default function ProjectsTeamPage() {
             <div className="flex min-h-0 flex-1 flex-col">
               <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
                 {selectedConversation && messages.length ? (
-                  messages.map((message) => {
+                  messages.filter((message) => Number(message.conversation_id) === Number(selectedConversationId)).map((message) => {
                     const isMine = message.sender_user_id === currentUserId;
                     const callSessionId = getMessageCallSessionId(message);
                     const messageCallState = getMessageCallState(message);
@@ -3570,11 +3624,7 @@ export default function ProjectsTeamPage() {
                       </div>
                     );
                   })
-                ) : selectedConversation ? (
-                  <div className="rounded-xl border app-surface p-4 text-sm app-text-muted">
-                    {t.noMessagesOrCalls}
-                  </div>
-                ) : (
+                ) : selectedConversation ? null : (
                   <div className="flex h-full min-h-[20rem] items-center justify-center">
                     {documentShareOpen ? (
                       <section className="w-full max-w-md rounded-3xl border app-surface p-5 shadow-xl">

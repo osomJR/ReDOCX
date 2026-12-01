@@ -170,6 +170,21 @@ def issue_ticket(feature, raw, request, response, user):
         raise error(503,'staged_upload_unavailable','Large uploads are temporarily unavailable.')
     owner = owner_for(feature,request,user,response)
     manifest,total = validate_manifest(feature,raw,user)
+    with get_db() as conn:
+        return issue_validated_ticket(conn, feature, owner, manifest, authenticated=user is not None)
+
+
+def issue_validated_ticket(conn, feature, owner, manifest, *, authenticated):
+    """Internal transport helper: callers MUST authorize and validate manifest first.
+
+    Uses the caller's transaction, so team admission and global rate limits
+    commit together. Not an HTTP endpoint; analyzer validation remains unchanged.
+    """
+    if not enabled():
+        raise error(503,'staged_upload_unavailable','Large uploads are temporarily unavailable.')
+    total = sum(item['size'] for item in manifest)
+    if not manifest or total <= 0 or total > number('RAILWAY_UPLOAD_MAX_REQUEST_BYTES', 10*1024*MB):
+        raise error(413,'staged_upload_size_exceeded','Selection is outside the staged upload size limits.')
     ticket = str(uuid4())
     ttl = number('RAILWAY_UPLOAD_URL_TTL_SECONDS',900)
     if ttl > 1800:
@@ -184,26 +199,24 @@ def issue_ticket(feature, raw, request, response, user):
     except Exception:
         log.warning('Staged upload signing failed')
         raise error(503,'staged_upload_unavailable','Could not authorize the upload. Try again.') from None
-    # Serialize admission across all replicas. Reservations remain counted even after cleanup.
-    with get_db() as conn:
-        with conn.cursor() as cur:
-            cur.execute('SELECT pg_advisory_xact_lock(723019462)')
-            cur.execute("""SELECT COALESCE(SUM(total_bytes),0) AS global_bytes,
-                COALESCE(SUM(total_bytes) FILTER (WHERE owner_id=%s),0) AS own_bytes,
-                COALESCE(SUM(total_bytes) FILTER (WHERE owner_id LIKE 'anonymous:%%'),0) AS guest_bytes,
-                COUNT(*) FILTER (WHERE owner_id=%s) AS own_count, COUNT(*) AS global_count
-                FROM redocx_staged_uploads WHERE created_at > now()-interval '1 hour'""",(owner,owner))
-            global_bytes,own_bytes,guest_bytes,own_count,global_count = row_values(cur.fetchone())
-            own_limit = number('RAILWAY_UPLOAD_OWNER_HOURLY_BYTES',20*1024*MB) if user else number('RAILWAY_UPLOAD_GUEST_HOURLY_BYTES',500*MB)
-            if (global_bytes+total>number('RAILWAY_UPLOAD_GLOBAL_HOURLY_BYTES',100*1024*MB)
-                or own_bytes+total>own_limit or own_count>=number('RAILWAY_UPLOAD_OWNER_HOURLY_TICKETS',60)
-                or global_count>=number('RAILWAY_UPLOAD_GLOBAL_HOURLY_TICKETS',2000)
-                or (user is None and guest_bytes+total>number('RAILWAY_UPLOAD_GUEST_GLOBAL_HOURLY_BYTES',10*1024*MB))):
-                raise error(429,'staged_upload_rate_limited','Large-upload capacity reached. Try again later.')
-            cur.execute("""INSERT INTO redocx_staged_uploads(id,owner_id,feature,manifest,total_bytes,expires_at,cleanup_at)
-                VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second',now()+(%s+1800)*interval '1 second')""",
-                (ticket,owner,feature,json.dumps(manifest),total,ttl,ttl))
-        conn.commit()
+    # Serialize admission across all replicas, including team and analyzer uploads.
+    with conn.cursor() as cur:
+        cur.execute('SELECT pg_advisory_xact_lock(723019462)')
+        cur.execute("""SELECT COALESCE(SUM(total_bytes),0) AS global_bytes,
+            COALESCE(SUM(total_bytes) FILTER (WHERE owner_id=%s),0) AS own_bytes,
+            COALESCE(SUM(total_bytes) FILTER (WHERE owner_id LIKE 'anonymous:%%'),0) AS guest_bytes,
+            COUNT(*) FILTER (WHERE owner_id=%s) AS own_count, COUNT(*) AS global_count
+            FROM redocx_staged_uploads WHERE created_at > now()-interval '1 hour'""",(owner,owner))
+        global_bytes,own_bytes,guest_bytes,own_count,global_count = row_values(cur.fetchone())
+        own_limit = number('RAILWAY_UPLOAD_OWNER_HOURLY_BYTES',20*1024*MB) if authenticated else number('RAILWAY_UPLOAD_GUEST_HOURLY_BYTES',500*MB)
+        if (global_bytes+total>number('RAILWAY_UPLOAD_GLOBAL_HOURLY_BYTES',100*1024*MB)
+            or own_bytes+total>own_limit or own_count>=number('RAILWAY_UPLOAD_OWNER_HOURLY_TICKETS',60)
+            or global_count>=number('RAILWAY_UPLOAD_GLOBAL_HOURLY_TICKETS',2000)
+            or (not authenticated and guest_bytes+total>number('RAILWAY_UPLOAD_GUEST_GLOBAL_HOURLY_BYTES',10*1024*MB))):
+            raise error(429,'staged_upload_rate_limited','Large-upload capacity reached. Try again later.')
+        cur.execute("""INSERT INTO redocx_staged_uploads(id,owner_id,feature,manifest,total_bytes,expires_at,cleanup_at)
+            VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second',now()+(%s+1800)*interval '1 second')""",
+            (ticket,owner,feature,json.dumps(manifest),total,ttl,ttl))
     return {'upload_id':ticket,'uploads':posts,'expires_in':ttl}
 
 
