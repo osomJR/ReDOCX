@@ -1519,6 +1519,8 @@ def delete_local_account_data(
         ),
     )
 
+    counts["team_invitation_receipts"] = execute_if_relation_exists(conn, "team_invitation_receipts", "DELETE FROM team_invitation_receipts WHERE recipient_user_id=%s", (normalized_user_id,))
+    counts["team_invitation_attempts"] = execute_if_relation_exists(conn, "team_invitation_attempts", "DELETE FROM team_invitation_attempts WHERE actor_user_id=%s", (normalized_user_id,))
     counts["team_realtime_outbox"] = execute_if_relation_exists(
         conn,
         "team_realtime_outbox",
@@ -1612,17 +1614,11 @@ def delete_local_account_data(
         (deleted_marker, normalized_user_id),
     )
 
-    counts["conversation_message_attachments"] = execute_if_relation_exists(
-        conn,
-        "conversation_message_attachments",
-        """
-        UPDATE conversation_message_attachments
-        SET uploaded_by_user_id = %s
-        WHERE uploaded_by_user_id = %s
-        """,
-        (deleted_marker, normalized_user_id),
-    )
-
+    if relation_exists(conn, "conversation_message_attachments"):
+        from backend.team_attachment_security import pseudonymize_attachment_uploader
+        counts["conversation_message_attachments"] = pseudonymize_attachment_uploader(
+            conn, normalized_user_id, deleted_marker
+        )
     counts["team_attachment_security_events"] = execute_if_relation_exists(
         conn,
         "team_attachment_security_events",
@@ -1925,7 +1921,13 @@ def get_account_me(
                 entitlement_payload = None
                 entitlement = get_user_entitlement(current_user.user_id, conn=conn)
             else:
-                raise HTTPException(503, detail={"error": "account_operation_pending", "message": "Account status is being updated."})
+                # A read-only snapshot cannot provision rows or extend paid access.
+                with conn.cursor() as cur:
+                    cur.execute("SELECT appearance FROM user_settings WHERE user_id=%s", (current_user.user_id,))
+                    setting = cur.fetchone()
+                settings = {"appearance": setting[0] if setting else "system"}
+                entitlement_payload = None
+                entitlement = get_user_entitlement(current_user.user_id, conn=conn, ensure_subscription=False)
 
         return {
             "user": {

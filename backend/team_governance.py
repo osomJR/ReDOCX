@@ -705,6 +705,8 @@ def search_messages(
                   ON member.conversation_id = cm.conversation_id
                  AND member.user_id = %s
                  AND member.status = 'active'
+                 AND member.organization_id = cm.organization_id
+                 AND cm.created_at >= member.joined_at
                 CROSS JOIN LATERAL WEBSEARCH_TO_TSQUERY('simple', %s) AS query(search_query)
                 WHERE cm.organization_id = %s
                   AND cm.deleted_at IS NULL

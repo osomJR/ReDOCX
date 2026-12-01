@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
@@ -188,7 +189,9 @@ def _all_joined_participants_consented(
             (recording_id,),
         )
         consented = {str(row[0]) for row in cur.fetchall()}
-    return set(joined).issubset(consented)
+        cur.execute("SELECT user_id FROM call_participants WHERE call_session_id=%s AND status IN ('connecting','joined')",(call_session_id,))
+        potentially_connected={str(row[0]) for row in cur.fetchall()}
+    return potentially_connected.issubset(consented)
 
 
 def _require_joined_participant(
@@ -289,18 +292,20 @@ def _boto3_client():
 async def start_recording_egress(recording_id: int) -> None:
     queued: list[dict[str, Any]] = []
     storage_key = ""
+    egress_id = ""
     call: dict[str, Any] | None = None
     recording: dict[str, Any] | None = None
     try:
         def _claim() -> tuple[dict[str, Any], dict[str, Any], list[str], str] | None:
             with get_db() as conn:
-                current = _load_recording(conn, recording_id, for_update=True)
-                if current["status"] != "requested":
-                    return None
+                current = _load_recording(conn, recording_id)
                 current_call = _select_call(
                     conn, int(current["call_session_id"]), for_update=True
                 )
-                if current_call["status"] != "active" or not organization_has_paid_access(
+                current = _load_recording(conn, recording_id, for_update=True)
+                if current["status"] != "requested":
+                    return None
+                if not _recording_policy(conn,int(current_call["organization_id"]))[0] or current_call["status"] != "active" or not organization_has_paid_access(
                     conn, int(current_call["organization_id"]),
                 ):
                     with conn.cursor() as cur:
@@ -385,21 +390,25 @@ async def start_recording_egress(recording_id: int) -> None:
             dict[str, Any], dict[str, Any], list[dict[str, Any]], bool
         ]:
             with get_db() as conn:
-                current_call = _select_call(conn, int(call["id"]))
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("recording-egress:"+egress_id,))
+                current_call = _select_call(conn, int(call["id"]), for_update=True)
+                current = _load_recording(conn,recording_id,for_update=True)
+                allowed = current_call["status"]=="active" and _recording_policy(conn,int(current_call["organization_id"]))[0] and organization_has_paid_access(conn,int(current_call["organization_id"])) and _all_joined_participants_consented(conn,recording_id=recording_id,call_session_id=int(current_call["id"]))
                 with conn.cursor() as cur:
                     cur.execute(
                         """
                         UPDATE call_recordings
                         SET status = CASE
-                                WHEN status = 'starting' THEN 'recording'
-                                ELSE status
+                                WHEN status = 'starting' AND %s THEN 'recording'
+                                ELSE 'stopping'
                             END,
                             egress_id = %s,
                             started_at = COALESCE(started_at, NOW())
                         WHERE id = %s AND status IN ('starting', 'stopping')
                         RETURNING status
                         """,
-                        (egress_id, recording_id),
+                        (allowed, egress_id, recording_id),
                     )
                     state_row = cur.fetchone()
                 current = _load_recording(conn, recording_id)
@@ -425,6 +434,7 @@ async def start_recording_egress(recording_id: int) -> None:
             _mark_recording
         )
         _publish_committed_realtime_events_best_effort(queued)
+        await _drain_early_recording_events(egress_id)
         if should_stop:
             async with livekit_api.LiveKitAPI() as livekit:
                 await livekit.egress.stop_egress(
@@ -433,6 +443,22 @@ async def start_recording_egress(recording_id: int) -> None:
     except Exception as exc:
         logger.exception("Could not start call recording %s.", recording_id)
 
+        if egress_id:
+            # Never discard a known provider identifier when DB binding or stop fails.
+            def _retain_stop():
+                with get_db() as conn, conn.cursor() as cur:
+                    cur.execute("UPDATE call_recordings SET egress_id=%s,status='stopping',failure_reason=CASE WHEN failure_reason='participant_revoked_consent' THEN failure_reason ELSE 'provider_start_uncertain' END WHERE id=%s AND status IN ('starting','recording','stopping')",(egress_id,recording_id))
+            try:
+                await anyio.to_thread.run_sync(_retain_stop)
+            except Exception:
+                logger.exception("Could not retain provider egress identifier.")
+            try:
+                from livekit import api as livekit_api
+                async with livekit_api.LiveKitAPI() as livekit:
+                    await livekit.egress.stop_egress(livekit_api.StopEgressRequest(egress_id=egress_id))
+            except Exception:
+                logger.exception("Provider egress stop needs reconciliation.")
+            return
         def _mark_failed() -> list[dict[str, Any]]:
             with get_db() as conn:
                 with conn.cursor() as cur:
@@ -489,7 +515,7 @@ async def stop_recording_egress(recording_id: int, reason: str = "user_stopped")
                     cur.execute(
                         """
                         UPDATE call_recordings
-                        SET status = 'stopping', failure_reason = NULL
+                        SET status = 'stopping', failure_reason = CASE WHEN failure_reason='participant_revoked_consent' THEN failure_reason ELSE NULL END
                         WHERE id = %s
                         """,
                         (recording_id,),
@@ -529,7 +555,7 @@ async def stop_recording_egress(recording_id: int, reason: str = "user_stopped")
             cur.execute(
                 """
                 UPDATE call_recordings
-                SET failure_reason = %s
+                SET failure_reason = CASE WHEN failure_reason='participant_revoked_consent' THEN failure_reason ELSE %s END
                 WHERE id = %s AND status = 'stopping'
                 """,
                 (
@@ -753,7 +779,10 @@ def set_call_recording_consent(
                         """,
                         (recording_id,),
                     )
-        if not payload.consent and recording["status"] == "requested":
+        if not payload.consent and recording["status"] in {"starting","recording","stopping"}:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE call_recordings SET status='stopping',failure_reason='participant_revoked_consent' WHERE id=%s AND status IN ('starting','recording','stopping')",(recording_id,))
+        if not payload.consent:
             recording = _load_recording(conn, recording_id)
         recipients = [
             str(item["user_id"])
@@ -894,11 +923,7 @@ def list_call_recordings(
             conn, int(call["organization_id"]), current_user
         )
         participant = _select_participant(conn, call_session_id, current_user.user_id)
-        role = str(access["membership"].get("role") or "")
-        if not _has_participated_in_call(participant) and role not in {
-            "owner",
-            "admin",
-        }:
+        if not _has_participated_in_call(participant):
             raise HTTPException(status_code=403, detail="Call participation is required.")
         with conn.cursor() as cur:
             cur.execute(
@@ -906,9 +931,11 @@ def list_call_recordings(
                 SELECT {RECORDING_COLUMNS}
                 FROM call_recordings
                 WHERE call_session_id = %s AND status <> 'deleted'
+                  AND (retention_expires_at IS NULL OR retention_expires_at>clock_timestamp())
+                  AND EXISTS(SELECT 1 FROM call_recording_consents c WHERE c.recording_id=call_recordings.id AND c.user_id=%s AND c.revoked_at IS NULL)
                 ORDER BY id DESC
                 """,
-                (call_session_id,),
+                (call_session_id,current_user.user_id),
             )
             recordings = [_recording_to_public(row) for row in cur.fetchall()]
     return {"success": True, "recordings": recordings}
@@ -926,11 +953,7 @@ def download_call_recording(
             conn, int(call["organization_id"]), current_user
         )
         participant = _select_participant(conn, call_session_id, current_user.user_id)
-        role = str(access["membership"].get("role") or "")
-        if not _has_participated_in_call(participant) and role not in {
-            "owner",
-            "admin",
-        }:
+        if not _has_participated_in_call(participant):
             raise HTTPException(status_code=403, detail="Call participation is required.")
         recording = _load_recording(conn, recording_id)
         if (
@@ -938,8 +961,14 @@ def download_call_recording(
             or recording["status"] != "completed"
             or not recording.get("storage_key")
             or recording.get("deleted_at")
+            or not recording.get("retention_expires_at")
+            or recording["retention_expires_at"] <= datetime.now(timezone.utc)
         ):
             raise HTTPException(status_code=404, detail="Recording is not available.")
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM call_recording_consents WHERE recording_id=%s AND user_id=%s AND revoked_at IS NULL",(recording_id,current_user.user_id))
+            if cur.fetchone() is None:
+                raise HTTPException(403,detail="Recording consent is required.")
         insert_team_audit_event(
             conn,
             organization_id=int(call["organization_id"]),
@@ -1025,7 +1054,7 @@ async def reconcile_recording_for_room(room_name: str) -> None:
             if status == "stopping":
                 return "stop", recording_id
             if status in {"starting", "recording"} and (
-                call["status"] != "active" or joined_count < 2
+                call["status"] != "active" or joined_count < 2 or not _recording_policy(conn,int(call["organization_id"]))[0] or not organization_has_paid_access(conn,int(call["organization_id"])) or not _all_joined_participants_consented(conn,recording_id=recording_id,call_session_id=int(call["id"]))
             ):
                 return "stop", recording_id
             return None
@@ -1078,12 +1107,19 @@ async def handle_livekit_egress_event(event: Any) -> dict[str, Any] | None:
     ):
         with get_db() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",("recording-egress:"+egress_id,))
                 cur.execute(
                     "SELECT id FROM call_recordings WHERE egress_id = %s FOR UPDATE",
                     (egress_id,),
                 )
                 row = cur.fetchone()
             if row is None:
+                room_name=str(getattr(info,"room_name","") or "").strip()
+                with conn.cursor() as cur:
+                    cur.execute("SELECT 1 FROM call_recordings r JOIN call_sessions s ON s.id=r.call_session_id WHERE s.livekit_room_name=%s AND r.status IN ('starting','stopping') AND r.egress_id IS NULL",(room_name,))
+                    if room_name and cur.fetchone():
+                        cur.execute("INSERT INTO team_recording_early_events(event_id,egress_id,room_name,event_type,status_text,failed,file_size,provider_created_at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(event_id) DO NOTHING",(event_id,egress_id,room_name,event_type,status_text,bool(error_text),file_size,event_at))
+                        return {"buffered":True,"event_id":event_id}
                 return None
             recording_id = int(row[0])
             recording_before = _load_recording(conn, recording_id)
@@ -1132,12 +1168,15 @@ async def handle_livekit_egress_event(event: Any) -> dict[str, Any] | None:
                     "reason": "terminal_recording_state",
                     "event_id": event_id,
                 }
-            completed = event_type == "egress_ended" and not error_text and "failed" not in status_text
+            revoked=recording_before.get("failure_reason")=="participant_revoked_consent"
+            if revoked and event_type=="egress_ended":error_for_state="participant_revoked_consent"
+            else:error_for_state=error_text
+            completed = event_type == "egress_ended" and not error_for_state and "failed" not in status_text
             next_status = (
                 "completed"
                 if completed
                 else "failed"
-                if event_type == "egress_ended" and (error_text or "failed" in status_text)
+                if event_type == "egress_ended" and (error_for_state or "failed" in status_text)
                 else "recording"
             )
             if (
@@ -1179,7 +1218,7 @@ async def handle_livekit_egress_event(event: Any) -> dict[str, Any] | None:
                         next_status,
                         file_size,
                         next_status,
-                        (error_text or status_text or "egress_failed")[:500],
+                        (error_for_state or status_text or "egress_failed")[:500],
                         next_status,
                         retention_days,
                         recording_id,
@@ -1233,6 +1272,21 @@ async def handle_livekit_egress_event(event: Any) -> dict[str, Any] | None:
     if queued is not None:
         _publish_committed_realtime_events_best_effort([queued])
     return {"processed": True, "recording_id": int(recording["id"])}
+
+
+async def _drain_early_recording_events(egress_id):
+    from types import SimpleNamespace
+    def _read():
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT event_id,event_type,status_text,failed,file_size,provider_created_at,room_name FROM team_recording_early_events WHERE egress_id=%s ORDER BY provider_created_at,event_id",(egress_id,))
+            return cur.fetchall()
+    for event_id,event_type,status,failed,size,created,room in await anyio.to_thread.run_sync(_read):
+        result=await handle_livekit_egress_event(SimpleNamespace(id=event_id,event=event_type,created_at=int(created.timestamp()),egress_info=SimpleNamespace(egress_id=egress_id,room_name=room,status=status,error="provider_failed" if failed else "",file_results=[] if size is None else [SimpleNamespace(size=size)])))
+        if result and (result.get("processed") or result.get("duplicate") or result.get("reason")=="terminal_recording_state"):
+            def _delete():
+                with get_db() as conn,conn.cursor() as cur:
+                    cur.execute("DELETE FROM team_recording_early_events WHERE event_id=%s",(event_id,))
+            await anyio.to_thread.run_sync(_delete)
 
 
 def purge_expired_call_recordings_sync(limit: int = 25) -> int:
@@ -1413,6 +1467,14 @@ async def _reconciliation_loop() -> None:
     )
     while not _RECONCILIATION_STOP.is_set():
         try:
+            def _bound_early():
+                with get_db() as conn,conn.cursor() as cur:
+                    cur.execute("SELECT DISTINCT e.egress_id FROM team_recording_early_events e JOIN call_recordings r ON r.egress_id=e.egress_id LIMIT 100")
+                    ids=[row[0] for row in cur.fetchall()]
+                    cur.execute("DELETE FROM team_recording_early_events WHERE received_at<clock_timestamp()-interval '1 day'")
+                    return ids
+            for egress in await anyio.to_thread.run_sync(_bound_early):
+                await _drain_early_recording_events(egress)
             room_names = await anyio.to_thread.run_sync(_open_recording_room_names)
             for room_name in room_names:
                 await reconcile_recording_for_room(room_name)

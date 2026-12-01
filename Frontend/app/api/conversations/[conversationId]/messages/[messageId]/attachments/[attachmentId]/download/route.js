@@ -56,7 +56,7 @@ function isPositiveId(value) {
   return /^[1-9][0-9]*$/u.test(String(value || ""));
 }
 
-export async function GET(_req, context) {
+export async function GET(req, context) {
   const accessToken = await getRequiredAccessToken();
   if (!accessToken) {
     return secureJson(
@@ -90,11 +90,16 @@ export async function GET(_req, context) {
         Accept: "application/octet-stream, application/json",
         Authorization: `Bearer ${accessToken}`,
         "X-Request-ID": crypto.randomUUID(),
+        "X-ReDOCX-Bucket-Download":"1",
+        "X-ReDOCX-Bucket-Descriptor":"1",
       },
       cache: "no-store",
       redirect: "manual",
     });
 
+    const marker=backendRes.headers.get("X-ReDOCX-Bucket-Delivery");
+    if(backendRes.ok && marker==="1")return new Response(backendRes.body,{status:backendRes.status,headers:{"Content-Type":"application/json","Cache-Control":"private, no-store","X-ReDOCX-Bucket-Delivery":"1"}});
+    if(backendRes.status>=300&&backendRes.status<400 || backendRes.ok&&Number(backendRes.headers.get("content-length"))>=4*1024*1024)return secureJson({error:"attachment_service_unavailable"},503);
     const responseHeaders = new Headers();
     for (const name of SAFE_RESPONSE_HEADERS) {
       const value = backendRes.headers.get(name);

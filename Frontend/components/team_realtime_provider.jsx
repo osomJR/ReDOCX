@@ -18,6 +18,9 @@ import TeamCallRoom from "@/components/team_call_room";
 import {
   TEAM_REALTIME_ACK_TIMEOUT_MS,
   advanceRealtimeCursor,
+  clearRealtimeOrganizationState,
+  clearOtherRealtimeOutboxes,
+  hasPendingRealtimeMessages,
   loadRealtimeOutbox,
   readRealtimeCursor,
   reconnectDelayWithJitter,
@@ -234,10 +237,13 @@ function dispatchTeamInvitationRealtimeEvent(event) {
 function clearRevokedOrganizationCache(userId, organizationId) {
   if (typeof window === "undefined" || !userId || !organizationId) return;
 
-  window.sessionStorage.removeItem(
-    `redocx:team-messages:v1:${userId}:${organizationId}`,
-  );
-  window.localStorage.removeItem(missedCallCursorKey(userId, organizationId));
+  clearRealtimeOrganizationState(userId,organizationId);
+  try{
+    for(const version of [1,2])window.sessionStorage.removeItem(`redocx:team-messages:v${version}:${userId}:${organizationId}`);
+    window.sessionStorage.removeItem(`redocx:team-page:v1:${userId}`);
+    window.localStorage.removeItem(missedCallCursorKey(userId,organizationId));
+  }catch{}
+
 }
 
 function missedCallCursorKey(userId, organizationId) {
@@ -458,7 +464,11 @@ export default function TeamRealtimeProvider({ children }) {
     useAccount();
   const t = copy[language] || copy.en;
 
-  const [activeNotification, setActiveNotification] = useState(null);
+  const [notifications,setNotifications]=useState([]);
+  const activeNotification=notifications[0]||null;
+  function enqueueNotification(item){setNotifications(current=>current.some(n=>n.id===item.id)?current:[...current,item]);}
+  function setActiveNotification(value){setNotifications(current=>typeof value==="function"?(current.length?[value(current[0]),...current.slice(1)].filter(Boolean):current):value?[value]:[]);}
+  function dismissNotification(){setNotifications(current=>current.slice(1));}
   const [incomingCall, setIncomingCall] = useState(null);
   const [incomingCallBusy, setIncomingCallBusy] = useState(false);
   const [activeCall, setActiveCall] = useState(null);
@@ -484,6 +494,8 @@ export default function TeamRealtimeProvider({ children }) {
   const seenRealtimeEventIdsRef = useRef(new Set());
   const pendingMessageAckTimersRef = useRef(new Map());
   const outboxFlushPromiseRef = useRef(null);
+  const replayRunningRef = useRef(false);
+  const replayScopeRef = useRef("");
   const pendingCallTelemetryRef = useRef([]);
 
   const organizationId = entitlement?.organization_id || null;
@@ -539,10 +551,10 @@ export default function TeamRealtimeProvider({ children }) {
           item.body,
           { clientMessageId: item.clientMessageId },
         );
-        removePendingMessage(item.clientMessageId);
         const message = result?.message;
+        if (!message?.id) throw new Error("Message commit was not confirmed.");
         if (message?.id) {
-          advanceRealtimeCursor(user.id, organizationId, message.id);
+          removePendingMessage(item.clientMessageId);
           dispatchTeamRealtimeEvent(
             withRealtimeContract({
               type: "message.ack",
@@ -558,15 +570,7 @@ export default function TeamRealtimeProvider({ children }) {
         }
         return result;
       } catch (error) {
-        window.dispatchEvent(
-          new CustomEvent("team-message-send-failed", {
-            detail: {
-              client_message_id: item.clientMessageId,
-              conversation_id: item.conversationId,
-              message: error?.message || "Could not send message.",
-            },
-          }),
-        );
+        dispatchTeamRealtimeEvent(withRealtimeContract({type:"message.failed",organization_id:organizationId,client_message_id:item.clientMessageId,conversation_id:item.conversationId,code:error?.code||"TEAM_REQUEST_FAILED",message:error?.message||"Could not send message."}));
         return null;
       }
     },
@@ -591,28 +595,32 @@ export default function TeamRealtimeProvider({ children }) {
   }, [organizationId, sendPendingMessageOverRest, user?.id]);
 
   const replayMissedMessages = useCallback(async () => {
-    if (!user?.id || !organizationId) return;
-    let cursor = readRealtimeCursor(user.id, organizationId);
-
-    for (let page = 0; page < 10; page += 1) {
-      const result = await replayOrganizationMessages(organizationId, {
-        afterMessageId: cursor,
-        limit: 200,
-      });
-      const events = Array.isArray(result?.events) ? result.events : [];
-      if (!events.length) break;
-
-      for (const event of events) {
-        if (!validateRealtimeServerEvent(event) || !event.message?.id) continue;
-        cursor = Math.max(cursor, Number(event.message.id));
-        dispatchTeamRealtimeEvent(event);
-        const notification = buildNotificationFromEvent(event, user.id, t);
-        if (notification) setActiveNotification(notification);
+    if(!user?.id||!organizationId||replayRunningRef.current)return;
+    const scope=`${user.id}:${organizationId}`;
+    replayRunningRef.current=true;
+    try{
+      let cursor=readRealtimeCursor(user.id,organizationId);
+      for(let page=0;page<10;page++){
+        if(replayScopeRef.current!==scope)return;
+        const result=await replayOrganizationMessages(organizationId,{afterSequence:cursor,limit:200});
+        if(replayScopeRef.current!==scope)return;
+        const events=Array.isArray(result?.events)?result.events:[];
+        if(!events.length)break;
+        for(const event of events){
+          const sequence=Number(event.replay_sequence);
+          if(!validateRealtimeServerEvent(event)||!event.message?.id||!Number.isSafeInteger(sequence)||sequence<=cursor)throw new Error("Invalid replay sequence");
+          if(!isDuplicateRealtimeEvent(event,seenRealtimeEventIdsRef.current)){
+            dispatchTeamRealtimeEvent(event);
+            const notification=buildNotificationFromEvent(event,user.id,t);
+            if(notification)enqueueNotification(notification);
+          }
+          cursor=sequence;
+          advanceRealtimeCursor(user.id,organizationId,cursor);
+        }
+        if(!result?.has_more)break;
       }
-      advanceRealtimeCursor(user.id, organizationId, cursor);
-      if (!result?.has_more) break;
-    }
-  }, [organizationId, t, user?.id]);
+    }finally{replayRunningRef.current=false;}
+  },[organizationId,t,user?.id]);
 
   const replayMissedCalls = useCallback(async () => {
     if (!user?.id || !organizationId) return;
@@ -630,12 +638,26 @@ export default function TeamRealtimeProvider({ children }) {
         cursor = Math.max(cursor, Number(event.call.id));
         dispatchTeamRealtimeEvent(event);
         const notification = buildNotificationFromEvent(event, user.id, t);
-        if (notification) setActiveNotification(notification);
+        if (notification) enqueueNotification(notification);
       }
       advanceMissedCallCursor(user.id, organizationId, cursor);
       if (!result?.has_more) break;
     }
   }, [organizationId, t, user?.id]);
+
+  useEffect(()=>{
+    clearOtherRealtimeOutboxes(user?.id);
+    const warn=(event)=>{if(hasPendingRealtimeMessages()){event.preventDefault();event.returnValue="";}};
+    window.addEventListener("beforeunload",warn);
+    return()=>window.removeEventListener("beforeunload",warn);
+  },[user?.id]);
+  useEffect(()=>{
+    if(!canConnectRealtime)return;
+    replayScopeRef.current=`${user.id}:${organizationId}`;
+    const retry=()=>{if(document.visibilityState==="visible"){void replayMissedMessages().catch(()=>{});void flushDurableOutbox();}};
+    const interval=window.setInterval(retry,15000);window.addEventListener("focus",retry);
+    return()=>{replayScopeRef.current="";window.clearInterval(interval);window.removeEventListener("focus",retry);};
+  },[canConnectRealtime,organizationId,user?.id,replayMissedMessages,flushDurableOutbox]);
 
   useEffect(() => {
     if (!callError) return undefined;
@@ -723,7 +745,7 @@ export default function TeamRealtimeProvider({ children }) {
     }
 
     notificationTimerRef.current = window.setTimeout(() => {
-      setActiveNotification(null);
+      dismissNotification();
     }, NOTIFICATION_VISIBLE_MS);
 
     return () => {
@@ -834,6 +856,7 @@ export default function TeamRealtimeProvider({ children }) {
             )
           ) {
             accountReconnectAttemptRef.current = 0;
+            dispatchTeamInvitationRealtimeEvent({type:"account.realtime.connected"});
             return;
           }
 
@@ -843,6 +866,7 @@ export default function TeamRealtimeProvider({ children }) {
             return;
           }
 
+          if(event.type === "organization.access.revoked" && event.organization_id)clearRevokedOrganizationCache(user.id,event.organization_id);
           dispatchTeamRealtimeEvent(event);
 
           if (String(event.type || "").startsWith("organization.invitation.")) {
@@ -1023,6 +1047,7 @@ export default function TeamRealtimeProvider({ children }) {
             (!event.user_id || String(event.user_id) === String(user.id))
           ) {
             organizationAuthFailedRef.current = true;
+            replayScopeRef.current="";
             clearRevokedOrganizationCache(user.id, organizationId);
             activeCallRef.current = null;
             setActiveCall(null);
@@ -1052,18 +1077,15 @@ export default function TeamRealtimeProvider({ children }) {
           if (
             ["message.ack", "message.persisted", "message.created"].includes(
               event.type,
-            ) && eventClientMessageId
+            ) && eventClientMessageId && (event.type === "message.ack" || String(event.message?.sender_user_id || "") === String(user.id))
           ) {
             removePendingMessage(eventClientMessageId);
           }
           if (event.type === "message.failed" && eventClientMessageId) {
-            removePendingMessage(eventClientMessageId);
+            // Keep the message until a confirmed commit or an explicit user discard.
             window.dispatchEvent(
               new CustomEvent("team-message-send-failed", { detail: event }),
             );
-          }
-          if (event.message?.id) {
-            advanceRealtimeCursor(user.id, organizationId, event.message.id);
           }
 
           if (
@@ -1192,7 +1214,7 @@ export default function TeamRealtimeProvider({ children }) {
             t,
           );
           if (nextNotification) {
-            setActiveNotification(nextNotification);
+            enqueueNotification(nextNotification);
           }
         };
 
@@ -1719,7 +1741,7 @@ export default function TeamRealtimeProvider({ children }) {
     if (!activeNotification) return;
 
     const targetUrl = activeNotification.targetUrl || "/team";
-    setActiveNotification(null);
+    dismissNotification();
     router.push(targetUrl);
   }
 
@@ -1893,7 +1915,7 @@ export default function TeamRealtimeProvider({ children }) {
 
             <button
               type="button"
-              onClick={() => setActiveNotification(null)}
+              onClick={dismissNotification}
               aria-label={t.close}
               className="rounded-xl border app-surface p-2 app-text-soft transition hover:text-[var(--app-text)]"
             >

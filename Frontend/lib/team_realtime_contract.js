@@ -6,6 +6,8 @@ export { TEAM_REALTIME_EVENT_VERSION };
 export const TEAM_REALTIME_ACK_TIMEOUT_MS = 6_000;
 export const TEAM_REALTIME_OUTBOX_MAX_ITEMS = 200;
 
+const pendingOutboxes = new Map();
+
 const CONTROL_EVENT_TYPES = new Set([
   "auth_failed",
   "error",
@@ -48,30 +50,30 @@ export function realtimeOutboxKey(userId, organizationId) {
 }
 
 export function realtimeCursorKey(userId, organizationId) {
-  return `redocx:team-realtime-cursor:v1:${userId}:${organizationId}`;
+  return `redocx:team-realtime-cursor:v2:${userId}:${organizationId}`;
 }
 
 export function loadRealtimeOutbox(userId, organizationId) {
-  if (typeof window === "undefined") return [];
-  return parseStoredArray(
-    window.localStorage.getItem(realtimeOutboxKey(userId, organizationId)),
-  ).filter(
-    (item) =>
-      item &&
-      Number(item.conversationId) > 0 &&
-      String(item.body || "").trim() &&
-      String(item.clientMessageId || "").trim(),
-  );
+  if(typeof window === "undefined")return [];
+  const key=realtimeOutboxKey(userId,organizationId);
+  try{window.localStorage.removeItem(key);}catch{}
+  return [...(pendingOutboxes.get(key)||[])];
 }
-
 export function saveRealtimeOutbox(userId, organizationId, items) {
-  if (typeof window === "undefined") return;
-  const bounded = items.slice(-TEAM_REALTIME_OUTBOX_MAX_ITEMS);
-  window.localStorage.setItem(
-    realtimeOutboxKey(userId, organizationId),
-    JSON.stringify(bounded),
-  );
+  if(typeof window === "undefined")return;
+  if(items.length>TEAM_REALTIME_OUTBOX_MAX_ITEMS)throw new Error("Pending message queue is full. Retry unsent messages before sending more.");
+  const key=realtimeOutboxKey(userId,organizationId);
+  if(items.length)pendingOutboxes.set(key,[...items]);else pendingOutboxes.delete(key);
 }
+export function clearRealtimeOrganizationState(userId,organizationId){
+  saveRealtimeOutbox(userId,organizationId,[]);
+  try{window.localStorage.removeItem(realtimeOutboxKey(userId,organizationId));window.localStorage.removeItem(realtimeCursorKey(userId,organizationId));window.localStorage.removeItem(`redocx:team-realtime-cursor:v1:${userId}:${organizationId}`);}catch{}
+}
+export function clearOtherRealtimeOutboxes(userId){
+  for(const key of pendingOutboxes.keys())if(!userId||!key.startsWith(`redocx:team-realtime-outbox:v1:${userId}:`))pendingOutboxes.delete(key);
+  if(typeof window!=="undefined")try{for(let i=window.localStorage.length-1;i>=0;i--){const key=window.localStorage.key(i);if(key?.startsWith("redocx:team-realtime-outbox:v1:"))window.localStorage.removeItem(key);}}catch{}
+}
+export function hasPendingRealtimeMessages(){return [...pendingOutboxes.values()].some(items=>items.length>0);}
 
 export function readRealtimeCursor(userId, organizationId) {
   if (typeof window === "undefined") return 0;

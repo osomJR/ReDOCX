@@ -33,7 +33,6 @@ import {
   KeyRound,
   LockKeyhole,
   CreditCard,
-  CheckCircle2,
   UsersRound,
   Menu,
   X,
@@ -43,7 +42,6 @@ import { homePageTranslations,
   resolveErrorMessage,
 } from "@/lib/translations";
 import { buildAuthSignInUrl, buildAuthSignUpUrl } from "@/lib/auth_urls";
-import { getAccessToken } from "@/lib/api_client";
 const actionIcons = {
   convert: FileText,
   summarize: Sparkles,
@@ -184,161 +182,6 @@ const dashboardActionKeys = [
   "voiceAgent",
 ];
 
-const TEAM_INVITATIONS_CACHE_TTL_MS = 60_000;
-
-function getTeamInvitationsCacheKey(userId) {
-  return userId ? `redocx:team-invitations:v1:${userId}` : "";
-}
-
-function readTeamInvitationsCache(userId) {
-  if (typeof window === "undefined") return null;
-
-  const cacheKey = getTeamInvitationsCacheKey(userId);
-  if (!cacheKey) return null;
-
-  try {
-    const cached = JSON.parse(
-      window.sessionStorage.getItem(cacheKey) || "null",
-    );
-    if (
-      !cached ||
-      Date.now() - Number(cached.cachedAt || 0) > TEAM_INVITATIONS_CACHE_TTL_MS
-    ) {
-      return null;
-    }
-    return Array.isArray(cached.invitations) ? cached.invitations : [];
-  } catch {
-    return null;
-  }
-}
-
-function writeTeamInvitationsCache(userId, invitations) {
-  if (typeof window === "undefined") return;
-
-  const cacheKey = getTeamInvitationsCacheKey(userId);
-  if (!cacheKey) return;
-
-  try {
-    window.sessionStorage.setItem(
-      cacheKey,
-      JSON.stringify({
-        cachedAt: Date.now(),
-        invitations: Array.isArray(invitations) ? invitations : [],
-      }),
-    );
-  } catch {
-    // Session cache is a performance enhancement only.
-  }
-}
-
-function titleCase(value) {
-  if (!value) return "—";
-  return String(value)
-    .replaceAll("_", " ")
-    .replace(/\b\w/g, (letter) => letter.toUpperCase());
-}
-
-async function readJson(response) {
-  const data = await response.json().catch(() => null);
-
-  if (!response.ok) {
-    const error = Object.assign(new Error("TEAM_REQUEST_FAILED"), {
-      payload: data,
-      code: data?.error?.code || data?.detail?.error || "TEAM_REQUEST_FAILED",
-      status: response.status,
-    });
-    throw error;
-  }
-
-  return data;
-}
-
-function isBusinessOrEnterpriseInvitation(invitation) {
-  const plan = invitation?.subscription?.plan;
-  const subscriptionStatus = invitation?.subscription?.status;
-  const memberStatus = invitation?.member?.status;
-
-  return (
-    ["business", "enterprise"].includes(plan) &&
-    subscriptionStatus === "active" &&
-    memberStatus === "invited"
-  );
-}
-
-function TeamInvitationToast({
-  invitation,
-  busy,
-  message,
-  copy,
-  onAccept,
-  onDeny,
-}) {
-  if (!invitation) {
-    return null;
-  }
-
-  const planLabel = titleCase(invitation?.subscription?.plan);
-  const roleLabel = titleCase(invitation?.member?.role);
-
-  return (
-    <section
-      role="status"
-      aria-live="polite"
-      className="fixed bottom-5 right-5 z-[90] w-[calc(100vw-2.5rem)] max-w-sm rounded-3xl border app-surface-strong p-5 shadow-2xl backdrop-blur md:bottom-7 md:right-7"
-    >
-      <div className="flex items-start gap-3">
-        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border app-surface">
-          <UsersRound className="h-5 w-5 app-text-muted" />
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <p className="text-xs font-semibold uppercase tracking-[0.12em] app-text-soft">
-            {copy.title}
-          </p>
-          <h2 className="mt-1 text-base font-semibold app-text">
-            {copy.body
-              .replace(
-                "{organization}",
-                invitation.name || copy.fallbackOrganization,
-              )
-              .replace("{plan}", planLabel)}
-          </h2>
-          <p className="mt-1 text-xs app-text-muted">
-            {roleLabel} · {planLabel}
-          </p>
-        </div>
-      </div>
-
-      {message ? (
-        <p className="mt-4 rounded-2xl border border-[var(--app-border)] app-surface px-3 py-2 text-xs app-text">
-          {message}
-        </p>
-      ) : null}
-
-      <div className="mt-4 grid grid-cols-2 gap-2">
-        <button
-          type="button"
-          onClick={() => onDeny(invitation.id)}
-          disabled={Boolean(busy)}
-          className="rounded-2xl border app-surface px-4 py-2.5 text-sm font-semibold app-text transition hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-[#2d2d33]"
-        >
-          {busy === `deny:${invitation.id}` ? copy.denying : copy.deny}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => onAccept(invitation.id)}
-          disabled={Boolean(busy)}
-          className="inline-flex items-center justify-center gap-2 rounded-2xl bg-[var(--app-button-bg)] px-4 py-2.5 text-sm font-semibold text-[var(--app-button-text)] transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <CheckCircle2 className="h-4 w-4" />
-          {busy === `accept:${invitation.id}` ? copy.accepting : copy.accept}
-        </button>
-      </div>
-    </section>
-  );
-}
-
 function TeamAccessModal({
   message,
   onClose,
@@ -409,10 +252,6 @@ export default function HomePage() {
     sidebarHydrated || typeof window !== "undefined";
   const sidebarOpen = sidebarLayoutResolved ? sidebarOpenState : true;
   const [teamAccessMessage, setTeamAccessMessage] = useState("");
-  const [teamInvitations, setTeamInvitations] = useState([]);
-  const [invitationBusy, setInvitationBusy] = useState("");
-  const [invitationMessage, setInvitationMessage] = useState("");
-  const invitationLoadStartedRef = useRef(false);
 
   const sidebarSwipeRef = useRef({
     active: false,
@@ -603,10 +442,6 @@ export default function HomePage() {
 
   const teamAccessModal =
     t.teamAccessModal || homePageTranslations.en.teamAccessModal;
-  const invitationToast =
-    t.teamInvitationToast ||
-    homePageTranslations.en.teamInvitationToast ||
-    defaultInvitationToastCopy;
 
   const hasTeamAccess =
     entitlement?.source === "organization" &&
@@ -691,182 +526,11 @@ export default function HomePage() {
   const sidebarActiveClass =
     "bg-neutral-100 text-[var(--app-text)] shadow-sm dark:bg-[#2d2d33]";
 
-  function upsertTeamInvitation(invitation) {
-    if (!isBusinessOrEnterpriseInvitation(invitation)) {
-      return;
-    }
-
-    setTeamInvitations((current) => {
-      const filtered = current.filter((item) => item.id !== invitation.id);
-      const next = [invitation, ...filtered];
-      writeTeamInvitationsCache(user?.id, next);
-      return next;
-    });
-    setInvitationMessage("");
-  }
-
-  async function loadTeamInvitations({ preferCache = true } = {}) {
-    if (!authChecked || !isSignedIn) {
-      setTeamInvitations([]);
-      setInvitationMessage("");
-      return;
-    }
-
-    if (preferCache) {
-      const cachedInvitations = readTeamInvitationsCache(user?.id);
-      if (cachedInvitations) {
-        setTeamInvitations(cachedInvitations);
-      }
-    }
-
-    try {
-      const token = await getAccessToken();
-
-      const response = await fetch("/api/organizations/me", {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        headers: {
-          Accept: "application/json",
-          Authorization: `Bearer ${token}`,
-        },
-      });
-      const data = await readJson(response);
-      const nextInvitations = (data.invitations || []).filter(
-        isBusinessOrEnterpriseInvitation,
-      );
-
-      setTeamInvitations(nextInvitations);
-      writeTeamInvitationsCache(user?.id, nextInvitations);
-    } catch (error) {
-      // Keep the main dashboard usable even if invitation loading fails.
-      if (!readTeamInvitationsCache(user?.id)) {
-        setInvitationMessage(resolveErrorMessage(error, language, "TEAM_REQUEST_FAILED"));
-      }
-    }
-  }
-
-  async function respondToInvitation(organizationId, action) {
-    if (!organizationId || invitationBusy) {
-      return;
-    }
-
-    setInvitationBusy(`${action}:${organizationId}`);
-    setInvitationMessage("");
-
-    try {
-      const token = await getAccessToken();
-
-      const response = await fetch(
-        `/api/organizations/${organizationId}/invitations/${action}`,
-        {
-          method: "POST",
-          credentials: "include",
-          cache: "no-store",
-          headers: {
-            Accept: "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-        },
-      );
-      await readJson(response);
-
-      setTeamInvitations((current) => {
-        const next = current.filter(
-          (invitation) => invitation.id !== organizationId,
-        );
-        writeTeamInvitationsCache(user?.id, next);
-        return next;
-      });
-      setInvitationMessage(
-        action === "accept" ? invitationToast.accepted : invitationToast.denied,
-      );
-      await reloadAccount?.();
-    } catch (error) {
-      setInvitationMessage(resolveErrorMessage(error, language, "TEAM_REQUEST_FAILED"));
-    } finally {
-      setInvitationBusy("");
-    }
-  }
-
-  useEffect(() => {
-    invitationLoadStartedRef.current = false;
-
-    if (!authChecked || !isSignedIn) {
-      setTeamInvitations([]);
-      return undefined;
-    }
-
-    const cachedInvitations = readTeamInvitationsCache(user?.id);
-    if (cachedInvitations) {
-      setTeamInvitations(cachedInvitations);
-    }
-
-    const timeoutId = window.setTimeout(() => {
-      if (invitationLoadStartedRef.current) return;
-      invitationLoadStartedRef.current = true;
-      void loadTeamInvitations({ preferCache: false });
-    }, 900);
-
-    return () => window.clearTimeout(timeoutId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    authChecked,
-    isSignedIn,
-    user?.id,
-    user?.email,
-    entitlement?.organization_id,
-  ]);
-
   useEffect(() => {
     if (authChecked && isSignedIn && hasTeamAccess) {
       router.prefetch?.("/team");
     }
   }, [authChecked, hasTeamAccess, isSignedIn, router]);
-
-  useEffect(() => {
-    if (!authChecked || !isSignedIn) {
-      return undefined;
-    }
-
-    const handleRealtimeInvitation = (customEvent) => {
-      const event = customEvent.detail;
-
-      if (
-        event?.type === "organization.invitation.created" &&
-        event.invitation
-      ) {
-        upsertTeamInvitation(event.invitation);
-        return;
-      }
-
-      if (
-        event?.type === "organization.invitation.cancelled" &&
-        event.organization_id
-      ) {
-        setTeamInvitations((current) => {
-          const next = current.filter(
-            (invitation) => invitation.id !== event.organization_id,
-          );
-          writeTeamInvitationsCache(user?.id, next);
-          return next;
-        });
-      }
-    };
-
-    window.addEventListener(
-      "team-invitation-realtime-event",
-      handleRealtimeInvitation,
-    );
-
-    return () => {
-      window.removeEventListener(
-        "team-invitation-realtime-event",
-        handleRealtimeInvitation,
-      );
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authChecked, isSignedIn]);
 
   function handleSidebarActionClick(action) {
     if (action.requiresAuth && !isSignedIn) {
@@ -1067,16 +731,7 @@ export default function HomePage() {
         closeLabel={teamAccessModal.close}
         signInHref={buildAuthSignInUrl(language)}
       />
-      <TeamInvitationToast
-        invitation={teamInvitations[0]}
-        busy={invitationBusy}
-        message={invitationMessage}
-        copy={invitationToast}
-        onAccept={(organizationId) =>
-          respondToInvitation(organizationId, "accept")
-        }
-        onDeny={(organizationId) => respondToInvitation(organizationId, "deny")}
-      />
+
 
       <aside
         onClickCapture={handleSidebarClickCapture}

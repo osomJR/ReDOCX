@@ -481,13 +481,8 @@ class SharedRealtimeBroker:
         try:
             await subscriber.ping()
             if self._last_stream_id is None:
-                latest_entries = await subscriber.xrevrange(
-                    self.channel,
-                    count=1,
-                )
-                self._last_stream_id = (
-                    str(latest_entries[0][0]) if latest_entries else "0-0"
-                )
+                tail=await subscriber.xrevrange(self.channel,count=1)
+                self._last_stream_id = str(tail[0][0]) if tail else "0-0"
         except Exception:
             await _close_async_resource(subscriber)
             raise
@@ -533,26 +528,23 @@ class SharedRealtimeBroker:
 
                 for _stream_name, entries in streams:
                     for stream_id, fields in entries:
-                        self._last_stream_id = str(stream_id)
                         raw_data = fields.get("payload")
-                        if isinstance(raw_data, bytes):
-                            raw_data = raw_data.decode("utf-8")
-                        envelope = json.loads(str(raw_data))
-
-                        if not isinstance(envelope, dict):
-                            continue
-                        if envelope.get("origin_instance_id") == self.instance_id:
-                            continue
-
                         try:
+                            if isinstance(raw_data,bytes):raw_data=raw_data.decode("utf-8")
+                            envelope=json.loads(str(raw_data))
+                        except (UnicodeError,ValueError,TypeError):
+                            logger.error("Malformed team realtime stream envelope; skipping invalid entry")
+                            self._last_stream_id=str(stream_id)
+                            continue
+
+                        if isinstance(envelope, dict) and envelope.get("origin_instance_id") != self.instance_id:
                             await self._handler(envelope)
-                        except Exception:
-                            logger.exception(
-                                "Could not deliver shared team realtime event."
-                            )
+                        # Commit only after successful handler execution.
+                        self._last_stream_id = str(stream_id)
 
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Team realtime subscriber connection failed.")
+                await asyncio.sleep(0.5)
                 await self._reconnect_subscriber()

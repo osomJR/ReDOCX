@@ -87,7 +87,8 @@ export async function POST(req, context) {
   if (!accessToken) return authorizationRequired();
 
   const contentType = req.headers.get("content-type") || "";
-  if (!contentType.toLowerCase().startsWith("multipart/form-data;")) {
+  const isStage=contentType.toLowerCase().startsWith("application/json");
+  if (!isStage && !contentType.toLowerCase().startsWith("multipart/form-data;")) {
     return secureJson(
       {
         error: "invalid_attachment_request",
@@ -108,6 +109,16 @@ export async function POST(req, context) {
     );
   }
 
+  if(isStage){
+    try {
+      const reader=req.body?.getReader();if(!reader)return secureJson({error:"invalid_attachment_manifest"},400);
+      const chunks=[];let size=0;
+      while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>65536){await reader.cancel();return secureJson({error:"invalid_attachment_manifest"},413);}chunks.push(value);}
+      const payload=Buffer.concat(chunks.map(c=>Buffer.from(c)));
+      const res=await fetch(`${BACKEND_BASE_URL}/api/v1/conversations/${conversationId}/attachments/stage`,{method:"POST",headers:{Authorization:`Bearer ${accessToken}`,"Content-Type":"application/json"},body:payload,cache:"no-store",redirect:"error",signal:req.signal});
+      return new Response(res.body,{status:res.status,headers:{"Content-Type":"application/json","Cache-Control":"no-store"}});
+    }catch{return secureJson({error:"attachment_service_unavailable"},503);}
+  }
   const contentLength = req.headers.get("content-length");
   if (contentLength) {
     const parsedLength = Number(contentLength);
@@ -152,6 +163,8 @@ export async function POST(req, context) {
       "X-Request-ID": randomUUID(),
     });
     if (contentLength) headers.set("Content-Length", contentLength);
+    const ticket=req.headers.get("x-redocx-staged-upload");
+    if(ticket){if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(ticket))return secureJson({error:"invalid_staged_upload"},400);headers.set("X-ReDOCX-Staged-Upload",ticket);}
 
     const backendRes = await fetch(backendUrl, {
       method: "POST",

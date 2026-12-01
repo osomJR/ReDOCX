@@ -5,9 +5,13 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import os
+import hashlib
+import io
+from starlette.datastructures import Headers
+from backend.team_attachment_bucket import issue_team_ticket, claim_team_ticket, THRESHOLD
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from psycopg import errors as psycopg_errors
 from psycopg.types.json import Jsonb
 
@@ -16,9 +20,11 @@ from backend.database import get_db
 from backend.team_audit import insert_team_audit_event, record_team_audit_event_best_effort
 from backend.team_attachment_security import (
     TeamAttachmentSecurityError,
-    decrypt_team_attachment,
+    decrypt_team_attachment_to_file,
     get_team_secure_attachment_org_quota_bytes,
     stage_team_attachment,
+    normalize_team_attachment_filename,
+    get_team_secure_attachment_max_bytes,
 )
 from backend.team_communications import (
     SendMessageRequest,
@@ -259,6 +265,18 @@ def _insert_staged_attachment(
         return row_to_attachment(cur.fetchone())
 
 
+@router.post("/conversations/{conversation_id}/attachments/stage")
+def stage_attachment_message(payload: dict, conversation_id: int = Path(...,ge=1), current_user: AuthenticatedUser = Depends(get_current_user)):
+    with get_db() as conn:
+        conversation = get_conversation(conn,conversation_id)
+        org = int(conversation["organization_id"])
+        require_business_or_enterprise_organization(conn,org,current_user)
+        require_active_conversation_member(conn,conversation_id,current_user.user_id)
+        if conversation["status"] != "active":
+            raise HTTPException(409,detail="Conversation is archived.")
+        return issue_team_ticket(conn,organization_id=org,conversation_id=conversation_id,user_id=current_user.user_id,manifest=payload.get("manifest"))
+
+
 @router.post("/conversations/{conversation_id}/attachments")
 def send_attachment_message(
     request: Request,
@@ -272,9 +290,9 @@ def send_attachment_message(
     request_id = attachment_request_id(request)
     organization_id: int | None = None
     staged_attachments = []
+    staged_uploads = []
     try:
         client_id = normalize_client_message_id(client_message_id)
-        uploads = _normalize_attachment_uploads(file=file, files=files)
 
         # Authorize before consuming scanner resources.
         with get_db() as conn:
@@ -290,6 +308,46 @@ def send_attachment_message(
                 conversation_id,
                 current_user.user_id,
             )
+
+        if conversation["status"] != "active":
+            raise HTTPException(409,detail="Conversation is archived.")
+        ticket = request.headers.get("X-ReDOCX-Staged-Upload")
+        if ticket:
+            if file is not None or files:
+                raise HTTPException(400,detail="Do not mix staged and multipart files.")
+            staged_uploads = claim_team_ticket(ticket_id=ticket,organization_id=organization_id,conversation_id=conversation_id,user_id=current_user.user_id)
+            files = staged_uploads
+        uploads = _normalize_attachment_uploads(file=file,files=files)
+        # Actual size and digest, not caller-supplied UploadFile.size.
+        signatures = []
+        for upload in uploads:
+            name = normalize_team_attachment_filename(upload.filename)
+            digest = hashlib.sha256();size = 0
+            upload.file.seek(0)
+            while chunk := upload.file.read(1024*1024):
+                size += len(chunk)
+                if size > get_team_secure_attachment_max_bytes():
+                    raise HTTPException(413,detail="Attachment exceeds the secure size limit.")
+                digest.update(chunk)
+            upload.file.seek(0)
+            if not size: raise HTTPException(422,detail="Attachment is empty.")
+            signatures.append((name,size,digest.hexdigest(),"secured"))
+        body = (caption or "").strip() or (signatures[0][0] if len(signatures)==1 else f"{signatures[0][0]} and {len(signatures)-1} more attachments")
+        body = SendMessageRequest(body=body,client_message_id=client_id).body
+        with get_db() as conn:
+            require_business_or_enterprise_organization(conn,organization_id,current_user)
+            require_active_conversation_member(conn,conversation_id,current_user.user_id)
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, conversation_id, organization_id, sender_user_id, message_type, body, metadata, edited_at, deleted_at, created_at, updated_at FROM conversation_messages WHERE conversation_id=%s AND sender_user_id=%s AND client_message_id=%s",(conversation_id,current_user.user_id,client_id))
+                existing = cur.fetchone()
+                if existing:
+                    cur.execute("SELECT original_filename,file_size_bytes,checksum_sha256,security_status FROM conversation_message_attachments WHERE message_id=%s ORDER BY id",(existing[0],))
+                    if existing[4]!="attachment" or existing[5]!=body or existing[8] is not None or list(map(tuple,cur.fetchall()))!=signatures:
+                        raise HTTPException(409,detail={"error":"client_message_id_conflict","message":"This identifier belongs to a different message."})
+                    return {"success":True,"message":add_attachments_to_message(conn,row_to_message(existing)),"conversation":compact_conversation_payload(get_conversation(conn,conversation_id)),"client_message_id":client_id,"delivery":"committed","duplicate":True}
+                cur.execute("SELECT COALESCE(SUM(file_size_bytes),0) FROM conversation_message_attachments WHERE organization_id=%s AND security_status='secured'",(organization_id,))
+                if int(cur.fetchone()[0])+sum(item[1] for item in signatures)>get_team_secure_attachment_org_quota_bytes():
+                    raise HTTPException(413,detail={"error":"attachment_storage_quota_exceeded","message":"The organization secure attachment storage quota has been reached."})
 
         staged_attachments = _stage_attachment_uploads(
             uploads=uploads,
@@ -676,6 +734,8 @@ def send_attachment_message(
     finally:
         for staged in staged_attachments:
             staged.cleanup()
+        for upload in staged_uploads:
+            upload.file.close()
 
 
 @router.get("/conversations/{conversation_id}/messages/{message_id}/attachments/{attachment_id}/download")
@@ -688,6 +748,8 @@ def download_conversation_attachment(
 ):
     request_id = attachment_request_id(request)
     organization_id: int | None = None
+    handle=None
+    handed_off=False
     try:
         with get_db() as conn:
             conversation = get_conversation(conn, conversation_id)
@@ -697,7 +759,7 @@ def download_conversation_attachment(
                 organization_id,
                 current_user,
             )
-            require_active_conversation_member(
+            membership = require_active_conversation_member(
                 conn,
                 conversation_id,
                 current_user.user_id,
@@ -714,15 +776,17 @@ def download_conversation_attachment(
                            detected_content_type, validation_version,
                            encryption_algorithm, encryption_key_id,
                            encryption_nonce, encryption_aad_version,
-                           encrypted_content, secured_at,
+                           NULL::bytea, secured_at,
                            last_integrity_verified_at, created_at
                     FROM conversation_message_attachments
                     WHERE id = %s
                       AND message_id = %s
                       AND conversation_id = %s
                       AND organization_id = %s
+                      AND EXISTS (SELECT 1 FROM conversation_messages m WHERE m.id=conversation_message_attachments.message_id AND m.conversation_id=conversation_message_attachments.conversation_id AND m.organization_id=conversation_message_attachments.organization_id AND m.deleted_at IS NULL AND m.created_at >= %s)
+                    FOR UPDATE
                     """,
-                    (attachment_id, message_id, conversation_id, organization_id),
+                    (attachment_id, message_id, conversation_id, organization_id, membership["joined_at"]),
                 )
                 row = cur.fetchone()
 
@@ -749,7 +813,8 @@ def download_conversation_attachment(
                     "attachment_scan_not_approved",
                     "This attachment is not available under the current malware-scan policy.",
                 )
-            plaintext = decrypt_team_attachment(attachment)
+            handle = decrypt_team_attachment_to_file(conn,attachment)
+            size = int(attachment["file_size_bytes"])
 
             # Recheck after integrity verification so an access revocation that
             # completed during decryption prevents this response.
@@ -784,7 +849,7 @@ def download_conversation_attachment(
                 outcome="succeeded",
                 reason_code="authorized_and_verified",
                 request_id=request_id,
-                details={"file_size_bytes": len(plaintext)},
+                details={"file_size_bytes": size},
             )
             insert_team_audit_event(
                 conn,
@@ -796,16 +861,13 @@ def download_conversation_attachment(
                 attachment_id=attachment_id,
                 request_id=request_id,
                 metadata={
-                    "file_size_bytes": len(plaintext),
+                    "file_size_bytes": size,
                     "malware_scan_status": scan_status,
                     "integrity_verified": True,
                 },
             )
 
-        return Response(
-            content=plaintext,
-            media_type="application/octet-stream",
-            headers={
+        headers={
                 "Content-Disposition": build_attachment_content_disposition(
                     attachment["original_filename"]
                 ),
@@ -816,8 +878,22 @@ def download_conversation_attachment(
                 "Content-Security-Policy": "sandbox; default-src 'none'",
                 "Cross-Origin-Resource-Policy": "same-origin",
                 "Referrer-Policy": "no-referrer",
-            },
-        )
+            }
+        if size >= THRESHOLD:
+            from backend.railway_direct_upload import stage_download, enabled as bucket_enabled, DOWNLOAD_DESCRIPTOR_HEADER
+            if not bucket_enabled():
+                raise HTTPException(503,detail="Secure large attachment delivery is unavailable.")
+            delivery = stage_download(handle,size,Headers({**headers,"Content-Length":str(size)}),"application/octet-stream","user:"+str(current_user.user_id),descriptor=request.headers.get(DOWNLOAD_DESCRIPTOR_HEADER)=="1")
+            if delivery is None:
+                raise HTTPException(503,detail="Secure large attachment delivery is unavailable.")
+            return delivery
+        def chunks():
+            try:
+                while chunk:=handle.read(1024*1024):yield chunk
+            finally:handle.close()
+        response=StreamingResponse(chunks(),media_type="application/octet-stream",headers={**headers,"Content-Length":str(size)})
+        handed_off=True
+        return response
 
     except TeamAttachmentSecurityError as exc:
         if organization_id is not None:
@@ -899,6 +975,9 @@ def download_conversation_attachment(
                 "message": "Could not download attachment securely.",
             },
         ) from exc
+
+    finally:
+        if handle is not None and not handed_off:handle.close()
 
 
 __all__ = ["router"]

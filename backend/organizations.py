@@ -267,6 +267,26 @@ def invited_user_id_for_email(email: str) -> str:
     return f"{INVITE_USER_ID_PREFIX}{normalize_email(email)}"
 
 
+def lock_invitation_organization(conn, organization_id: int) -> None:
+    # Acquire the same lock used by billing collection before any row locks.
+    from backend.billing_collection import lock_membership
+    lock_membership(conn, organization_id)
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM organizations WHERE id=%s FOR UPDATE", (organization_id,))
+        if cur.fetchone() is None:
+            raise HTTPException(404, detail="Organization was not found.")
+        cur.execute("SELECT id FROM organization_subscriptions WHERE organization_id=%s FOR UPDATE", (organization_id,))
+        cur.fetchone()
+        cur.execute("""UPDATE organization_members SET status='removed'
+            WHERE organization_id=%s AND status='invited' AND invitation_expires_at <= clock_timestamp()""", (organization_id,))
+
+
+def verified_invitation_email(current_user: AuthenticatedUser) -> str | None:
+    if current_user.claims.get("email_verified") is not True:
+        return None
+    return current_user_email(current_user)
+
+
 def current_user_email(current_user: AuthenticatedUser) -> str | None:
     email = current_user.claims.get("email")
     if not isinstance(email, str) or not email.strip():
@@ -884,7 +904,7 @@ def invited_member_count(conn, organization_id: int) -> int:
             SELECT COUNT(*)
             FROM organization_members
             WHERE organization_id = %s
-              AND status = 'invited'
+              AND status = 'invited' AND invitation_expires_at > clock_timestamp()
             """,
             (organization_id,),
         )
@@ -1165,7 +1185,7 @@ def reserved_member_count(
                 SELECT COUNT(*)
                 FROM organization_members
                 WHERE organization_id = %s
-                  AND status IN ('active', 'invited')
+                  AND (status='active' OR (status='invited' AND invitation_expires_at>clock_timestamp()))
                   AND user_id <> %s
                 """,
                 (organization_id, exclude_user_id),
@@ -1176,7 +1196,7 @@ def reserved_member_count(
                 SELECT COUNT(*)
                 FROM organization_members
                 WHERE organization_id = %s
-                  AND status IN ('active', 'invited')
+                  AND (status='active' OR (status='invited' AND invitation_expires_at>clock_timestamp()))
                 """,
                 (organization_id,),
             )
@@ -1533,12 +1553,11 @@ def create_organization(
 def list_my_organizations(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    email = current_user_email(current_user)
+    email = verified_invitation_email(current_user)
     invited_user_id = invited_user_id_for_email(email) if email else None
 
     try:
         with get_db() as conn:
-            update_current_member_profile_snapshots(conn, current_user)
 
             with conn.cursor() as cur:
                 cur.execute(
@@ -1577,7 +1596,7 @@ def list_my_organizations(
                 invite_rows = []
                 if invited_user_id is not None:
                     cur.execute(
-                        """
+                        f"""
                         SELECT
                             o.id,
                             o.name,
@@ -1595,7 +1614,7 @@ def list_my_organizations(
                                   AND active_om.status = 'active'
                             ) AS active_members,
                             o.created_at,
-                            o.updated_at
+                            o.updated_at, om.id, om.invited_at, om.invitation_expires_at
                         FROM organization_members om
                         JOIN organizations o
                           ON o.id = om.organization_id
@@ -1603,6 +1622,9 @@ def list_my_organizations(
                           ON os.organization_id = o.id
                         WHERE om.user_id = %s
                           AND om.status = 'invited'
+                          AND om.invitation_expires_at > clock_timestamp()
+                          AND os.plan IN ('business','enterprise')
+                          AND ({paid_subscription_sql("os")})
                         ORDER BY om.invited_at DESC NULLS LAST, o.id DESC
                         """,
                         (invited_user_id,),
@@ -1613,7 +1635,7 @@ def list_my_organizations(
             "success": True,
             "user": user_public_payload(current_user),
             "organizations": [row_to_organization_summary(row) for row in active_rows],
-            "invitations": [row_to_organization_summary(row) for row in invite_rows],
+            "invitations": [{**row_to_organization_summary(row), "invitation_id":row[12], "invited_at":row[13], "expires_at":row[14]} for row in invite_rows],
         }
 
     except HTTPException:
@@ -1786,6 +1808,7 @@ def invite_member_by_email(
 
     try:
         with get_db() as conn:
+            lock_invitation_organization(conn, organization_id)
             actor_membership = require_admin_or_owner(conn, organization_id, current_user)
 
             if payload.role == "owner":
@@ -1833,12 +1856,24 @@ def invite_member_by_email(
                         },
                     )
 
+                if get_active_subscription_limit(conn, organization_id) is None:
+                    raise HTTPException(403, detail={"error": "active_subscription_required", "message": "An active paid organization is required."})
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"team-invite:{current_user.user_id}",))
+                cur.execute("""SELECT count(*) FROM team_invitation_attempts
+                    WHERE actor_user_id=%s AND created_at > clock_timestamp()-interval '1 hour'""", (current_user.user_id,))
+                if int(cur.fetchone()[0]) >= 30:
+                    raise HTTPException(429, detail={"error":"invitation_rate_limited","message":"Invitation limit reached. Try again later."}, headers={"Retry-After":"3600"})
+                cur.execute("INSERT INTO team_invitation_attempts(actor_user_id,organization_id) VALUES (%s,%s)", (current_user.user_id,organization_id))
+                cur.execute("DELETE FROM team_invitation_attempts WHERE actor_user_id=%s AND created_at < clock_timestamp()-interval '1 day'", (current_user.user_id,))
                 assert_invite_seat_available(
                     conn,
                     organization_id,
                     invited_user_id=invited_user_id,
                 )
 
+                cur.execute("SELECT 1 FROM organization_members WHERE organization_id=%s AND status='active' AND lower(member_email)=%s", (organization_id,payload.email))
+                if cur.fetchone():
+                    raise HTTPException(409, detail={"error":"already_member","message":"This email is already represented in the organization."})
                 cur.execute(
                     """
                     INSERT INTO organization_members (
@@ -1920,26 +1955,13 @@ def invite_member_by_email(
         )
 
         if invitation_summary is not None:
-            dispatch_account_realtime_event_by_email(
-                email=payload.email,
-                event={
-                    "type": "organization.invitation.created",
-                    "invitation": invitation_summary,
-                    "organization": {
-                        "id": invitation_summary["id"],
-                        "name": invitation_summary["name"],
-                    },
-                    "member": invitation_summary["member"],
-                    "subscription": invitation_summary["subscription"],
-                    "actor": user_public_payload(current_user),
-                },
-            )
+            dispatch_account_realtime_event_by_email(email=payload.email, event={"type":"organization.invitation.created", "organization_id":organization_id})
 
         return {
             "success": True,
             "invitation": invitation,
             "invitation_summary": invitation_summary,
-            "message": "Invitation recorded. The invitee will be notified in realtime if they are online.",
+            "message": "Invitation recorded. It will appear in the invitee’s account; realtime notification is best effort.",
         }
 
     except HTTPException:
@@ -1967,7 +1989,7 @@ def accept_email_invitation(
     organization_id: int = Path(..., ge=1),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    email = current_user_email(current_user)
+    email = verified_invitation_email(current_user)
     if email is None:
         raise HTTPException(
             status_code=409,
@@ -1982,6 +2004,7 @@ def accept_email_invitation(
 
     try:
         with get_db() as conn:
+            lock_invitation_organization(conn, organization_id)
             update_current_member_profile_snapshots(conn, current_user)
 
             with conn.cursor() as cur:
@@ -2035,6 +2058,8 @@ def accept_email_invitation(
 
                 invite_role = invite[1]
 
+                if get_active_subscription_limit(conn, organization_id) is None:
+                    raise HTTPException(403, detail={"error":"active_subscription_required","message":"An active paid organization is required."})
                 assert_acceptance_seat_available(
                     conn,
                     organization_id,
@@ -2124,6 +2149,8 @@ def accept_email_invitation(
                 if accepted_member is None:
                     raise RuntimeError("Failed to accept invitation.")
 
+        dispatch_organization_realtime_event(organization_id=organization_id, event={"type":"organization.invitation.accepted", "member":row_to_member(accepted_member)})
+        dispatch_account_realtime_event_by_email(email=email, event={"type":"organization.invitation.accepted", "organization_id":organization_id})
         return {
             "success": True,
             "member": row_to_member(accepted_member),
@@ -2142,12 +2169,34 @@ def accept_email_invitation(
         ) from exc
 
 
+class InvitationReceiptRequest(BaseModel):
+    invitation_id: int
+    invited_at: datetime
+
+
+@router.post("/{organization_id}/invitations/receipt")
+def acknowledge_invitation_receipt(payload: InvitationReceiptRequest, organization_id: int = Path(..., ge=1), current_user: AuthenticatedUser = Depends(get_current_user)):
+    email = verified_invitation_email(current_user)
+    if email is None:
+        raise HTTPException(403, detail="A verified email is required.")
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"""INSERT INTO team_invitation_receipts(invitation_id, invited_at, recipient_user_id)
+                SELECT om.id, om.invited_at, %s FROM organization_members om
+                JOIN organization_subscriptions os ON os.organization_id=om.organization_id
+                WHERE om.id=%s AND om.organization_id=%s AND om.user_id=%s AND om.status='invited'
+                AND om.invited_at=%s AND om.invitation_expires_at>clock_timestamp()
+                AND os.plan IN ('business','enterprise') AND ({paid_subscription_sql('os')})
+                ON CONFLICT DO NOTHING""", (current_user.user_id,payload.invitation_id,organization_id,invited_user_id_for_email(email),payload.invited_at))
+    return {"success":True}
+
+
 @router.post("/{organization_id}/invitations/deny")
 def deny_email_invitation(
     organization_id: int = Path(..., ge=1),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
-    email = current_user_email(current_user)
+    email = verified_invitation_email(current_user)
     if email is None:
         raise HTTPException(
             status_code=409,
@@ -2161,6 +2210,7 @@ def deny_email_invitation(
 
     try:
         with get_db() as conn:
+            lock_invitation_organization(conn, organization_id)
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -2213,7 +2263,7 @@ def deny_email_invitation(
                     UPDATE organization_members
                     SET status = 'removed',
                         updated_at = NOW()
-                    WHERE id = %s
+                    WHERE id = %s AND status='invited'
                     RETURNING id, organization_id, user_id, role, status,
                               invited_by_user_id, invited_at, joined_at,
                               created_at, updated_at,
@@ -2226,6 +2276,8 @@ def deny_email_invitation(
                 if denied_member is None:
                     raise RuntimeError("Failed to deny invitation.")
 
+        dispatch_account_realtime_event_by_email(email=email, event={"type":"organization.invitation.cancelled", "organization_id":organization_id})
+        dispatch_organization_realtime_event(organization_id=organization_id, event={"type":"organization.member.removed", "member":row_to_member(denied_member), "invitation_cancelled":True})
         return {
             "success": True,
             "member": row_to_member(denied_member),
@@ -2251,6 +2303,8 @@ def update_member(
     member_user_id: str = Path(..., min_length=1),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
+    if payload.status == "invited":
+        raise HTTPException(422, detail="Use the invitation endpoint to invite a member.")
     if payload.role is None and payload.status is None:
         raise HTTPException(
             status_code=422,
@@ -2265,6 +2319,7 @@ def update_member(
         event_payload: dict[str, Any] | None = None
 
         with get_db() as conn:
+            lock_invitation_organization(conn, organization_id)
             actor_membership = require_admin_or_owner(conn, organization_id, current_user)
             target_member = get_member_for_update(conn, organization_id, member_user_id)
             owner_user_id = ensure_organization_owner_membership(conn, organization_id)
@@ -2362,6 +2417,9 @@ def update_member(
                 "member": member_payload,
                 "actor": user_public_payload(current_user),
             }
+
+        if target_member["status"] == "invited" and update_status == "removed" and target_member["user_id"].startswith(INVITE_USER_ID_PREFIX):
+            dispatch_account_realtime_event_by_email(email=target_member["user_id"][len(INVITE_USER_ID_PREFIX):], event={"type":"organization.invitation.cancelled", "organization_id":organization_id})
 
         revocation_delivered = (
             dispatch_organization_member_revocation(revocation_payload)
@@ -3151,6 +3209,7 @@ def remove_member(
         revocation_payload: dict[str, Any] | None = None
 
         with get_db() as conn:
+            lock_invitation_organization(conn, organization_id)
             actor_membership = require_admin_or_owner(conn, organization_id, current_user)
             target_member = get_member_for_update(conn, organization_id, member_user_id)
             owner_user_id = ensure_organization_owner_membership(conn, organization_id)
@@ -3202,6 +3261,9 @@ def remove_member(
                     actor_user_id=current_user.user_id,
                     reason="membership_removed",
                 )
+
+        if target_member["status"] == "invited" and target_member["user_id"].startswith(INVITE_USER_ID_PREFIX):
+            dispatch_account_realtime_event_by_email(email=target_member["user_id"][len(INVITE_USER_ID_PREFIX):], event={"type":"organization.invitation.cancelled", "organization_id":organization_id})
 
         revocation_delivered = (
             dispatch_organization_member_revocation(revocation_payload)

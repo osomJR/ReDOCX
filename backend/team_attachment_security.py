@@ -34,6 +34,7 @@ from xml.etree import ElementTree
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 
 logger = logging.getLogger(__name__)
@@ -1014,10 +1015,12 @@ def prepare_team_attachment_from_stream(
     organization_id: int,
     conversation_id: int,
     uploaded_by_user_id: str,
-) -> PreparedTeamAttachment:
+    stage: bool = False,
+) -> PreparedTeamAttachment | StagedTeamAttachment:
     original_filename = normalize_team_attachment_filename(filename)
     temporary_directory = _private_temp_directory()
     plaintext_path = temporary_directory / "upload.bin"
+    keep_directory = False
     try:
         file_size_bytes, checksum_sha256 = _copy_stream_to_private_file(stream, plaintext_path)
 
@@ -1050,11 +1053,22 @@ def prepare_team_attachment_from_stream(
             checksum_sha256=checksum_sha256,
         )
         nonce = os.urandom(12)
-        plaintext = plaintext_path.read_bytes()
-        encrypted_content = AESGCM(keyring[active_key_id]).encrypt(nonce, plaintext, aad)
+        if stage:
+            encrypted_path=temporary_directory / "encrypted.bin"
+            enc=Cipher(algorithms.AES(keyring[active_key_id]),modes.GCM(nonce)).encryptor()
+            enc.authenticate_additional_data(aad)
+            with plaintext_path.open("rb") as source, encrypted_path.open("wb") as destination:
+                os.chmod(encrypted_path,0o600)
+                while chunk:=source.read(MIB):destination.write(enc.update(chunk))
+                destination.write(enc.finalize());destination.write(enc.tag)
+            plaintext_path.unlink()
+            data_fields={"encrypted_content_path":encrypted_path,"cleanup_directory":temporary_directory}
+        else:
+            plaintext=plaintext_path.read_bytes()
+            data_fields={"encrypted_content":AESGCM(keyring[active_key_id]).encrypt(nonce,plaintext,aad)}
         scan_completed_at = datetime.now(timezone.utc)
 
-        return PreparedTeamAttachment(
+        result = (StagedTeamAttachment if stage else PreparedTeamAttachment)(
             kind=kind,
             original_filename=original_filename,
             stored_filename=stored_filename,
@@ -1072,7 +1086,7 @@ def prepare_team_attachment_from_stream(
             encryption_key_id=active_key_id,
             encryption_nonce=nonce,
             encryption_aad_version=TEAM_ATTACHMENT_AAD_VERSION,
-            encrypted_content=encrypted_content,
+            **data_fields,
             security_metadata={
                 "validation": validation_details,
                 "scanner": scanner,
@@ -1084,6 +1098,8 @@ def prepare_team_attachment_from_stream(
                 "organization_id": int(organization_id),
             },
         )
+        keep_directory=stage
+        return result
     except TeamAttachmentSecurityError:
         raise
     except OSError as exc:
@@ -1093,7 +1109,7 @@ def prepare_team_attachment_from_stream(
             "Secure attachment staging is temporarily unavailable.",
         ) from exc
     finally:
-        shutil.rmtree(temporary_directory, ignore_errors=True)
+        if not keep_directory:shutil.rmtree(temporary_directory, ignore_errors=True)
 
 
 def prepare_team_attachment(
@@ -1157,14 +1173,7 @@ def stage_team_attachment(
     conversation_id: int,
     uploaded_by_user_id: str,
 ) -> StagedTeamAttachment:
-    return _stage_prepared_team_attachment(
-        prepare_team_attachment(
-            upload=upload,
-            organization_id=organization_id,
-            conversation_id=conversation_id,
-            uploaded_by_user_id=uploaded_by_user_id,
-        )
-    )
+    return prepare_team_attachment_from_stream(stream=getattr(upload,"file",upload),filename=getattr(upload,"filename",None),organization_id=organization_id,conversation_id=conversation_id,uploaded_by_user_id=uploaded_by_user_id,stage=True)
 
 
 def prepare_forwarded_team_attachment(
@@ -1304,6 +1313,44 @@ def decrypt_team_attachment(row: Mapping[str, Any]) -> bytes:
     return plaintext
 
 
+
+def pseudonymize_attachment_uploader(conn, old_subject: str, new_subject: str) -> int:
+    """Reauthenticate ciphertext under the new uploader identity in the purge transaction."""
+    from backend.team_communications import row_to_secured_attachment_record
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM conversation_message_attachments WHERE uploaded_by_user_id=%s ORDER BY id", (old_subject,))
+        ids = [row[0] for row in cur.fetchall()]
+        for attachment_id in ids:
+            cur.execute("""SELECT id, message_id, conversation_id, organization_id,
+                uploaded_by_user_id, kind, original_filename, stored_filename, storage_key,
+                content_type, file_size_bytes, checksum_sha256, storage_backend,
+                security_status, malware_scan_status, detected_content_type, validation_version,
+                encryption_algorithm, encryption_key_id, encryption_nonce, encryption_aad_version,
+                encrypted_content, secured_at, last_integrity_verified_at, created_at
+                FROM conversation_message_attachments WHERE id=%s AND uploaded_by_user_id=%s FOR UPDATE""", (attachment_id, old_subject))
+            row = cur.fetchone()
+            if row is None:
+                continue
+            record = row_to_secured_attachment_record(row)
+            if record["security_status"] == "secured":
+                plaintext = decrypt_team_attachment(record)
+                key_id = str(record["encryption_key_id"])
+                _, keyring = load_team_attachment_keyring(active_key_id=key_id)
+                nonce = os.urandom(12)
+                aad = build_attachment_aad(
+                    organization_id=record["organization_id"], conversation_id=record["conversation_id"],
+                    uploaded_by_user_id=new_subject, storage_key=record["storage_key"],
+                    original_filename=record["original_filename"], detected_content_type=record["detected_content_type"],
+                    kind=record["kind"], file_size_bytes=record["file_size_bytes"],
+                    checksum_sha256=record["checksum_sha256"], aad_version=record["encryption_aad_version"],
+                )
+                ciphertext = AESGCM(keyring[key_id]).encrypt(nonce, plaintext, aad)
+                cur.execute("UPDATE conversation_message_attachments SET uploaded_by_user_id=%s,encryption_nonce=%s,encrypted_content=%s WHERE id=%s", (new_subject, nonce, ciphertext, attachment_id))
+                del plaintext, ciphertext
+            else:
+                cur.execute("UPDATE conversation_message_attachments SET uploaded_by_user_id=%s WHERE id=%s", (new_subject, attachment_id))
+    return len(ids)
+
 __all__ = [
     "ABSOLUTE_TEAM_SECURE_ATTACHMENT_MAX_BYTES",
     "PreparedTeamAttachment",
@@ -1319,3 +1366,39 @@ __all__ = [
     "stage_forwarded_team_attachment",
     "stage_team_attachment",
 ]
+
+
+def decrypt_team_attachment_to_file(conn, row):
+    if row.get("security_status")!="secured" or row.get("encryption_algorithm")!=TEAM_ATTACHMENT_ENCRYPTION_ALGORITHM:
+        raise _error(409,"attachment_not_secured","Attachment is not secured.")
+    size=int(row["file_size_bytes"])
+    nonce=bytes(row.get("encryption_nonce") or b"")
+    if not 0<size<=ABSOLUTE_TEAM_SECURE_ATTACHMENT_MAX_BYTES or len(nonce)!=12:
+        raise _error(503,"attachment_integrity_failure","Attachment integrity verification failed.")
+    key_id=str(row["encryption_key_id"])
+    _,keyring=load_team_attachment_keyring(active_key_id=key_id)
+    aad=build_attachment_aad(organization_id=int(row["organization_id"]),conversation_id=int(row["conversation_id"]),uploaded_by_user_id=str(row["uploaded_by_user_id"]),storage_key=str(row["storage_key"]),original_filename=str(row["original_filename"]),detected_content_type=str(row["detected_content_type"]),kind=str(row["kind"]),file_size_bytes=size,checksum_sha256=str(row["checksum_sha256"]),aad_version=int(row.get("encryption_aad_version") or 0))
+    handle=tempfile.TemporaryFile(mode="w+b")
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT octet_length(encrypted_content),substring(encrypted_content from %s for 16) FROM conversation_message_attachments WHERE id=%s FOR SHARE",(size+1,row["id"]))
+            result=cur.fetchone()
+            if not result or result[0]!=size+16:raise InvalidTag
+            decryptor=Cipher(algorithms.AES(keyring[key_id]),modes.GCM(nonce,bytes(result[1]))).decryptor()
+            decryptor.authenticate_additional_data(aad)
+            digest=hashlib.sha256()
+            offset=0
+            while offset<size:
+                count=min(MIB,size-offset)
+                cur.execute("SELECT substring(encrypted_content from %s for %s) FROM conversation_message_attachments WHERE id=%s",(offset+1,count,row["id"]))
+                chunk=bytes(cur.fetchone()[0]);
+                if len(chunk)!=count:raise InvalidTag
+                plaintext=decryptor.update(chunk);digest.update(plaintext);handle.write(plaintext);offset+=count
+            final=decryptor.finalize();digest.update(final);handle.write(final)
+            if handle.tell()!=size or not hmac.compare_digest(digest.hexdigest(),str(row["checksum_sha256"])):raise InvalidTag
+        handle.seek(0)
+        return handle
+    except InvalidTag as exc:
+        handle.close();raise _error(503,"attachment_integrity_failure","Attachment integrity verification failed.") from exc
+    except BaseException:
+        handle.close();raise

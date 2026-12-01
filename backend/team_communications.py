@@ -469,6 +469,22 @@ async def deliver_realtime_envelope(envelope: dict[str, Any]) -> None:
         if str(user_id).strip()
     }
 
+    # Revalidate delayed message envelopes against current tenant membership and
+    # the current conversation membership interval before any socket sees content.
+    if scope == "organization_users" and organization_id is not None and str(event.get("type")) in {"message.created","message.persisted"}:
+        message=event.get("message")
+        if isinstance(message,dict) and message.get("id"):
+            def _authorized_receivers():
+                with get_db() as conn,conn.cursor() as cur:
+                    cur.execute(f"""SELECT cm.user_id FROM conversation_messages m
+                        JOIN conversation_members cm ON cm.conversation_id=m.conversation_id AND cm.organization_id=m.organization_id
+                        JOIN organization_members om ON om.organization_id=m.organization_id AND om.user_id=cm.user_id
+                        JOIN organization_subscriptions os ON os.organization_id=m.organization_id
+                        WHERE m.id=%s AND m.organization_id=%s AND m.deleted_at IS NULL AND cm.status='active'
+                        AND om.status='active' AND m.created_at>=cm.joined_at AND cm.user_id=ANY(%s::text[])
+                        AND os.plan IN ('business','enterprise') AND ({paid_subscription_sql('os')})""",(int(message["id"]),organization_id,list(user_ids)))
+                    return {str(row[0]) for row in cur.fetchall()}
+            user_ids=await anyio.to_thread.run_sync(_authorized_receivers)
     if scope == "organization_users" and organization_id is not None:
         await TEAM_REALTIME_MANAGER.broadcast_to_users(
             organization_id,
@@ -2302,6 +2318,8 @@ def persist_text_message_sync(
         )
 
         conversation = get_conversation(conn, conversation_id)
+        if conversation["status"] != "active":
+            raise HTTPException(409, detail={"error":"conversation_archived","message":"This conversation is archived."})
 
         if int(conversation["organization_id"]) != int(organization_id):
             raise HTTPException(
@@ -3181,7 +3199,7 @@ async def account_realtime(websocket: WebSocket):
 
     try:
         token = await receive_websocket_auth_token(websocket)
-        current_user = authenticate_websocket_user(token)
+        current_user = await anyio.to_thread.run_sync(authenticate_websocket_user, token)
 
         registration = await TEAM_REALTIME_BROKER.register_connection_limited(
             organization_id=0,
@@ -3201,7 +3219,7 @@ async def account_realtime(websocket: WebSocket):
         email = current_user.claims.get("email")
         connected = await TEAM_REALTIME_MANAGER.connect_account(
             user_id=current_user.user_id,
-            email=email if isinstance(email, str) else None,
+            email=email if isinstance(email, str) and current_user.claims.get("email_verified") is True else None,
             websocket=websocket,
         )
         if not connected:
@@ -3274,8 +3292,11 @@ async def account_realtime(websocket: WebSocket):
                 continue
 
             if event_type == "auth.refresh":
-                refreshed = authenticate_websocket_user(str(event.get("token") or ""))
+                refreshed = await anyio.to_thread.run_sync(authenticate_websocket_user, str(event.get("token") or ""))
                 ensure_same_reauthenticated_user(current_user, refreshed)
+                if (refreshed.claims.get("email"), refreshed.claims.get("email_verified")) != (current_user.claims.get("email"), current_user.claims.get("email_verified")):
+                    await websocket.close(code=1012, reason="Account email changed")
+                    return
                 current_user = refreshed
                 refresh_requested = False
                 last_heartbeat = asyncio.get_running_loop().time()
@@ -3352,14 +3373,14 @@ async def organization_realtime(
 
     try:
         token = await receive_websocket_auth_token(websocket)
-        current_user = authenticate_websocket_user(token)
+        current_user = await anyio.to_thread.run_sync(authenticate_websocket_user, token)
 
-        with get_db() as conn:
-            access = require_business_or_enterprise_organization(
-                conn, organization_id, current_user
-            )
-            access_expires_at = access["entitlement"]["access_expires_at"]
-            touch_presence(conn, organization_id, current_user.user_id)
+        def initial_access():
+            with get_db() as conn:
+                access = require_business_or_enterprise_organization(conn, organization_id, current_user)
+                touch_presence(conn, organization_id, current_user.user_id)
+                return access["entitlement"]["access_expires_at"]
+        access_expires_at = await anyio.to_thread.run_sync(initial_access)
 
         registration = await TEAM_REALTIME_BROKER.register_connection_limited(
             organization_id=organization_id,
@@ -3489,7 +3510,7 @@ async def organization_realtime(
             event_type = str(event.get("type") or "").strip().lower()
 
             if event_type == "auth.refresh":
-                refreshed = authenticate_websocket_user(str(event.get("token") or ""))
+                refreshed = await anyio.to_thread.run_sync(authenticate_websocket_user, str(event.get("token") or ""))
                 ensure_same_reauthenticated_user(current_user, refreshed)
                 access_expires_at = await anyio.to_thread.run_sync(
                     lambda: revalidate_organization_realtime_access_sync(
@@ -4581,11 +4602,13 @@ def forward_message_to_members(
                     },
                 )
             source_message = row_to_message(source_row)
-            require_active_conversation_member(
+            source_member = require_active_conversation_member(
                 conn,
                 int(source_message["conversation_id"]),
                 current_user.user_id,
             )
+            if source_message["created_at"] < source_member["joined_at"]:
+                raise HTTPException(403, detail="Message predates current membership.")
             if source_message["message_type"] not in {"text", "attachment"}:
                 raise HTTPException(
                     status_code=422,
@@ -4792,15 +4815,17 @@ def list_messages(
             require_business_or_enterprise_organization(
                 conn, conversation["organization_id"], current_user
             )
-            require_active_conversation_member(
+            member = require_active_conversation_member(
                 conn, conversation_id, current_user.user_id
             )
 
             conditions = [
                 "conversation_id = %s",
                 "deleted_at IS NULL",
+                "organization_id = %s",
+                "created_at >= %s",
             ]
-            params: list[Any] = [conversation_id]
+            params: list[Any] = [conversation_id, conversation["organization_id"], member["joined_at"]]
             order = "DESC"
             if before_message_id is not None:
                 conditions.append("id < %s")
@@ -4858,26 +4883,29 @@ def list_messages(
 def replay_organization_messages(
     organization_id: int = Path(..., ge=1),
     after_message_id: int = Query(0, ge=0),
+    after_sequence: int | None = Query(None, ge=0),
     limit: int = Query(200, ge=1, le=500),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
     """Replay committed messages missed while the organization socket was down."""
 
     try:
+        cursor_column = "replay_sequence" if after_sequence is not None else "id"
+        cursor_value = after_sequence if after_sequence is not None else after_message_id
         with get_db() as conn:
             require_business_or_enterprise_organization(
                 conn, organization_id, current_user
             )
             with conn.cursor() as cur:
                 cur.execute(
-                    """
+                    f"""
                     SELECT
                         cm.id, cm.conversation_id, cm.organization_id,
                         cm.sender_user_id, cm.message_type, cm.body, cm.metadata,
                         cm.edited_at, cm.deleted_at, cm.created_at, cm.updated_at,
                         oc.type, oc.name, oc.status, oc.last_message_at,
                         oc.updated_at, COALESCE(oc.membership_version, 1),
-                        om.member_name, om.member_email
+                        om.member_name, om.member_email, cm.replay_sequence
                     FROM conversation_messages cm
                     JOIN organization_conversations oc
                       ON oc.id = cm.conversation_id
@@ -4886,16 +4914,18 @@ def replay_organization_messages(
                       ON receiver.conversation_id = cm.conversation_id
                      AND receiver.user_id = %s
                      AND receiver.status = 'active'
+                     AND receiver.organization_id = cm.organization_id
+                     AND cm.created_at >= receiver.joined_at
                     LEFT JOIN organization_members om
                       ON om.organization_id = cm.organization_id
                      AND om.user_id = cm.sender_user_id
                     WHERE cm.organization_id = %s
                       AND cm.deleted_at IS NULL
-                      AND cm.id > %s
-                    ORDER BY cm.id ASC
+                      AND cm.{cursor_column} > %s
+                    ORDER BY cm.{cursor_column} ASC
                     LIMIT %s
                     """,
-                    (current_user.user_id, organization_id, after_message_id, limit),
+                    (current_user.user_id, organization_id, cursor_value, limit),
                 )
                 rows = cur.fetchall()
 
@@ -4931,6 +4961,7 @@ def replay_organization_messages(
                                 "email": row[18],
                             },
                             "delivery": "replayed",
+                            "replay_sequence": int(row[19]),
                         }
                     )
                 )
@@ -4942,6 +4973,7 @@ def replay_organization_messages(
                 [int(event["message"]["id"]) for event in events],
                 default=after_message_id,
             ),
+            "replay_cursor": max([int(event["replay_sequence"]) for event in events], default=cursor_value),
             "has_more": len(events) == limit,
         }
     except HTTPException:
@@ -5590,6 +5622,8 @@ def list_message_notifications(
                       ON receiver_member.conversation_id = cm.conversation_id
                      AND receiver_member.user_id = %s
                      AND receiver_member.status = 'active'
+                     AND receiver_member.organization_id = cm.organization_id
+                     AND cm.created_at >= receiver_member.joined_at
                     WHERE cm.organization_id = %s
                       AND cm.sender_user_id <> %s
                       AND cm.message_type = 'text'
@@ -5622,6 +5656,8 @@ def list_message_notifications(
                       ON receiver_member.conversation_id = cm.conversation_id
                      AND receiver_member.user_id = %s
                      AND receiver_member.status = 'active'
+                     AND receiver_member.organization_id = cm.organization_id
+                     AND cm.created_at >= receiver_member.joined_at
                     LEFT JOIN organization_members om
                       ON om.organization_id = cm.organization_id
                      AND om.user_id = cm.sender_user_id

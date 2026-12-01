@@ -636,7 +636,7 @@ class Auth0DependencyProvider:
         """
         profile_fields = ("email", "email_verified", "name", "nickname", "picture")
 
-        if all(payload.get(field) is not None for field in ("email", "name", "picture")):
+        if all(payload.get(field) is not None for field in ("email", "email_verified", "name", "picture")):
             return payload
 
         userinfo = self._fetch_userinfo(token, payload)

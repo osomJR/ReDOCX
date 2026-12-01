@@ -8,6 +8,7 @@ export async function fetchReDOCXDownload(url, options = {}) {
   const isDownload = target.origin === window.location.origin && (
     /^\/api\/(?:v1\/)?analyzer\/artifacts\//u.test(target.pathname)
     || /^\/api\/analyzer\/vault\/items\/[^/]+\/download$/u.test(target.pathname)
+    || /^\/api\/conversations\/[1-9][0-9]*\/messages\/[1-9][0-9]*\/attachments\/[1-9][0-9]*\/download$/u.test(target.pathname)
     || /^\/api\/sign\/(?:recipient|completed)\/document$/u.test(target.pathname));
   if (!isDownload || (options.method || "GET").toUpperCase() !== "GET") return fetch(url,options);
   const headers = new Headers(options.headers || {});

@@ -1757,6 +1757,7 @@ export async function replayOrganizationMessages(
   );
   const queryString = buildQueryString({
     after_message_id: options.afterMessageId || 0,
+    after_sequence: options.afterSequence,
     limit: options.limit || 200,
   });
   return requestJson(

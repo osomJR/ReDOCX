@@ -1,3 +1,5 @@
+import { prepareAnalyzerUpload } from "@/lib/direct_upload_client";
+import { fetchReDOCXDownload } from "@/lib/direct_download_client";
 // Cookie-authenticated client for team-message attachments only. The Auth0
 // access token remains inside the Next.js server proxy and is never attached by
 // browser JavaScript to an upload or download request.
@@ -98,6 +100,7 @@ function uploadAttachmentForm(url, body, options = {}) {
     xhr.open("POST", url, true);
     xhr.withCredentials = true;
     xhr.setRequestHeader("Accept", "application/json");
+    for (const [name,value] of Object.entries(options.headers || {})) xhr.setRequestHeader(name,value);
 
     const handleAbort = () => xhr.abort();
     if (options.signal) {
@@ -177,7 +180,17 @@ export async function sendTeamConversationAttachment(
   if (clientMessageId) body.append("client_message_id", clientMessageId);
 
   const url = `/api/conversations/${encodedConversationId}/attachments`;
-  return uploadAttachmentForm(url, body, options);
+  const prepared = await prepareAnalyzerUpload("team-attachment",body,{
+    signal:options.signal,
+    requestStage:async (_,manifest)=>{
+      const res=await fetch(url,{method:"POST",credentials:"same-origin",cache:"no-store",redirect:"error",signal:options.signal,headers:{"Content-Type":"application/json"},body:JSON.stringify({manifest})});
+      const data=await readPayload(res);
+      if(!res.ok){const detail=errorDetails(data,"Could not authorize attachment upload.");throw new TeamAttachmentClientError(detail.message,{status:res.status,code:detail.code,payload:data});}
+      return data;
+    },
+    onProgress:({uploadedBytes,totalBytes})=>options.onProgress?.({loaded:uploadedBytes,total:totalBytes,percent:Math.round(uploadedBytes/totalBytes*100)}),
+  });
+  return uploadAttachmentForm(url,prepared.body,{...options,headers:prepared.headers,onProgress:prepared.headers["X-ReDOCX-Staged-Upload"]?undefined:options.onProgress});
 }
 
 export const sendTeamConversationAttachments = sendTeamConversationAttachment;
@@ -202,7 +215,7 @@ export async function downloadTeamConversationAttachment(downloadUrl, options = 
     });
   }
 
-  const response = await fetch(path, {
+  const response = await fetchReDOCXDownload(path, {
     method: "GET",
     credentials: "same-origin",
     cache: "no-store",

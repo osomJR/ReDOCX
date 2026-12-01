@@ -31,6 +31,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from backend.errors import install_error_handlers
 from backend.routes.route_v1 import router as analyzer_router
 from backend.railway_direct_upload import start_cleanup, stop_cleanup
+from backend.team_attachment_bucket import cleanup_team_tickets
+import asyncio
+import anyio
 from backend.routes.billing_webhooks import router as billing_webhooks_router
 
 
@@ -193,6 +196,14 @@ async def lifespan(app: FastAPI):
     start_storage_retention_services()
     staged_cleanup = None
     team_realtime_started = False
+    async def team_cleanup_loop():
+        while True:
+            try:
+                await anyio.to_thread.run_sync(cleanup_team_tickets)
+            except Exception:
+                logging.getLogger(__name__).exception("Team staging cleanup failed")
+            await asyncio.sleep(300)
+    team_cleanup_task=asyncio.create_task(team_cleanup_loop())
     try:
         staged_cleanup = start_cleanup()
         try:
@@ -216,6 +227,11 @@ async def lifespan(app: FastAPI):
             )
         yield
     finally:
+        team_cleanup_task.cancel()
+        try:
+            await team_cleanup_task
+        except asyncio.CancelledError:
+            pass
         try:
             if team_realtime_started:
                 await stop_team_realtime_services()
