@@ -157,7 +157,7 @@ export const homePageTranslations = {
       },
       {
         key: "projectsTeam",
-        name: "Projects & Team",
+        name: "Teams",
         route: "/team",
       },
       {
@@ -349,7 +349,7 @@ export const homePageTranslations = {
       },
       {
         key: "projectsTeam",
-        name: "Projets & équipe",
+        name: "Équipes",
         route: "/team",
       },
       {
@@ -4393,6 +4393,8 @@ export const projectsTeamWorkspaceTranslations = {
     searchingMessages: "Searching...",
     noSearchResults: "No matching messages.",
     unreadMessages: "Unread messages",
+    loadingMessages: "Loading messages…",
+    emptyConversation: "No messages yet. Start the conversation.",
     creating: "Creating...",
     opening: "Opening...",
     noGroupYet: "No group chat yet.",
@@ -4548,6 +4550,8 @@ export const projectsTeamWorkspaceTranslations = {
     searchingMessages: "Recherche...",
     noSearchResults: "Aucun message correspondant.",
     unreadMessages: "Messages non lus",
+    loadingMessages: "Chargement des messages…",
+    emptyConversation: "Aucun message pour le moment. Lancez la discussion.",
     creating: "Création...",
     opening: "Ouverture...",
     noGroupYet: "Aucun groupe pour le moment.",

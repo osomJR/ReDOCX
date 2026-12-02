@@ -640,6 +640,7 @@ def get_unread_counts(
                        COUNT(cm.id) FILTER (
                            WHERE cm.id > COALESCE(crs.last_read_message_id, 0)
                              AND cm.sender_user_id <> %s
+                             AND cm.message_type IN ('text', 'attachment')
                              AND cm.deleted_at IS NULL
                        )::INTEGER AS unread_count,
                        MAX(cm.id) FILTER (WHERE cm.deleted_at IS NULL) AS latest_message_id
@@ -653,6 +654,8 @@ def get_unread_counts(
                  AND crs.user_id = %s
                 LEFT JOIN conversation_messages cm
                   ON cm.conversation_id = oc.id
+                 AND cm.organization_id = oc.organization_id
+                 AND cm.created_at >= member.joined_at
                 WHERE oc.organization_id = %s
                   AND oc.status = 'active'
                 GROUP BY oc.id, crs.last_read_message_id

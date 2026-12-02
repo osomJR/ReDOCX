@@ -6,7 +6,7 @@
 } from "@/lib/translations";
 
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Bell,
@@ -75,6 +75,26 @@ const FOCUS_REFRESH_DEBOUNCE_MS = 750;
 const TEAM_MESSAGES_CACHE_TTL_MS = 120_000;
 const TEAM_MESSAGE_INITIAL_LIMIT = 40;
 const MESSAGE_ACK_TIMEOUT_MS = 8_000;
+const CHAT_FOLLOW_THRESHOLD_PX = 48;
+const CHAT_READ_THRESHOLD_PX = 8;
+const UNREAD_REFRESH_DELAY_MS = 150;
+
+function distanceFromChatBottom(viewport) {
+  return Math.max(0, viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop);
+}
+
+function UnreadBadge({ count, label }) {
+  if (count <= 0) return null;
+  return (
+    <span
+      className="inline-flex h-6 min-w-[1.5rem] shrink-0 items-center justify-center rounded-full bg-emerald-700 px-1.5 text-xs font-bold tabular-nums text-white"
+      aria-label={`${count} ${label}`}
+      title={`${count} ${label}`}
+    >
+      {count}
+    </span>
+  );
+}
 
 function getTeamMessagesCacheKey(userId, organizationId) {
   return userId && organizationId
@@ -584,6 +604,17 @@ export default function ProjectsTeamPage() {
   const pendingMessageRetryTimersRef = useRef(new Map());
   const lastReadMessageByConversationRef = useRef(new Map());
   const unreadRequestVersionRef = useRef(0);
+  const unreadRefreshTimerRef = useRef(null);
+  const readRequestsRef = useRef(new Map());
+  const readRetryTimerRef = useRef(null);
+  const [readRetryVersion, setReadRetryVersion] = useState(0);
+  const readScopeRef = useRef("");
+  const messageLoadVersionRef = useRef(0);
+  const messagesReceivedDuringLoadRef = useRef(null);
+  const chatViewportRef = useRef(null);
+  const chatContentRef = useRef(null);
+  const chatScrollRef = useRef({ conversationId: null, follow: true, highlighted: null });
+  const [atLatest, setAtLatest] = useState(false);
   const callLinksRequestVersionRef = useRef(0);
   const [pageVisible, setPageVisible] = useState(true);
   const attachmentInputRef = useRef(null);
@@ -665,6 +696,12 @@ export default function ProjectsTeamPage() {
       ) || null,
     [conversations, selectedConversationId],
   );
+
+  const visibleMessages = useMemo(
+    () => messages.filter((message) => Number(message.conversation_id) === Number(selectedConversationId)),
+    [messages, selectedConversationId],
+  );
+  const workspaceActive = Boolean(authChecked && !accountLoading && !loading && organizationId && isBusinessOrEnterprise);
 
   const unreadByConversationId = useMemo(
     () =>
@@ -788,6 +825,7 @@ export default function ProjectsTeamPage() {
     preferredConversationId,
     { selectFallback = false } = {},
   ) {
+    const selectionAtRequest = selectedConversationIdRef.current;
     const data = await getOrganizationConversations(nextOrganizationId);
     const nextConversations = data.conversations || [];
 
@@ -795,6 +833,8 @@ export default function ProjectsTeamPage() {
     updateWorkspaceCache({ conversations: nextConversations });
 
     const currentSelectedId = selectedConversationIdRef.current;
+    // A background refresh must not undo a more recent user selection.
+    if (currentSelectedId !== selectionAtRequest) preferredConversationId = currentSelectedId;
     const nextSelected =
       nextConversations.find(
         (conversation) => conversation.id === preferredConversationId,
@@ -836,13 +876,34 @@ export default function ProjectsTeamPage() {
     return nextPresence;
   }
 
+  useLayoutEffect(() => {
+    const scope = currentUserId && organizationId && isBusinessOrEnterprise
+      ? `${currentUserId}:${organizationId}` : "";
+    readScopeRef.current = scope;
+    lastReadMessageByConversationRef.current.clear();
+    readRequestsRef.current.clear();
+    unreadRequestVersionRef.current += 1;
+    messageLoadVersionRef.current += 1;
+    setUnreadCounts([]);
+    return () => {
+      readScopeRef.current = "";
+      unreadRequestVersionRef.current += 1;
+      messageLoadVersionRef.current += 1;
+      window.clearTimeout(unreadRefreshTimerRef.current);
+      unreadRefreshTimerRef.current = null;
+      window.clearTimeout(readRetryTimerRef.current);
+      readRetryTimerRef.current = null;
+    };
+  }, [currentUserId, organizationId, isBusinessOrEnterprise]);
+
   const loadUnreadCounts = useCallback(
     async (nextOrganizationId = organizationId) => {
-      if (!nextOrganizationId) return [];
+      const scope = readScopeRef.current;
+      if (!nextOrganizationId || !scope || scope !== `${currentUserId}:${nextOrganizationId}`) return [];
       const version = ++unreadRequestVersionRef.current;
       const data = await getOrganizationUnreadCounts(nextOrganizationId);
       const nextCounts = Array.isArray(data?.counts) ? data.counts : [];
-      if (version === unreadRequestVersionRef.current) {
+      if (scope === readScopeRef.current && version === unreadRequestVersionRef.current) {
         setUnreadCounts(nextCounts.map((entry) => {
           const readThrough = lastReadMessageByConversationRef.current.get(Number(entry.conversation_id));
           const latest = Number(entry.latest_message_id || 0);
@@ -852,8 +913,18 @@ export default function ProjectsTeamPage() {
       }
       return nextCounts;
     },
-    [organizationId],
+    [organizationId, currentUserId],
   );
+
+  // Coalesce live/replayed events and use the server's exact count, rather than
+  // incrementing locally (which double-counts messages already in a snapshot).
+  const scheduleUnreadRefresh = useCallback(() => {
+    if (!readScopeRef.current || unreadRefreshTimerRef.current !== null) return;
+    unreadRefreshTimerRef.current = window.setTimeout(() => {
+      unreadRefreshTimerRef.current = null;
+      void loadUnreadCounts().catch(() => {});
+    }, UNREAD_REFRESH_DELAY_MS);
+  }, [loadUnreadCounts]);
 
   const loadCallLinks = useCallback(
     async (nextOrganizationId = organizationId) => {
@@ -876,7 +947,12 @@ export default function ProjectsTeamPage() {
   }
 
   async function loadMessages(conversationId, { preferCache = true } = {}) {
+    if (Number(selectedConversationIdRef.current || 0) !== Number(conversationId || 0)) return [];
+    const version = ++messageLoadVersionRef.current;
+    const receivedDuringLoad = new Set();
+    messagesReceivedDuringLoadRef.current = receivedDuringLoad;
     if (!conversationId) {
+      messagesReceivedDuringLoadRef.current = null;
       setMessages([]);
       setMessagesLoading(false);
       return [];
@@ -888,33 +964,41 @@ export default function ProjectsTeamPage() {
           conversationId,
         )
       : null;
-
     if (cached) {
-      setMessages(cached);
+      setMessages((current) => current.some((message) =>
+        Number(message.conversation_id) === Number(conversationId)) ? current : cached);
     }
-
     setMessagesLoading(!cached);
 
     try {
       const data = await getConversationMessages(conversationId, {
         limit: TEAM_MESSAGE_INITIAL_LIMIT,
       });
-      const nextMessages = data.messages || [];
-      // A response from a previously selected conversation must not mark the
-      // newly selected conversation as read or display the previous chat.
-      if (Number(selectedConversationIdRef.current) !== Number(conversationId)) return nextMessages;
-      setMessages(nextMessages);
-      updateWorkspaceCache((current) => ({
-        ...current,
-        selectedConversationId: conversationId,
-        messagesByConversation: {
-          ...(current.messagesByConversation || {}),
-          [String(conversationId)]: nextMessages,
-        },
+      const nextMessages = (data.messages || []).filter((message) =>
+        Number(message.conversation_id) === Number(conversationId));
+      if (version !== messageLoadVersionRef.current ||
+          Number(selectedConversationIdRef.current) !== Number(conversationId)) return nextMessages;
+
+      // Retain messages that arrived while the history request was in flight,
+      // including local pending sends not yet represented in the response.
+      const ids = new Set(nextMessages.map((message) => String(message.id)));
+      const clientIds = new Set(nextMessages.map(getMessageClientId).filter(Boolean));
+      const latestId = nextMessages.reduce((latest, message) => Math.max(latest, Number(message.id) || 0), 0);
+      setMessages((current) => [...nextMessages, ...current.filter((message) =>
+        Number(message.conversation_id) === Number(conversationId) &&
+        !ids.has(String(message.id)) && !clientIds.has(getMessageClientId(message)) &&
+        (message.pending || message.failed ||
+          (receivedDuringLoad.has(String(message.id)) && Number(message.id) > latestId))
+      )].sort((a, b) => {
+        const aId = Number(a.id), bId = Number(b.id);
+        if (Number.isSafeInteger(aId) && Number.isSafeInteger(bId)) return aId - bId;
+        return new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
       }));
       return nextMessages;
     } finally {
-      if (Number(selectedConversationIdRef.current) === Number(conversationId)) {
+      if (messagesReceivedDuringLoadRef.current === receivedDuringLoad) messagesReceivedDuringLoadRef.current = null;
+      if (version === messageLoadVersionRef.current &&
+          Number(selectedConversationIdRef.current) === Number(conversationId)) {
         setMessagesLoading(false);
       }
     }
@@ -970,6 +1054,7 @@ export default function ProjectsTeamPage() {
       return;
     }
 
+    messagesReceivedDuringLoadRef.current?.add(String(nextMessage.id));
     const nextClientMessageId =
       clientMessageId || getMessageClientId(nextMessage) || "";
     clearPendingMessageRetry(nextClientMessageId);
@@ -1150,6 +1235,11 @@ export default function ProjectsTeamPage() {
       }
       pendingMessageRetryTimersRef.current.clear();
       selectedConversationIdRef.current = null;
+      unreadRequestVersionRef.current += 1;
+      messageLoadVersionRef.current += 1;
+      window.clearTimeout(unreadRefreshTimerRef.current);
+      unreadRefreshTimerRef.current = null;
+      readScopeRef.current = "";
       setOrganizationDetails(null);
       setConversations([]);
       setSelectedConversationId(null);
@@ -1205,6 +1295,7 @@ export default function ProjectsTeamPage() {
     }
 
     if (event.type === "conversation.created") {
+      scheduleUnreadRefresh();
       void loadConversations(
         organizationId,
         selectedConversationIdRef.current,
@@ -1221,37 +1312,10 @@ export default function ProjectsTeamPage() {
         event.type,
       )
     ) {
-      const eventConversationId = Number(event.message?.conversation_id || 0);
-      const senderUserId = String(event.message?.sender_user_id || "");
-      if (
-        event.type === "message.created" &&
-        eventConversationId > 0 &&
-        (eventConversationId !== Number(selectedConversationIdRef.current || 0) ||
-          document.visibilityState !== "visible") &&
-        senderUserId !== String(currentUserId || "") &&
-        Number(event.message?.id || 0) > (lastReadMessageByConversationRef.current.get(eventConversationId) || 0)
-      ) {
-        unreadRequestVersionRef.current += 1;
-        setUnreadCounts((current) => {
-          const exists = current.some(
-            (entry) => Number(entry.conversation_id) === eventConversationId,
-          );
-          if (!exists) {
-            return [
-              ...current,
-              { conversation_id: eventConversationId, unread_count: 1, latest_message_id: event.message?.id },
-            ];
-          }
-          return current.map((entry) =>
-            Number(entry.conversation_id) === eventConversationId
-              ? {
-                  ...entry,
-                  unread_count: Number(entry.unread_count || 0) + 1,
-                  latest_message_id: Math.max(Number(entry.latest_message_id || 0), Number(event.message?.id || 0)),
-                }
-              : entry,
-          );
-        });
+      if (event.type !== "message.ack" &&
+          ["text", "attachment"].includes(event.message?.message_type) &&
+          !event.message?.pending) {
+        scheduleUnreadRefresh();
       }
       upsertMessage(
         {
@@ -1556,8 +1620,16 @@ export default function ProjectsTeamPage() {
     }
   }
 
-  function selectConversation(conversationId) {
+  function selectConversation(conversationId, { messageId = null } = {}) {
     const nextConversationId = conversationId || null;
+    const sameConversation = Number(nextConversationId) === Number(selectedConversationIdRef.current);
+    messageLoadVersionRef.current += 1;
+    chatScrollRef.current = { conversationId: nextConversationId, follow: true, highlighted: null };
+    setHighlightMessageId(messageId);
+    if (sameConversation && !messageId && chatViewportRef.current) {
+      chatViewportRef.current.scrollTop = chatViewportRef.current.scrollHeight;
+      setAtLatest(true);
+    }
     selectedConversationIdRef.current = nextConversationId;
     setSelectedConversationId(nextConversationId);
     setNotice("");
@@ -1574,7 +1646,7 @@ export default function ProjectsTeamPage() {
       nextConversationId,
     );
 
-    setMessages(cachedMessages || []);
+    if (!sameConversation) setMessages(cachedMessages || []);
     setMessagesLoading(!cachedMessages);
     void loadMessages(nextConversationId, {
       preferCache: Boolean(cachedMessages),
@@ -2045,6 +2117,8 @@ export default function ProjectsTeamPage() {
     }
 
     const clientMessageId = createClientMessageId();
+    chatScrollRef.current.follow = true;
+    setHighlightMessageId(null);
 
     if (attachmentFiles.length) {
       const filesToSend = [...attachmentFiles];
@@ -2191,44 +2265,125 @@ export default function ProjectsTeamPage() {
     return () => document.removeEventListener("visibilitychange", syncVisibility);
   }, []);
 
+  // Keep the document fixed while the workspace is active; only the two
+  // independent panes may scroll. Restore the host page on navigation.
+  useLayoutEffect(() => {
+    if (!workspaceActive) return;
+    const elements = [document.documentElement, document.body];
+    const previous = elements.map((element) => ({
+      overflow: element.style.overflow,
+      overscrollBehavior: element.style.overscrollBehavior,
+    }));
+    elements.forEach((element) => {
+      element.style.overflow = "hidden";
+      element.style.overscrollBehavior = "none";
+    });
+    return () => elements.forEach((element, index) => {
+      element.style.overflow = previous[index].overflow;
+      element.style.overscrollBehavior = previous[index].overscrollBehavior;
+    });
+  }, [workspaceActive]);
+
+  function handleChatScroll() {
+    const viewport = chatViewportRef.current;
+    if (!viewport) return;
+    const distance = distanceFromChatBottom(viewport);
+    chatScrollRef.current.follow = distance <= CHAT_FOLLOW_THRESHOLD_PX;
+    setAtLatest(distance <= CHAT_READ_THRESHOLD_PX);
+  }
+
+  useLayoutEffect(() => {
+    const viewport = chatViewportRef.current;
+    if (!workspaceActive || !viewport || !selectedConversationId) {
+      setAtLatest(false);
+      return;
+    }
+    if (chatScrollRef.current.conversationId !== selectedConversationId) {
+      chatScrollRef.current = { conversationId: selectedConversationId, follow: true, highlighted: null };
+    }
+    const position = chatScrollRef.current;
+    const target = highlightMessageId && document.getElementById(`team-message-${highlightMessageId}`);
+    if (target && viewport.contains(target) && position.highlighted !== highlightMessageId) {
+      // Never call scrollIntoView: it may move the document/outer layout too.
+      const targetRect = target.getBoundingClientRect();
+      const viewportRect = viewport.getBoundingClientRect();
+      viewport.scrollTop += targetRect.top - viewportRect.top - (viewport.clientHeight - targetRect.height) / 2;
+      position.highlighted = highlightMessageId;
+      position.follow = false;
+    } else if (position.follow) {
+      viewport.scrollTop = viewport.scrollHeight;
+    }
+    setAtLatest(distanceFromChatBottom(viewport) <= CHAT_READ_THRESHOLD_PX);
+  }, [workspaceActive, selectedConversationId, visibleMessages, messagesLoading, highlightMessageId]);
+
+  useLayoutEffect(() => {
+    const viewport = chatViewportRef.current;
+    const content = chatContentRef.current;
+    if (!workspaceActive || !selectedConversationId || !viewport || !content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (chatScrollRef.current.follow) viewport.scrollTop = viewport.scrollHeight;
+      setAtLatest(distanceFromChatBottom(viewport) <= CHAT_READ_THRESHOLD_PX);
+    });
+    observer.observe(viewport);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [workspaceActive, selectedConversationId]);
+
   useEffect(() => {
-    if (!organizationId || !selectedConversationId || !messages.length || !pageVisible || document.visibilityState !== "visible") return;
+    if (realtimeReady && organizationId && isBusinessOrEnterprise) scheduleUnreadRefresh();
+  }, [realtimeReady, organizationId, isBusinessOrEnterprise, scheduleUnreadRefresh]);
 
-    const latestMessageId = messages.reduce((latest, message) => {
-      if (Number(message?.conversation_id) !== Number(selectedConversationId)) return latest;
-      const messageId = Number(message?.id);
-      return Number.isSafeInteger(messageId) && messageId > latest
-        ? messageId
-        : latest;
+  useEffect(() => {
+    const scope = readScopeRef.current;
+    const viewport = chatViewportRef.current;
+    if (!scope || !workspaceActive || !selectedConversationId || messagesLoading ||
+        !visibleMessages.length || !pageVisible || document.visibilityState !== "visible" ||
+        !atLatest || !viewport || distanceFromChatBottom(viewport) > CHAT_READ_THRESHOLD_PX) return;
+
+    const conversationId = Number(selectedConversationId);
+    if (conversationId !== Number(selectedConversationIdRef.current)) return;
+    const latestMessageId = visibleMessages.reduce((latest, message) => {
+      const id = Number(message.id);
+      return !message.pending && !message.failed && Number.isSafeInteger(id) && id > latest ? id : latest;
     }, 0);
-    if (latestMessageId < 1) return;
+    if (latestMessageId < 1 ||
+        latestMessageId <= (lastReadMessageByConversationRef.current.get(conversationId) || 0) ||
+        latestMessageId <= (readRequestsRef.current.get(conversationId) || 0)) return;
 
-    const previous = lastReadMessageByConversationRef.current.get(
-      Number(selectedConversationId),
-    );
-    if (previous && previous >= latestMessageId) return;
-    lastReadMessageByConversationRef.current.set(
-      Number(selectedConversationId),
-      latestMessageId,
-    );
-    unreadRequestVersionRef.current += 1;
-    setUnreadCounts((current) =>
-      current.map((entry) =>
-        Number(entry.conversation_id) === Number(selectedConversationId)
-          ? { ...entry, unread_count: 0, latest_message_id: latestMessageId }
-          : entry,
-      ),
-    );
-
-    updateConversationReadState(selectedConversationId, latestMessageId)
-      .then(() => loadUnreadCounts(organizationId))
+    readRequestsRef.current.set(conversationId, latestMessageId);
+    updateConversationReadState(conversationId, latestMessageId)
+      .then((result) => {
+        if (scope !== readScopeRef.current) return;
+        const confirmed = Number(result?.last_read_message_id || latestMessageId);
+        lastReadMessageByConversationRef.current.set(conversationId,
+          Math.max(confirmed, lastReadMessageByConversationRef.current.get(conversationId) || 0));
+        // Clear only counts covered by the acknowledged cursor; newer messages
+        // must remain unread until their own read request succeeds.
+        unreadRequestVersionRef.current += 1;
+        setUnreadCounts((current) => current.map((entry) =>
+          Number(entry.conversation_id) === conversationId && Number(entry.latest_message_id || 0) <= confirmed
+            ? { ...entry, unread_count: 0 } : entry));
+        scheduleUnreadRefresh();
+      })
       .catch(() => {
-        if (lastReadMessageByConversationRef.current.get(Number(selectedConversationId)) === latestMessageId) {
-          lastReadMessageByConversationRef.current.delete(Number(selectedConversationId));
+        if (scope !== readScopeRef.current) return;
+        scheduleUnreadRefresh();
+        // Retry a transient read-state failure only while the pane is still
+        // eligible; the effect rechecks visibility, selection and position.
+        if (readRetryTimerRef.current === null) {
+          readRetryTimerRef.current = window.setTimeout(() => {
+            readRetryTimerRef.current = null;
+            setReadRetryVersion((version) => version + 1);
+          }, 5000);
         }
-        void loadUnreadCounts(organizationId).catch(() => {});
+      })
+      .finally(() => {
+        if (scope === readScopeRef.current && readRequestsRef.current.get(conversationId) === latestMessageId) {
+          readRequestsRef.current.delete(conversationId);
+        }
       });
-  }, [loadUnreadCounts, organizationId, selectedConversationId, messages, pageVisible]);
+  }, [organizationId, selectedConversationId, visibleMessages, messagesLoading, pageVisible, atLatest,
+    workspaceActive, readRetryVersion, scheduleUnreadRefresh]);
 
   useEffect(() => {
     selectedConversationIdRef.current = selectedConversationId;
@@ -2245,18 +2400,19 @@ export default function ProjectsTeamPage() {
   );
 
   useEffect(() => {
-    if (!currentUserId || !organizationId || !selectedConversationId) return;
+    if (!currentUserId || !organizationId || !selectedConversationId || messagesLoading) return;
+    if (messages.length && !visibleMessages.length) return;
 
     updateWorkspaceCache((current) => ({
       ...current,
       selectedConversationId,
       messagesByConversation: {
         ...(current.messagesByConversation || {}),
-        [String(selectedConversationId)]: messages,
+        [String(selectedConversationId)]: visibleMessages,
       },
     }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentUserId, organizationId, selectedConversationId, messages]);
+  }, [currentUserId, organizationId, selectedConversationId, visibleMessages, messages.length, messagesLoading]);
 
   useEffect(() => {
     if (!organizationId || !isBusinessOrEnterprise) return undefined;
@@ -2313,11 +2469,7 @@ export default function ProjectsTeamPage() {
       return;
     }
 
-    if (routeMessageId) {
-      setHighlightMessageId(routeMessageId);
-    } else if (routeCallSessionId) {
-      setHighlightMessageId(null);
-    }
+    setHighlightMessageId(routeMessageId || null);
 
     void loadAll({ preferredConversationId: routeConversationId || undefined });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2448,18 +2600,6 @@ export default function ProjectsTeamPage() {
     selectedConversationId,
   ]);
 
-  useEffect(() => {
-    if (!highlightMessageId || !messages.length) return undefined;
-
-    const timeoutId = window.setTimeout(() => {
-      const target = document.getElementById(
-        `team-message-${highlightMessageId}`,
-      );
-      target?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 80);
-
-    return () => window.clearTimeout(timeoutId);
-  }, [highlightMessageId, messages]);
 
   if (accountLoading || !authChecked || loading) {
     return (
@@ -2495,10 +2635,10 @@ export default function ProjectsTeamPage() {
   }
 
   return (
-    <main className="h-dvh overflow-hidden app-page p-0">
-      <div className="mx-auto flex h-full max-w-[1800px] flex-col overflow-hidden">
+    <main className="fixed inset-0 h-dvh max-h-dvh min-h-0 w-full overflow-hidden overscroll-none app-page p-0" style={{ position: "fixed", inset: 0, minHeight: 0, height: "100dvh", maxHeight: "100dvh", overflow: "hidden" }}>
+      <div className="mx-auto flex h-full min-h-0 min-w-0 max-w-[1800px] flex-col overflow-hidden">
         {notice ? (
-          <div className="shrink-0 rounded-2xl border border-[var(--app-border)] app-surface-strong px-3 py-2 text-sm app-text">
+          <div className="max-h-[20dvh] shrink-0 overflow-y-auto overscroll-contain break-words rounded-2xl border border-[var(--app-border)] app-surface-strong px-3 py-2 text-sm app-text">
             {notice}
           </div>
         ) : null}
@@ -3113,10 +3253,10 @@ export default function ProjectsTeamPage() {
           </div>
         ) : null}
 
-        <section className="grid min-h-0 flex-1 lg:grid-cols-[minmax(19rem,30rem)_minmax(0,1fr)]">
-          <aside className="min-h-0 overflow-hidden">
-            <div className="flex h-full min-h-0 flex-col border-r app-surface-strong">
-              <div className="flex h-24 shrink-0 flex-col justify-center border-b border-[var(--app-border)] px-5 py-3">
+        <section className="grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,2fr)_minmax(0,3fr)] overflow-hidden lg:grid-cols-[minmax(19rem,30rem)_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
+          <aside className="min-h-0 min-w-0 overflow-hidden">
+            <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden border-b app-surface-strong lg:border-b-0 lg:border-r">
+              <div className="flex shrink-0 flex-col justify-center border-b border-[var(--app-border)] px-4 py-2 lg:h-24 lg:px-5 lg:py-3">
                 <button
                   type="button"
                   onClick={() => router.push("/")}
@@ -3133,7 +3273,7 @@ export default function ProjectsTeamPage() {
                 </p>
               </div>
 
-              <div className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2 py-3">
+              <div className="min-h-0 min-w-0 flex-1 space-y-1 overflow-x-hidden overflow-y-auto overscroll-contain px-2 py-3">
                 <label className="mb-2 flex items-center gap-2 rounded-xl border app-surface px-3 py-2">
                   <Search
                     className="h-4 w-4 shrink-0 app-text-soft"
@@ -3167,8 +3307,7 @@ export default function ProjectsTeamPage() {
                             key={`search:${result.id}`}
                             type="button"
                             onClick={() => {
-                              selectConversation(result.conversation_id);
-                              setHighlightMessageId(String(result.id));
+                              selectConversation(result.conversation_id, { messageId: String(result.id) });
                             }}
                             className="block w-full rounded-lg px-2 py-2 text-left transition hover:bg-[var(--app-surface-strong)]"
                           >
@@ -3216,10 +3355,7 @@ export default function ProjectsTeamPage() {
                       </span>
                     </span>
                     {getUnreadCount(groupConversation.id) > 0 ? (
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500"
-                        aria-label={`${getUnreadCount(groupConversation.id)} ${t.unreadMessages}`}
-                      />
+                      <UnreadBadge count={getUnreadCount(groupConversation.id)} label={t.unreadMessages} />
                     ) : null}
                   </button>
                 ) : isOwner ? (
@@ -3287,10 +3423,7 @@ export default function ProjectsTeamPage() {
                       </span>
                     </span>
                     {getUnreadCount(conversation.id) > 0 ? (
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500"
-                        aria-label={`${getUnreadCount(conversation.id)} ${t.unreadMessages}`}
-                      />
+                      <UnreadBadge count={getUnreadCount(conversation.id)} label={t.unreadMessages} />
                     ) : null}
                   </button>
                 ))}
@@ -3333,10 +3466,7 @@ export default function ProjectsTeamPage() {
                         </span>
                         {memberConversation &&
                         getUnreadCount(memberConversation.id) > 0 ? (
-                          <span
-                            className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-500"
-                            aria-label={`${getUnreadCount(memberConversation.id)} ${t.unreadMessages}`}
-                      />
+                          <UnreadBadge count={getUnreadCount(memberConversation.id)} label={t.unreadMessages} />
                         ) : null}
                       </button>
                     );
@@ -3350,10 +3480,10 @@ export default function ProjectsTeamPage() {
             </div>
           </aside>
 
-          <section className="flex min-h-0 flex-col app-surface-strong">
-            <div className="flex h-24 shrink-0 items-center justify-between gap-3 border-b border-[var(--app-border)] px-4 py-3">
+          <section className="flex min-h-0 min-w-0 flex-col overflow-hidden app-surface-strong">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-border)] px-3 py-2 lg:h-24 lg:flex-nowrap lg:gap-3 lg:px-4 lg:py-3">
               {selectedConversation ? (
-                <div className="flex min-w-0 items-center gap-3">
+                <div className="flex min-w-0 flex-1 items-center gap-3">
                   <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border app-surface text-sm font-semibold app-text">
                     {getTextInitial(getConversationTitle(selectedConversation))}
                   </span>
@@ -3372,7 +3502,7 @@ export default function ProjectsTeamPage() {
                 <span aria-hidden="true" />
               )}
 
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1 sm:gap-2 lg:flex-nowrap">
                 <button
                   type="button"
                   onClick={openCallLinkComposer}
@@ -3381,7 +3511,7 @@ export default function ProjectsTeamPage() {
                   className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)]"
                 >
                   <CalendarClock className="h-4 w-4" />
-                  <span className="hidden xl:inline">{t.scheduleCall}</span>
+                  <span className="hidden 2xl:inline">{t.scheduleCall}</span>
                 </button>
                 {selectedConversation ? (
                   activeCall ? (
@@ -3391,7 +3521,7 @@ export default function ProjectsTeamPage() {
                       className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)]"
                     >
                       <Video className="h-4 w-4" />
-                      <span className="hidden sm:inline">{t.returnToCall}</span>
+                      <span className="hidden xl:inline">{t.returnToCall}</span>
                     </button>
                   ) : (
                     <>
@@ -3405,7 +3535,7 @@ export default function ProjectsTeamPage() {
                         className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)]"
                       >
                         <Phone className="h-4 w-4" />
-                        <span className="hidden lg:inline">{t.audioCall}</span>
+                        <span className="hidden xl:inline">{t.audioCall}</span>
                       </button>
                       <button
                         type="button"
@@ -3417,7 +3547,7 @@ export default function ProjectsTeamPage() {
                         className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)]"
                       >
                         <Video className="h-4 w-4" />
-                        <span className="hidden lg:inline">{t.videoCall}</span>
+                        <span className="hidden xl:inline">{t.videoCall}</span>
                       </button>
                     </>
                   )
@@ -3445,7 +3575,7 @@ export default function ProjectsTeamPage() {
                   ) : (
                     <Bell className="h-4 w-4" />
                   )}
-                  <span className="hidden xl:inline">
+                  <span className="hidden 2xl:inline">
                     {pushNotificationsBusy
                       ? pushNotificationsEnabled
                         ? t.disablingNotifications
@@ -3459,18 +3589,28 @@ export default function ProjectsTeamPage() {
                 <button
                   type="button"
                   onClick={() => router.push("/settings/team")}
+                  title={t.settings}
+                  aria-label={t.settings}
                   className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-sm font-semibold text-[var(--app-button-text)] transition hover:scale-[1.01] hover:shadow-lg"
                 >
                   <Settings className="h-4 w-4" />
-                  {t.settings}
+                  <span className="hidden sm:inline">{t.settings}</span>
                 </button>
               </div>
             </div>
 
-            <div className="flex min-h-0 flex-1 flex-col">
-              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
-                {selectedConversation && messages.length ? (
-                  messages.filter((message) => Number(message.conversation_id) === Number(selectedConversationId)).map((message) => {
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+              <div
+                key={selectedConversationId || "no-conversation"}
+                ref={chatViewportRef}
+                onScroll={handleChatScroll}
+                className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain"
+                aria-label={t.messages}
+                tabIndex={0}
+              >
+                <div ref={chatContentRef} className="flex min-h-full min-w-0 flex-col space-y-3 p-3 sm:p-4">
+                {selectedConversation && visibleMessages.length ? (
+                  visibleMessages.map((message) => {
                     const isMine = message.sender_user_id === currentUserId;
                     const callSessionId = getMessageCallSessionId(message);
                     const messageCallState = getMessageCallState(message);
@@ -3488,10 +3628,10 @@ export default function ProjectsTeamPage() {
                       <div
                         id={`team-message-${message.id}`}
                         key={message.id}
-                        className={`flex scroll-mt-24 ${isMine ? "justify-end" : "justify-start"}`}
+                        className={`flex min-w-0 shrink-0 ${isMine ? "justify-end" : "justify-start"}`}
                       >
                         <div
-                          className={`max-w-[85%] rounded-2xl border px-3.5 py-2.5 text-sm transition ${
+                          className={`min-w-0 max-w-[85%] rounded-2xl border px-3.5 py-2.5 text-sm [overflow-wrap:anywhere] transition ${
                             isHighlighted
                               ? "ring-2 ring-[var(--app-button-bg)] ring-offset-2 ring-offset-[var(--app-bg)]"
                               : ""
@@ -3537,6 +3677,7 @@ export default function ProjectsTeamPage() {
                                     attachment={attachment}
                                     isMine={isMine}
                                     t={t}
+                                    language={language}
                                     onOpen={handleOpenAttachment}
                                   />
                                 ),
@@ -3624,8 +3765,12 @@ export default function ProjectsTeamPage() {
                       </div>
                     );
                   })
-                ) : selectedConversation ? null : (
-                  <div className="flex h-full min-h-[20rem] items-center justify-center">
+                ) : selectedConversation ? (
+                  <div className="flex flex-1 items-center justify-center px-4 py-10 text-center text-sm app-text-muted" role="status">
+                    {messagesLoading ? t.loadingMessages : t.emptyConversation}
+                  </div>
+                ) : (
+                  <div className="flex flex-1 items-center justify-center py-4">
                     {documentShareOpen ? (
                       <section className="w-full max-w-md rounded-3xl border app-surface p-5 shadow-xl">
                         {otherMembers.length ? (
@@ -3749,6 +3894,7 @@ export default function ProjectsTeamPage() {
                     )}
                   </div>
                 )}
+                </div>
               </div>
 
               <input
@@ -3771,7 +3917,7 @@ export default function ProjectsTeamPage() {
               {selectedConversation ? (
                 <form
                   onSubmit={handleSendMessage}
-                  className="shrink-0 space-y-2 border-t border-[var(--app-border)] p-3"
+                  className="shrink-0 space-y-2 border-t border-[var(--app-border)] app-surface-strong p-2 sm:p-3"
                 >
                   {attachmentFiles.length ? (
                     <div className="flex items-center gap-2 rounded-xl border app-surface px-3 py-2 text-xs app-text">
