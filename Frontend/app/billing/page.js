@@ -42,6 +42,14 @@ const PLAN_ICON_MAP = {
 };
 
 const PLAN_ORDER = ["free", "personal", "business", "enterprise"];
+const PLAN_GROUPS = [
+  { key: "personal", plans: ["free", "personal"], labels: { en: "Personal", fr: "Personnel" } },
+  { key: "teams", plans: ["business", "enterprise"], labels: { en: "Teams", fr: "Équipes" } },
+];
+
+function planGroupFor(plan) {
+  return PLAN_GROUPS.find((group) => group.plans.includes(plan))?.key || "personal";
+}
 const CHECKOUT_PROVIDER_ORDER = ["paystack"];
 const PAYSTACK_CONFIRMATION_DELAYS_MS = [0, 1_000, 2_000, 4_000, 7_000];
 const BILLING_LOAD_DELAYS_MS = [250, 750, 1_500];
@@ -575,6 +583,7 @@ export default function BillingPage() {
   const [message, setMessage] = useState("");
   const [busyPlan, setBusyPlan] = useState("");
   const [organizationName, setOrganizationName] = useState("");
+  const [planGroupSelection, setPlanGroupSelection] = useState(null);
   const [checkoutReturn, setCheckoutReturn] = useState(null);
   const [checkoutStatus, setCheckoutStatus] = useState("");
   const [confirmationAttempt, setConfirmationAttempt] = useState(0);
@@ -944,6 +953,32 @@ export default function BillingPage() {
     (Number.isFinite(graceDeadline) && !graceIsActive);
   const effectivePlan = normalizePlanKey(entitlement?.plan || billingState?.entitlement?.plan);
   const effectivePlanName = (FALLBACK_PLAN_COPY[language] || FALLBACK_PLAN_COPY.en).plans[effectivePlan].name;
+  // A pending checkout or the server's persisted plan determines the initial view.
+  // Manual tab selections survive billing refreshes, but never transfer to another user.
+  const activePlanGroup = planGroupSelection && planGroupSelection.userId === user?.id
+    ? planGroupSelection.key
+    : planGroupFor(openCheckout?.target_plan || billingState?.current_plan || effectivePlan);
+
+  function selectPlanGroup(key) {
+    setPlanGroupSelection({ userId: user?.id, key });
+  }
+
+  function handlePlanGroupKeyDown(event, key) {
+    const index = PLAN_GROUPS.findIndex((group) => group.key === key);
+    let nextIndex;
+    switch (event.key) {
+      case "ArrowRight": nextIndex = (index + 1) % PLAN_GROUPS.length; break;
+      case "ArrowLeft": nextIndex = (index + PLAN_GROUPS.length - 1) % PLAN_GROUPS.length; break;
+      case "Home": nextIndex = 0; break;
+      case "End": nextIndex = PLAN_GROUPS.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    const nextKey = PLAN_GROUPS[nextIndex].key;
+    selectPlanGroup(nextKey);
+    document.getElementById(`billing-plan-tab-${nextKey}`)?.focus();
+  }
+
   async function refreshPaidBilling() {
     const latest = await loadBillingPlans();
     setBillingState(latest);
@@ -964,42 +999,22 @@ export default function BillingPage() {
       <div className="relative isolate min-h-screen overflow-hidden bg-[var(--app-bg)] text-[var(--app-text)]">
         <div className="absolute inset-0 app-hero-overlay" />
 
-        <div className="relative mx-auto max-w-7xl px-6 py-8 md:px-8 md:py-10">
-          <button
-            type="button"
-            onClick={() => router.push("/")}
-            className="mb-6 inline-flex items-center gap-2 text-sm app-text-muted transition hover:app-text"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            {t.back}
-          </button>
-
-          <section className="rounded-3xl border app-surface-strong p-6 shadow-2xl md:p-8">
-            <div className="flex flex-col gap-5 md:flex-row md:items-start md:justify-between">
-              <div className="max-w-3xl">
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] app-text-soft">
-                  {t.badge}
-                </p>
-                <h1 className="mt-3 text-3xl font-semibold tracking-tight app-text md:text-4xl">
-                  {t.title}
-                </h1>
-                <p className="mt-3 text-sm leading-6 app-text-muted md:text-base">
-                  {t.description}
-                </p>
-              </div>
-
-              {billingState?.current_plan_name ? (
-                <div className="rounded-2xl border border-[var(--app-border)] app-surface px-4 py-3 text-sm">
-                  <p className="text-xs font-semibold uppercase tracking-[0.14em] app-text-soft">
-                    {t.yourPlan}
-                  </p>
-                  <p className="mt-1 text-lg font-semibold app-text">
-                    {effectivePlanName}
-                  </p>
-                </div>
-              ) : null}
-            </div>
-          </section>
+        <div className="relative mx-auto max-w-5xl px-4 py-6 sm:px-6 md:px-8 md:py-8">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => router.push("/")}
+              className="inline-flex items-center gap-2 text-sm app-text-muted transition hover:app-text"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              {t.back}
+            </button>
+            {billingState?.current_plan_name ? (
+              <p className="rounded-full border border-[var(--app-border)] app-surface px-3 py-1.5 text-sm app-text-muted">
+                {t.yourPlan}: <span className="font-semibold app-text">{effectivePlanName}</span>
+              </p>
+            ) : null}
+          </div>
 
           {accountError && !user ? (
             <section className="mt-6 rounded-2xl border app-surface p-6"><AccountSessionRetry language={language} /></section>
@@ -1027,6 +1042,38 @@ export default function BillingPage() {
             </section>
           ) : (
             <>
+              <div className="flex justify-center">
+                <div
+                  role="tablist"
+                  aria-label={language === "fr" ? "Catégories de forfaits" : "Plan categories"}
+                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-[var(--app-border)] app-surface-strong p-1"
+                >
+                  {PLAN_GROUPS.map((group) => {
+                    const selected = activePlanGroup === group.key;
+                    return (
+                      <button
+                        key={group.key}
+                        id={`billing-plan-tab-${group.key}`}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        aria-controls={`billing-plan-panel-${group.key}`}
+                        tabIndex={selected ? 0 : -1}
+                        onClick={() => selectPlanGroup(group.key)}
+                        onKeyDown={(event) => handlePlanGroupKeyDown(event, group.key)}
+                        className={`min-w-28 rounded-full px-5 py-2 text-sm font-semibold transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--app-text)] ${
+                          selected
+                            ? "bg-[var(--app-button-bg)] text-[var(--app-button-text)] shadow-sm"
+                            : "app-text-muted hover:app-text"
+                        }`}
+                      >
+                        {group.labels[language] || group.labels.en}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {checkoutStatus || openCheckout ? (
                 <section className="mt-6 rounded-2xl border app-surface p-4" role="status">
                   <p>{checkoutMessage}</p>
@@ -1112,32 +1159,6 @@ export default function BillingPage() {
                 </div>
               ) : null}
 
-              {showsOrganizationUpgrade && !existingOrganizationId ? (
-                <section className="mt-6 rounded-3xl border app-surface-strong p-5 md:p-6">
-                  <label
-                    htmlFor="organization-name"
-                    className="text-sm font-semibold app-text"
-                  >
-                    {t.organizationName}
-                  </label>
-                  <p className="mt-1 text-sm app-text-muted">
-                    {t.organizationNameHelp}
-                  </p>
-                  <input
-                    id="organization-name"
-                    type="text"
-                    value={organizationName}
-                    onChange={(event) =>
-                      setOrganizationName(event.target.value)
-                    }
-                    maxLength={100}
-                    autoComplete="organization"
-                    placeholder={t.organizationNamePlaceholder}
-                    className="mt-4 w-full rounded-2xl border px-4 py-3 text-sm app-text outline-none transition focus:border-[var(--app-text-soft)] md:max-w-xl"
-                  />
-                </section>
-              ) : null}
-
               {billingState?.management?.can_cancel ||
               billingState?.management?.can_resume ? (
                 <section className="mt-6 rounded-3xl border app-surface-strong p-5 shadow-sm md:p-6">
@@ -1203,13 +1224,6 @@ export default function BillingPage() {
                 </section>
               ) : null}
 
-              <PaymentProvider
-                providers={providers}
-                providerCopy={providerCopy}
-                language={language}
-                unavailableLabel={returnMessage.plansUnavailable}
-              />
-
               {personal && (personal.can_cancel || personal.can_resume || personal.collection?.job || personal.collection?.can_pay_renewal) ? (
                 <section className="mt-6 rounded-2xl border app-surface p-5">
                   <h2 className="text-lg font-semibold">{returnMessage.personal}</h2>
@@ -1225,27 +1239,73 @@ export default function BillingPage() {
               ) : null}
               <BillingSeats key={user?.id} billingState={billingState} language={language} onPaid={refreshPaidBilling} />
 
-              <section className="mt-6 grid gap-5 md:grid-cols-2 xl:grid-cols-4">
-                {(billingState?.plans || []).map((plan) => (
-                  <PlanCard
-                    key={`${user.id}:${plan.key}`}
-                    plan={{ ...plan, is_current: plan.key === effectivePlan }}
-                    t={t}
-                    providerCopy={providerCopy}
-                    busyPlan={busyPlan || (checkoutStatus === "checking" ? "payment-check" : "")}
-                    onUpgrade={handleUpgrade}
-                    onDowngrade={(targetPlan) =>
-                      handleSubscriptionAction("downgrade", targetPlan)
-                    }
-                    managementCopy={managementCopy}
-                    periodLocked={Boolean(billingState?.management?.period_locked)}
-                    checkoutInProgress={checkoutInProgress}
-                    retryLabel={checkoutStatus === "retry_ready" ? returnMessage.startNew : undefined}
-                    language={language}
-                    initialSeatCount={billingState?.entitlement?.account_count || 1}
-                  />
-                ))}
-              </section>
+              {/* Keep both plan panels mounted so switching tabs cannot reset seat inputs.
+                  Payment controls above remain shared, including collection-return polling. */}
+              {PLAN_GROUPS.map((group) => (
+                <div
+                  key={`${user.id}:${group.key}`}
+                  id={`billing-plan-panel-${group.key}`}
+                  role="tabpanel"
+                  aria-labelledby={`billing-plan-tab-${group.key}`}
+                  tabIndex={0}
+                  hidden={activePlanGroup !== group.key}
+                >
+                  {group.key === "teams" && showsOrganizationUpgrade && !existingOrganizationId ? (
+                    <section className="mt-6 rounded-3xl border app-surface-strong p-5 md:p-6">
+                      <label
+                        htmlFor="organization-name"
+                        className="text-sm font-semibold app-text"
+                      >
+                        {t.organizationName}
+                      </label>
+                      <p className="mt-1 text-sm app-text-muted">
+                        {t.organizationNameHelp}
+                      </p>
+                      <input
+                        id="organization-name"
+                        type="text"
+                        value={organizationName}
+                        onChange={(event) =>
+                          setOrganizationName(event.target.value)
+                        }
+                        maxLength={100}
+                        autoComplete="organization"
+                        placeholder={t.organizationNamePlaceholder}
+                        className="mt-4 w-full rounded-2xl border px-4 py-3 text-sm app-text outline-none transition focus:border-[var(--app-text-soft)] md:max-w-xl"
+                      />
+                    </section>
+                  ) : null}
+
+                  <section className="mt-6 grid gap-5 md:grid-cols-2">
+                    {(billingState?.plans || []).filter((plan) => group.plans.includes(plan.key)).map((plan) => (
+                      <PlanCard
+                        key={`${user.id}:${plan.key}`}
+                        plan={{ ...plan, is_current: plan.key === effectivePlan }}
+                        t={t}
+                        providerCopy={providerCopy}
+                        busyPlan={busyPlan || (checkoutStatus === "checking" ? "payment-check" : "")}
+                        onUpgrade={handleUpgrade}
+                        onDowngrade={(targetPlan) =>
+                          handleSubscriptionAction("downgrade", targetPlan)
+                        }
+                        managementCopy={managementCopy}
+                        periodLocked={Boolean(billingState?.management?.period_locked)}
+                        checkoutInProgress={checkoutInProgress}
+                        retryLabel={checkoutStatus === "retry_ready" ? returnMessage.startNew : undefined}
+                        language={language}
+                        initialSeatCount={billingState?.entitlement?.account_count || 1}
+                      />
+                    ))}
+                  </section>
+                </div>
+              ))}
+
+              <PaymentProvider
+                providers={providers}
+                providerCopy={providerCopy}
+                language={language}
+                unavailableLabel={returnMessage.plansUnavailable}
+              />
             </>
           )}
         </div>
