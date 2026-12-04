@@ -39,7 +39,6 @@ DEFAULT_RESTORE_DAYS = max(
     1,
 )
 
-
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
