@@ -303,7 +303,7 @@ def scan_with_malware_scanner(path: str | Path, *, mode: Optional[str] = None) -
     scanner_name = Path(scanner).name
 
     if scanner_name == "clamdscan":
-        command = [scanner, "--no-summary", "--fdpass", str(Path(path))]
+        command = [*_clamdscan_client(scanner), "--no-summary", "--fdpass", str(Path(path))]
     else:
         command = [scanner, "--no-summary", str(Path(path))]
     try:
@@ -348,6 +348,12 @@ def scan_with_malware_scanner(path: str | Path, *, mode: Optional[str] = None) -
         )
 
     return scanner
+
+
+def _clamdscan_client(scanner: str) -> list[str]:
+    # Match the socket configuration used by the daemon started by this container.
+    config = os.getenv("REDOCX_CLAMD_CONFIG")
+    return [scanner, f"--config-file={config}"] if config else [scanner]
 
 
 def _resolve_scanner_binary() -> Optional[str]:
@@ -751,6 +757,23 @@ def _repair_validation_worker(path: Path) -> None:
         raise _pdf_repair_rejected()
 
 
+def _signature_versions(directory: Path, name: str) -> set[int]:
+    found = set()
+    for suffix in ("cvd", "cld"):
+        candidate = directory / f"{name}.{suffix}"
+        try:
+            if candidate.stat().st_size <= 512:
+                continue
+            with candidate.open("rb") as handle:
+                parts = handle.read(512).split(b":")
+            # ClamAV database header: magic, build time, version, signatures.
+            if len(parts) >= 4 and parts[0] == b"ClamAV-VDB" and int(parts[2]) > 0 and int(parts[3]) > 0:
+                found.add(int(parts[2]))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def _require_repair_scanner_ready() -> None:
     """Repair never uses best-effort scanning or a bytecode-only local daemon.
 
@@ -764,27 +787,11 @@ def _require_repair_scanner_ready() -> None:
         raise MalwareScannerUnavailableError(unavailable)
     directory = Path(os.getenv("CLAMAV_DB_DIR", "/var/lib/clamav"))
 
-    def versions(name: str) -> set[int]:
-        found = set()
-        for suffix in ("cvd", "cld"):
-            candidate = directory / f"{name}.{suffix}"
-            try:
-                if candidate.stat().st_size <= 512:
-                    continue
-                with candidate.open("rb") as handle:
-                    parts = handle.read(512).split(b":")
-                # ClamAV database header: magic, build time, version, signatures.
-                if len(parts) >= 4 and parts[0] == b"ClamAV-VDB" and int(parts[2]) > 0 and int(parts[3]) > 0:
-                    found.add(int(parts[2]))
-            except (OSError, ValueError):
-                continue
-        return found
-
-    daily = versions("daily")
-    if not daily or not versions("main"):
+    daily = _signature_versions(directory, "daily")
+    if not daily or not _signature_versions(directory, "main"):
         raise MalwareScannerUnavailableError(unavailable)
     try:
-        result = subprocess.run([scanner, "--version"], stdin=subprocess.DEVNULL,
+        result = subprocess.run([*_clamdscan_client(scanner), "--version"], stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=5, check=False)
         version = re.search(rb"ClamAV\s+[^/\s]+/(\d+)/", result.stdout)
         if result.returncode != 0 or version is None or int(version[1]) not in daily:
@@ -1199,6 +1206,15 @@ __all__ = [
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-clamd-databases"]:
+        directory = Path(os.getenv("CLAMAV_DB_DIR", "/var/lib/clamav"))
+        sys.exit(0 if all(_signature_versions(directory, name) for name in ("main", "daily")) else 1)
+    if sys.argv[1:] == ["--check-clamd-ready"]:
+        try:
+            _require_repair_scanner_ready()
+        except MalwareScannerUnavailableError:
+            sys.exit(1)
+        sys.exit(0)
     # Internal bounded worker only. No network calls or document logging.
     if len(sys.argv) != 3 or sys.argv[1] != "--validate-repaired-pdf":
         sys.exit(2)

@@ -957,3 +957,65 @@ def validate_page(source: fitz.Page, rendered: fitz.Page, *, repaired: Sequence[
     for group in groups:
         _check_group(source.number + 1, group, before, after, mixed=mixed)
 
+
+
+def isolated_pictures(page: fitz.Page) -> list[fitz.Rect]:
+    """Return image footprints with no source text lying over their interior."""
+    bounds = page.rect * page.derotation_matrix
+    words = [fitz.Rect(word[:4]) for word in page.get_text("words")]
+    boxes = []
+    for item in page.get_image_info():
+        box = fitz.Rect(item["bbox"]) & bounds
+        if min(box.width, box.height) < 12 or box.get_area() > .9 * bounds.get_area():
+            continue
+        if not any((box & word).get_area() > .15 * word.get_area() for word in words):
+            boxes.append(box * page.rotation_matrix)
+    return boxes
+
+
+def reserve_picture_space(page: fitz.Page, blocks: Sequence[Any]) -> None:
+    """Put a standalone figure in normal flow when the importer gave it an empty paragraph."""
+    boxes = isolated_pictures(page)
+    if not boxes:
+        return
+    for paragraph in blocks:
+        if paragraph.tag != _P or any(n.text and n.text.strip() for n in paragraph.iter(_T)):
+            continue
+        drawings = list(paragraph.iter(qn("w:drawing")))
+        if len(drawings) != 1:
+            continue
+        drawing = drawings[0]
+        anchor = drawing.find(qn("wp:anchor"))
+        if anchor is None or anchor.find(qn("wp:wrapNone")) is None or anchor.get("behindDoc") in ("true", "1"):
+            continue
+        h, v, ex = (anchor.find(qn("wp:" + tag)) for tag in ("positionH", "positionV", "extent"))
+        if h is None or v is None or ex is None or any(n.get("relativeFrom") != "page" for n in (h, v)):
+            continue
+        try:
+            x, y = (int(n.findtext(qn("wp:posOffset"))) / 12700 for n in (h, v))
+            box = fitz.Rect(x, y, x + int(ex.get("cx")) / 12700, y + int(ex.get("cy")) / 12700)
+        except (TypeError, ValueError):
+            continue
+        if not any(all(abs(a-b) <= 2 for a,b in zip(box, original)) for original in boxes):
+            continue
+        # Only reserve a whole line for a figure that occupied its own vertical band.
+        if any((fitz.Rect(word[:4]) * page.rotation_matrix).y0 < box.y1 - 1 and
+               (fitz.Rect(word[:4]) * page.rotation_matrix).y1 > box.y0 + 1 for word in page.get_text("words")):
+            continue
+        inline = OxmlElement("wp:inline")
+        for attr in ("distT", "distB", "distL", "distR"):
+            inline.set(attr, "0")
+        for tag in ("wp:extent", "wp:effectExtent", "wp:docPr", "wp:cNvGraphicFramePr", "a:graphic"):
+            child = anchor.find(qn(tag))
+            if child is not None:
+                inline.append(child)
+        drawing.replace(anchor, inline)
+
+
+def check_picture_clearance(source: fitz.Page, result: fitz.Page) -> None:
+    words = [fitz.Rect(word[:4]) * result.rotation_matrix for word in result.get_text("words")]
+    mapping = source.rect.torect(result.rect)
+    for source_box in isolated_pictures(source):
+        box = source_box * mapping
+        if any((box & word).get_area() > .55 * word.get_area() > 0 for word in words):
+            raise LayoutMismatch(f"Rendered page {source.number + 1} places editable text inside an originally clear picture.")

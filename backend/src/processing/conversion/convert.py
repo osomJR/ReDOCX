@@ -20,6 +20,7 @@ Design notes:
 from bisect import bisect_right
 from collections import Counter
 from copy import deepcopy
+from contextlib import nullcontext
 from dataclasses import dataclass
 from io import BytesIO
 from html.parser import HTMLParser
@@ -31,6 +32,7 @@ import json
 import logging
 import math
 import os
+import posixpath
 import re
 import signal
 import unicodedata
@@ -51,7 +53,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
-from . import editable_docx
+from . import editable_docx, positioned_docx
 from backend.src.storage.artifacts import (
     StorageBackend,
     LocalArtifactStorage,
@@ -88,6 +90,8 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 # pdf2docx shares its coordinate transform across converter instances.
 _PDF_TO_DOCX_LAYOUT_LOCK = Lock()
+# One OCR/layout/Writer pipeline at a time in each web worker, including concurrent requests.
+_EDITABLE_PDF_JOB_LOCK = Lock()
 
 
 CONVERSION_RULES = """
@@ -316,15 +320,18 @@ class RealConversionBackend:
         if not source_path.exists():
             raise FileNotFoundError(f"Source file not found: {source_path}")
 
-        _validate_source_format(source_path, normalized_input)
         planned_name = _normalize_file_name(planned_output_name)
 
-        with TemporaryDirectory(prefix="convert-work-") as workdir:
+        editable_job = normalized_input == "pdf" and normalized_output == "docx" and uses_editable_pdf_layout()
+        admission = _EDITABLE_PDF_JOB_LOCK if editable_job else nullcontext()
+        with admission, TemporaryDirectory(prefix="convert-work-") as workdir:
+            _validate_source_format(source_path, normalized_input)
             output_path = (Path(workdir) / planned_name).resolve()
             physical_output_format = PHYSICAL_OUTPUT_FORMAT_BY_TARGET[normalized_output]
 
+            editable_reference = None
             if normalized_input == "pdf" and normalized_output == "docx":
-                self._convert_pdf_to_docx(source_path, output_path)
+                editable_reference = self._convert_pdf_to_docx(source_path, output_path)
             elif normalized_input in {"docx", "xlsx", "pptx"} and normalized_output == "pdf":
                 self._convert_office_to_pdf(source_path, output_path, normalized_input)
             elif normalized_input in {"html", "htm"} and normalized_output == "pdf":
@@ -357,14 +364,14 @@ class RealConversionBackend:
                 output_path,
                 physical_output_format,
                 source_path=source_path,
-                input_format=normalized_input,
+                input_format=normalized_input, editable_reference=editable_reference,
             )
             _validate_conversion_fidelity(
                 source_path=source_path,
                 input_format=normalized_input,
                 requested_output_format=normalized_output,
                 output_path=output_path,
-                physical_output_format=physical_output_format,
+                physical_output_format=physical_output_format, editable_reference=editable_reference,
             )
             if normalized_output == "pdfa":
                 _validate_pdfa_file(output_path)
@@ -380,7 +387,7 @@ class RealConversionBackend:
                 stored_path,
                 physical_output_format,
                 source_path=source_path,
-                input_format=normalized_input,
+                input_format=normalized_input, editable_reference=editable_reference,
             )
             if normalized_output == "pdfa":
                 _validate_pdfa_file(stored_path)
@@ -394,13 +401,11 @@ class RealConversionBackend:
                 download_url=stored.download_url,
             )
 
-    def _convert_pdf_to_docx(self, source_path: Path, output_path: Path) -> None:
+    def _convert_pdf_to_docx(self, source_path: Path, output_path: Path) -> Optional[Sequence[positioned_docx.PageAudit]]:
         mode = _pdf_to_docx_mode()
-        source_links = _extract_pdf_hyperlinks(source_path)
-
         if mode == "editable":
-            self._convert_pdf_to_editable_docx(source_path, output_path, source_links)
-            return
+            return self._convert_pdf_to_editable_docx(source_path, output_path)
+        source_links = _extract_pdf_hyperlinks(source_path)
 
         # pdf2docx generally provides the closest editable Word reconstruction.
         # It is never trusted solely because it wrote a .docx file: the result must
@@ -459,63 +464,80 @@ class RealConversionBackend:
         self,
         source_path: Path,
         output_path: Path,
-        source_links: Sequence[PdfHyperlink],
-    ) -> None:
+        source_links: Optional[Sequence[PdfHyperlink]] = None,
+    ) -> Optional[Sequence[positioned_docx.PageAudit]]:
         with fitz.open(source_path) as source:
             pages = source.page_count
-        if pages > MAX_PDF_TO_DOCX_PAGES:
-            raise ValueError(f"Editable PDF-to-Word conversion is capped at {MAX_PDF_TO_DOCX_PAGES} pages.")
+            if not 0 < pages <= MAX_PDF_TO_DOCX_PAGES:
+                raise ValueError(f"Editable PDF-to-Word conversion requires 1 to {MAX_PDF_TO_DOCX_PAGES} pages.")
+            needs_ocr = False
+            image_pixels = 0
+            for page in source:
+                if positioned_docx.needs_ocr(page):
+                    needs_ocr = True
+                    break
+                image_pixels += sum(im["width"] * im["height"] for im in page.get_image_info())
+            # pdf2docx retains its entire parsed document. Use the page-at-a-time writer
+            # for large illustrated inputs; plain flowing text still gets its normal first pass.
+            in_memory_layout = pages <= 32 and image_pixels <= 48_000_000
 
+        if source_links is None:
+            source_links = _extract_pdf_hyperlinks(source_path)
         with TemporaryDirectory(prefix="editable-docx-", dir=output_path.parent) as workdir:
             candidate = Path(workdir) / output_path.name
 
             def accept(
                 graphics: Sequence[Sequence[fitz.Rect]],
                 repaired: Sequence[Sequence[editable_docx.TextRange]] = (),
+                positioned: Sequence[positioned_docx.PageAudit] = (),
             ) -> None:
                 try:
-                    _validate_docx_file(candidate)
-                    _validate_pdf_to_docx_editability(source_path, candidate)
+                    _validate_docx_file(candidate, stream_media=bool(positioned))
+                    _validate_pdf_to_docx_editability(source_path, candidate, positioned)
                     _assert_pdf_hyperlinks_preserved(candidate, source_links)
                     _validate_conversion_fidelity(
                         source_path=source_path,
                         input_format="pdf",
                         requested_output_format="docx",
                         output_path=candidate,
-                        physical_output_format="docx",
+                        physical_output_format="docx", editable_reference=positioned,
                     )
                 except (ValueError, RuntimeError, zipfile.BadZipFile) as exc:
                     raise PdfToDocxFidelityError(str(exc)) from exc
                 self._assert_pdf_to_docx_visual_fidelity(
                     source_path, candidate, editable_graphics=graphics,
-                    source_links=source_links, repaired_paragraphs=repaired,
+                    source_links=source_links, repaired_paragraphs=repaired, positioned=positioned,
                 )
                 candidate.replace(output_path)
 
-            # A single-column text page can express paragraphs, hanging indents
-            # and right-aligned dates directly in Word. Both candidates use all
-            # the same acceptance checks. Never publish a partially valid file.
-            rebuild_mixed_lists = True
+            if not needs_ocr:
+                rebuild_mixed_lists = True
+                try:
+                    if editable_docx.write_flow(source_path, candidate, _pdf_docx_font_families):
+                        accept([[] for _ in range(pages)])
+                        return
+                except (PdfToDocxFidelityError, ValueError):
+                    rebuild_mixed_lists = False
+                if PDFToDOCXConverter is not None and in_memory_layout:
+                    try:
+                        repaired = []
+                        graphics = _write_editable_pdf_docx(
+                            source_path, candidate, repaired=repaired, mixed_layout=rebuild_mixed_lists,
+                        )
+                        accept(graphics, repaired)
+                        return
+                    except (PDFToDOCXConversionException, PdfToDocxFidelityError, ValueError, KeyError, IndexError, AssertionError):
+                        logger.info("Editable Word layout required positioned reconstruction.")
             try:
-                if editable_docx.write_flow(source_path, candidate, _pdf_docx_font_families):
-                    accept([[] for _ in range(pages)])
-                    return
-            except (PdfToDocxFidelityError, ValueError) as exc:
-                rebuild_mixed_lists = False
-                if PDFToDOCXConverter is None:
-                    raise PdfToDocxFidelityError(str(exc)) from exc
-            if PDFToDOCXConverter is None:
-                raise RuntimeError("This editable PDF-to-Word layout requires the pdf2docx runtime.")
-            repaired = []
-            try:
-                graphics = _write_editable_pdf_docx(
-                    source_path, candidate, repaired=repaired, mixed_layout=rebuild_mixed_lists,
+                positioned = positioned_docx.write(
+                    source_path, candidate, _pdf_docx_font_families,
+                    graphics_dpi=DEFAULT_PDF_TO_DOCX_FIDELITY_DPI, ocr_dpi=DEFAULT_PDF_TO_DOCX_OCR_DPI,
+                    language=DEFAULT_PDF_TO_DOCX_OCR_LANGUAGE, minimum_chars=MIN_EDITABLE_DOCX_TEXT_CHARS,
                 )
-            except PDFToDOCXConversionException as exc:
-                raise PdfToDocxFidelityError("The PDF layout could not be reconstructed.") from exc
-            except editable_docx.LayoutMismatch as exc:
+                accept([[] for _ in range(pages)], positioned=positioned)
+                return positioned
+            except positioned_docx.ReconstructionError as exc:
                 raise PdfToDocxFidelityError(str(exc)) from exc
-            accept(graphics, repaired)
 
     def _convert_pdf_to_fidelity_docx(self, source_path: Path, output_path: Path) -> None:
         """Create a deterministic fixed-layout DOCX with a searchable text layer.
@@ -589,6 +611,7 @@ class RealConversionBackend:
         editable_graphics: Optional[Sequence[Sequence[fitz.Rect]]] = None,
         source_links: Sequence[PdfHyperlink] = (),
         repaired_paragraphs: Sequence[Sequence[editable_docx.TextRange]] = (),
+        positioned: Sequence[positioned_docx.PageAudit] = (),
     ) -> None:
         """Round-trip the DOCX to PDF and reject material layout drift."""
 
@@ -605,7 +628,7 @@ class RealConversionBackend:
                     source_path,
                     roundtrip_pdf,
                     minimum_score=DEFAULT_PDF_TO_DOCX_VISUAL_MIN_SCORE,
-                    label="PDF-to-Word conversion",
+                    label="PDF-to-Word conversion", bounded=editable_graphics is not None,
                 )
             except RuntimeError as exc:
                 if editable_graphics is None:
@@ -613,7 +636,7 @@ class RealConversionBackend:
                 raise PdfToDocxFidelityError(str(exc)) from exc
             if editable_graphics is not None:
                 _assert_editable_pdf_docx_render(
-                    source_path, roundtrip_pdf, editable_graphics, source_links, repaired_paragraphs,
+                    source_path, roundtrip_pdf, editable_graphics, source_links, repaired_paragraphs, positioned,
                 )
 
     def _convert_pdf_to_native_editable_docx(self, source_path: Path, output_path: Path) -> None:
@@ -2143,6 +2166,10 @@ def _write_pdf_text_cell(sheet: Any, row: int, column: int, text: str) -> None:
     cell.data_type = "s"
 
 
+def uses_editable_pdf_layout() -> bool:
+    return _pdf_to_docx_mode() == "editable"
+
+
 def _pdf_to_docx_mode() -> str:
     mode = (DEFAULT_PDF_TO_DOCX_MODE or "auto").strip().lower()
     return mode if mode in PDF_TO_DOCX_MODES else "auto"
@@ -2225,14 +2252,15 @@ def _docx_package_text(path: Path, *, join_runs: bool = False) -> str:
                 # Adjacent styled runs can be part of the same word.
                 paragraph_tag = qn("w:p")
                 separators = {qn("w:tab"), qn("w:br"), qn("w:cr")}
-                chunks.extend(
-                    "".join(
-                        (node.text or "") if node.tag == text_tag else " "
-                        for node in paragraph.iter()
-                        if node.tag == text_tag or node.tag in separators
-                    )
-                    for paragraph in root.iter(paragraph_tag)
-                )
+                def paragraph_text(element):
+                    for child in element:
+                        if child.tag == text_tag:
+                            yield child.text or ""
+                        elif child.tag in separators:
+                            yield " "
+                        elif child.tag != paragraph_tag:
+                            yield from paragraph_text(child)
+                chunks.extend("".join(paragraph_text(p)) for p in root.iter(paragraph_tag))
             else:
                 chunks.extend(node.text or "" for node in root.iter(text_tag))
     return "\n".join(chunks)
@@ -2649,13 +2677,18 @@ def _pdf_page_comparison_image(
     *,
     width_px: int = 720,
     target_height_px: Optional[int] = None,
+    bounded: bool = False,
 ) -> Image.Image:
     """Render a PDF page to a deterministic low-resolution grayscale QA image."""
 
     width_px = max(240, min(1600, int(width_px)))
     page_width = max(1.0, float(page.rect.width))
     page_height = max(1.0, float(page.rect.height))
-    scale = max(1.0, width_px / page_width)
+    if bounded:
+        scale = min(width_px / page_width, 3200 / page_height)
+        width_px = max(1, round(page_width * scale))
+    else:
+        scale = max(1.0, width_px / page_width)
     pix = page.get_pixmap(
         matrix=fitz.Matrix(scale, scale),
         colorspace=fitz.csGRAY,
@@ -2667,6 +2700,8 @@ def _pdf_page_comparison_image(
         if target_height_px is not None
         else max(1, round(width_px * page_height / page_width))
     )
+    if bounded:
+        target_height = min(3200, target_height)
     if image.size != (width_px, target_height):
         image = image.resize((width_px, target_height), Image.Resampling.LANCZOS)
     return image
@@ -2722,6 +2757,7 @@ def _assert_pdf_visual_layout_fidelity(
     *,
     minimum_score: float,
     label: str,
+    bounded: bool = False,
 ) -> None:
     """Fail closed when a PDF round-trip materially changes page layout."""
 
@@ -2756,11 +2792,11 @@ def _assert_pdf_visual_layout_fidelity(
                     f"{output_width:.1f}x{output_height:.1f} pt."
                 )
 
-            source_image = _pdf_page_comparison_image(source_page)
+            source_image = _pdf_page_comparison_image(source_page, bounded=bounded)
             output_image = _pdf_page_comparison_image(
                 output_page,
                 width_px=source_image.width,
-                target_height_px=source_image.height,
+                target_height_px=source_image.height, bounded=bounded,
             )
             source_text_chars = len(
                 _normalized_alphanumeric_text(source_page.get_text("text"))
@@ -2785,6 +2821,7 @@ def _validate_conversion_fidelity(
     requested_output_format: str,
     output_path: Path,
     physical_output_format: str,
+    editable_reference: Optional[Sequence[positioned_docx.PageAudit]] = None,
 ) -> None:
     pair = (input_format, requested_output_format)
 
@@ -2821,7 +2858,7 @@ def _validate_conversion_fidelity(
 
     if pair == ("pdf", "docx"):
         _assert_text_token_coverage(
-            source_text=_pdf_native_text(source_path),
+            source_text=_editable_reference_text(source_path, editable_reference),
             output_text=_docx_package_text(output_path, join_runs=_pdf_to_docx_mode() == "editable"),
             minimum=max(0.70, MIN_PDF_TEXT_RETENTION_RATIO),
             label="PDF-to-Word conversion",
@@ -2909,6 +2946,7 @@ def _validate_converted_output(
     *,
     source_path: Optional[Path] = None,
     input_format: Optional[str] = None,
+    editable_reference: Optional[Sequence[positioned_docx.PageAudit]] = None,
 ) -> None:
     """Verify output bytes, not merely the filename or declared MIME type."""
 
@@ -2927,9 +2965,9 @@ def _validate_converted_output(
     if expected_format == "pdf":
         _validate_pdf_file(path)
     elif expected_format == "docx":
-        _validate_docx_file(path)
+        _validate_docx_file(path, stream_media=bool(editable_reference))
         if input_format == "pdf" and source_path is not None:
-            _validate_pdf_to_docx_editability(source_path, path)
+            _validate_pdf_to_docx_editability(source_path, path, editable_reference)
             _assert_pdf_hyperlinks_preserved(path, _extract_pdf_hyperlinks(source_path))
     elif expected_format in {"jpg", "jpeg"}:
         _validate_image_file(path, expected_format)
@@ -3206,7 +3244,7 @@ def _resolve_pdfa_definition_file(gs_bin: str) -> Path:
         "Ghostscript PDFA_def.ps was not found. Set REDOCX_PDFA_DEF_PS to its path."
     )
 
-def _validate_docx_file(path: Path) -> None:
+def _validate_docx_file(path: Path, *, stream_media: bool = False) -> None:
     required_parts = {
         "[Content_Types].xml",
         "_rels/.rels",
@@ -3236,6 +3274,23 @@ def _validate_docx_file(path: Path) -> None:
                 raise ValueError("OOXML package is not a standard .docx Word document.")
 
             ElementTree.fromstring(package.read("word/document.xml"))
+            if stream_media:
+                # python-docx eagerly loads every media part. Validate generated multi-page
+                # packages entry by entry before the independent Writer render.
+                if package.testzip() is not None:
+                    raise ValueError("The generated Word package has a damaged ZIP member.")
+                for name in names:
+                    if not name.endswith(".rels"):
+                        continue
+                    base = posixpath.dirname(posixpath.dirname(name))
+                    for rel in ElementTree.fromstring(package.read(name)):
+                        if rel.get("TargetMode") == "External":
+                            continue
+                        target = rel.get("Target", "")
+                        member = posixpath.normpath(posixpath.join(base, unquote(target))).lstrip("/")
+                        if member not in names:
+                            raise ValueError("The generated Word package has a missing relationship target.")
+                return
 
         # python-docx exercises the OPC relationships and catches packages that
         # contain XML parts but cannot actually be opened as Word documents.
@@ -3332,6 +3387,7 @@ def _write_editable_pdf_docx(
                     for block in blocks
                 ):
                     document.add_paragraph().paragraph_format.line_spacing = Pt(1)
+                editable_docx.reserve_picture_space(page, blocks)
                 _repair_pdf_docx_page(page, blocks, font_cache)
                 if mixed_layout and groups and editable_docx.needs_list_repair(groups, blocks):
                     editable_docx.append_flow_page(
@@ -3514,6 +3570,7 @@ def _assert_editable_pdf_docx_render(
     graphics: Sequence[Sequence[fitz.Rect]],
     source_links: Sequence[PdfHyperlink],
     repaired_paragraphs: Sequence[Sequence[editable_docx.TextRange]] = (),
+    positioned: Sequence[positioned_docx.PageAudit] = (),
 ) -> None:
     minimum = max(0.70, min(1.0, MIN_PDF_TEXT_RETENTION_RATIO))
     links_by_page: dict[int, Counter[str]] = {}
@@ -3523,10 +3580,12 @@ def _assert_editable_pdf_docx_render(
     with fitz.open(source_path) as source, fitz.open(rendered_path) as rendered:
         if len(source) != len(rendered) or len(graphics) != len(source):
             raise PdfToDocxFidelityError("The editable Word render and the source have different page inventories.")
+        if positioned and len(positioned) != len(source):
+            raise PdfToDocxFidelityError("The editable Word audit is missing a source page.")
         if repaired_paragraphs and len(repaired_paragraphs) != len(source):
             raise PdfToDocxFidelityError("The editable paragraph audit is missing a source page.")
         for number, (original, output, boxes) in enumerate(zip(source, rendered, graphics), start=1):
-            expected_text = original.get_text("text")
+            expected_text = positioned[number - 1].text if positioned else original.get_text("text")
             actual_text = output.get_text("text")
             ratio, matched, total = _token_coverage(expected_text, actual_text)
             expected_chars = len(_normalized_alphanumeric_text(expected_text))
@@ -3542,9 +3601,25 @@ def _assert_editable_pdf_docx_render(
                 if expected_links - actual_links:
                     raise PdfToDocxFidelityError(f"Rendered page {number} lost one or more external hyperlinks.")
             try:
-                editable_docx.validate_page(
-                    original, output, repaired=(repaired_paragraphs[number - 1] if repaired_paragraphs else ()),
-                )
+                if positioned:
+                    audit = positioned[number - 1]
+                    _check_positioned_pdf_page(original, output, audit)
+                else:
+                    editable_docx.validate_page(
+                        original, output, repaired=(repaired_paragraphs[number - 1] if repaired_paragraphs else ()),
+                    )
+                if not positioned or not positioned[number - 1].ocr_text:
+                    editable_docx.check_picture_clearance(original, output)
+                    for area in editable_docx.isolated_pictures(original):
+                        before = _region_render(original, area)
+                        after = _region_render(output, area * original.rect.torect(output.rect)).resize(before.size)
+                        # Check placement at full resolution and tone at a coarser scale;
+                        # direct pixel subtraction misclassifies small antialiased artwork.
+                        coarse = tuple(max(1, min(32, dimension // 4)) for dimension in before.size)
+                        tone = _page_grayscale_similarity(before.resize(coarse, Image.Resampling.BOX),
+                                                          after.resize(coarse, Image.Resampling.BOX))
+                        if min(_page_ink_layout_score(before, after), tone) < DEFAULT_PDF_TO_DOCX_VISUAL_MIN_SCORE:
+                            raise PdfToDocxFidelityError(f"Rendered page {number} lost or displaced a picture.")
             except editable_docx.LayoutMismatch as exc:
                 raise PdfToDocxFidelityError(str(exc)) from exc
             for box in boxes:
@@ -3561,6 +3636,39 @@ def _assert_editable_pdf_docx_render(
                 difference = sum(abs(expected - actual) for expected, actual in zip(expected_color, actual_color)) / 3
                 if difference > max(5.0, min(16.0, contrast * 0.30)):
                     raise PdfToDocxFidelityError(f"Rendered page {number} lost or displaced standalone graphics.")
+
+
+def _region_render(page: fitz.Page, rect: fitz.Rect) -> Image.Image:
+    scale = min(2, 256 / max(1, rect.width, rect.height))
+    pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=rect, colorspace=fitz.csGRAY, alpha=False)
+    return Image.frombytes("L", (pix.width, pix.height), pix.samples)
+
+
+def _check_positioned_pdf_page(source: fitz.Page, output: fitz.Page, audit: positioned_docx.PageAudit) -> None:
+    actual_text = output.get_text()
+    for expected in (audit.visible_text, audit.ocr_text):
+        if expected and _token_coverage(expected, actual_text)[0] + 1e-9 < DEFAULT_TEXT_TOKEN_COVERAGE:
+            raise PdfToDocxFidelityError(f"Rendered page {source.number + 1} lost editable text.")
+    if positioned_docx.located_text_coverage(output, audit.locations) + 1e-9 < MIN_PDF_TEXT_RETENTION_RATIO:
+        raise PdfToDocxFidelityError(f"Rendered page {source.number + 1} displaced editable fields.")
+
+    mapping = source.rect.torect(output.rect)
+    for area in audit.decorations:
+        if area.is_empty:
+            continue
+        before = _region_render(source, area)
+        after = _region_render(output, area * mapping).resize(before.size)
+        if _page_ink_layout_score(before, after) < DEFAULT_PDF_TO_DOCX_VISUAL_MIN_SCORE:
+            raise PdfToDocxFidelityError(f"Rendered page {source.number + 1} lost rotated artwork.")
+    rendered_links = output.get_links()
+    for link in source.get_links():
+        if not link.get("uri"):
+            continue
+        area = fitz.Rect(link["from"]) * mapping
+        targets = [fitz.Rect(item["from"]) for item in rendered_links
+                   if editable_docx.uri_key(item.get("uri", "")) == editable_docx.uri_key(link["uri"])]
+        if not any((area & target).get_area() >= .4 * min(area.get_area(), target.get_area()) > 0 for target in targets):
+            raise PdfToDocxFidelityError(f"Rendered page {source.number + 1} moved a source hyperlink.")
 
 
 def _pdf_page_searchable_text(page: fitz.Page) -> str:
@@ -3597,8 +3705,16 @@ def _docx_is_redocx_fidelity_document(path: Path) -> bool:
     return REDOCX_FIDELITY_DOCX_MARKER in core
 
 
-def _validate_pdf_to_docx_editability(source_path: Path, docx_path: Path) -> None:
-    source_chars = len(_normalized_alphanumeric_text(_pdf_native_text(source_path)))
+def _editable_reference_text(source_path: Path, reference: Optional[Sequence[positioned_docx.PageAudit]]) -> str:
+    if not reference:
+        return _pdf_native_text(source_path)
+    return "\n".join(page.text for page in reference)
+
+
+def _validate_pdf_to_docx_editability(
+    source_path: Path, docx_path: Path, editable_reference: Optional[Sequence[positioned_docx.PageAudit]] = None,
+) -> None:
+    source_chars = len(_normalized_alphanumeric_text(_editable_reference_text(source_path, editable_reference)))
     output_chars = len(_normalized_alphanumeric_text(_docx_text(docx_path)))
 
     if _docx_is_redocx_fidelity_document(docx_path):
@@ -3734,7 +3850,8 @@ def _docx_external_hyperlink_targets(path: Path) -> Counter[str]:
     hyperlink_tag = f"{{{WORDPROCESSINGML_NS}}}hyperlink"
     relationship_id_attr = f"{{{OFFICE_REL_NS}}}id"
     targets: Counter[str] = Counter()
-    for hyperlink in document_root.iter(hyperlink_tag):
+    drawing_link = "{http://schemas.openxmlformats.org/drawingml/2006/main}hlinkClick"
+    for hyperlink in (n for n in document_root.iter() if n.tag in {hyperlink_tag, drawing_link}):
         target = relationship_by_id.get(hyperlink.attrib.get(relationship_id_attr, ""))
         if target:
             targets[target] += 1

@@ -81,7 +81,7 @@ from backend.src.inline_text_security import (
     validate_auxiliary_prompt_text,
     validate_question_item,
 )
-from backend.src.processing.conversion.convert import PdfToDocxFidelityError, convert_document
+from backend.src.processing.conversion.convert import PdfToDocxFidelityError, convert_document, uses_editable_pdf_layout
 from backend.src.processing.llm.pdf_layout import PdfLayoutError
 from backend.src.processing.data_protection.data_masking.data_mask import preview_data_mask_candidates
 from backend.src.processing.data_protection.document_type_detection import detect_privacy_document_type
@@ -2266,6 +2266,10 @@ def _run_batch_uploads(
             len(unique_uploads) or 1,
         ),
     )
+    if (action == FeatureType.convert and output_extension == ".docx" and uses_editable_pdf_layout()
+            and any(Path(upload.filename or "").suffix.lower() == ".pdf" for _, upload in unique_uploads)):
+        # Include quarantine and input preparation in the batch limit, before starting native converters.
+        worker_count = 1
     if action == FeatureType.lock_pdf:
         # PyMuPDF is not safe for simultaneous document operations in threads.
         # Run this batch's Lock items sequentially; leave other batches unchanged.

@@ -5,6 +5,9 @@
 #   - explicit pdf2docx runtime verification for editable PDF -> DOCX conversion
 # -----------------------------------------------------------------------------
 
+ARG CLAMAV_VERSION=1.4.7
+FROM clamav/clamav:${CLAMAV_VERSION}-debian AS clamav-signatures
+
 FROM eclipse-temurin:17-jdk-jammy AS verapdf-builder
 
 ARG VERAPDF_SERIES=1.30
@@ -105,12 +108,17 @@ ENV GHOSTSCRIPT_PATH=/usr/bin/gs
 ENV REDOCX_PDFA_ICC_PROFILE=/usr/share/color/icc/ghostscript/srgb.icc
 ENV REDOCX_PDF_TO_DOCX_MODE=auto
 
-ARG CLAMAV_VERSION=1.4.5
+ARG CLAMAV_VERSION
 
 WORKDIR /app/backend
 
 COPY --from=verapdf-builder /opt/verapdf-jre /opt/java/openjdk
 COPY --from=verapdf-builder /opt/verapdf /opt/verapdf
+# A new Railway volume can start from the official signatures even during a CDN cooldown.
+COPY --from=clamav-signatures /var/lib/clamav/ /opt/clamav-seed/
+RUN set -eu; for name in main daily; do \
+        test -s "/opt/clamav-seed/$name.cvd" || test -s "/opt/clamav-seed/$name.cld"; \
+    done
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
