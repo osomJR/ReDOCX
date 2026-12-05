@@ -122,6 +122,8 @@ class EnvelopeState:
     # the sender; reconstructing it from recipient rows loses routing mode,
     # required flags, the source PDF reference, and email settings.
     source_request: Optional[AnalyzerRequest] = None
+    certificate_sha256: Optional[str] = None
+    bundle_sha256: Optional[str] = None
 
 
 class EnvelopeTransitionError(ValueError):

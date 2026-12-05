@@ -48,7 +48,7 @@ except ImportError:
         def guess_content_type(_path: str) -> str:
             return "application/pdf"
 
-from .audit import sha256_file
+from .audit import sha256_file, build_hash_chain
 
 
 
@@ -157,6 +157,7 @@ def generate_completion_certificate(
     completed_at_iso: Optional[str] = None,
     storage_backend: Optional[StorageBackend] = None,
     algorithm_version: Optional[str] = None,
+    persist_artifact: bool = True,
 ) -> CertificateArtifact:
     output = Path(output_pdf_path)
     if output.suffix.lower() != ".pdf":
@@ -220,8 +221,12 @@ def generate_completion_certificate(
             f"Actor: {event.actor_email or 'system'} | IP: {event.ip_address or '-'} | "
             f"Document: {event.document_id or '-'} | "
             f"Doc SHA-256: {event.document_sha256 or '-'}"
+            + (f" | Consent: {event.consent_version}" if event.consent_version else "")
         )
 
+    chain = build_hash_chain(audit_events)
+    if chain:
+        writer.text(f"Audit chain head SHA-256: {chain[-1].event_hash}")
     writer.section("Important Notice")
     writer.text(
         "This certificate records the ReDOCX workflow evidence. Validate each final PDF's "
@@ -232,7 +237,8 @@ def generate_completion_certificate(
 
     writer.save(output)
 
-    storage_key, download_url = _persist_optional(output, storage_backend=storage_backend)
+    storage_key, download_url = (_persist_optional(output, storage_backend=storage_backend)
+                                 if persist_artifact else (None, None))
     result = build_pdf_document_file_result(
         filename=output.name,
         file_size_mb=_file_size_mb(output),

@@ -47,12 +47,21 @@ def _artifact_storages() -> list[LocalArtifactStorage]:
     if vault_source_artifact_dir:
         candidates.append(Path(vault_source_artifact_dir).expanduser())
 
+    esign_root = Path(os.getenv("ESIGNATURE_ARTIFACT_STORAGE_DIR", "artifacts/esignature")).expanduser().resolve()
+    candidates.append(esign_root)
+    try:
+        esign_days = max(210, int(os.getenv("ESIGNATURE_ARTIFACT_RETENTION_DAYS", "180")))
+    except ValueError:
+        logger.error("Invalid E-signature retention setting; using conservative 210-day cleanup fallback.")
+        esign_days = 210
     storages: list[LocalArtifactStorage] = []
     seen: set[str] = set()
     for candidate in candidates:
         if is_vault_storage_path(candidate):
             continue
-        storage = LocalArtifactStorage(base_dir=str(candidate))
+        resolved = candidate.resolve()
+        is_esign = resolved == esign_root or esign_root in resolved.parents or resolved == (root / "esignature").resolve() or (root / "esignature").resolve() in resolved.parents
+        storage = LocalArtifactStorage(base_dir=str(candidate), **({"retention_minutes":esign_days*24*60} if is_esign else {}))
         key = str(storage.base_dir)
         if key not in seen:
             seen.add(key)

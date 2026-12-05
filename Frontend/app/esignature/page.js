@@ -22,6 +22,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { useAccount } from "@/components/account_provider";
+import ESignatureEnvelopeHistory from "@/components/esignature_envelope_history";
 import { useLanguage } from "@/components/language_provider";
 import { postAnalyzerFeature } from "@/lib/api_client";
 import { esignaturePageTranslations,
@@ -247,13 +248,14 @@ function buildSignatureOperation({
   uploadedImageFile,
   rectangle,
   pageNumber = 1,
+  consentAccepted = false,
 }) {
   const base = {
     operation: "add_signature",
     page_number: parseInteger(pageNumber, 1),
     rectangle: rectangle || { x: 0.62, y: 0.72, width: 0.26, height: 0.08 },
     signature_type: signatureType,
-    consent_accepted: true,
+    consent_accepted: consentAccepted === true,
   };
   if (signatureType === "typed") {
     if (!typedName.trim()) return null;
@@ -676,6 +678,11 @@ export default function ESignaturePage() {
     uploadedImageFile: null,
   });
   const [busy, setBusy] = useState(false);
+  const [consentAccepted, setConsentAccepted] = useState(false);
+  const submissionLock = useRef(false);
+  const submissionKey = useRef(null);
+  const layoutSequence = useRef(0);
+  const [historyVersion, setHistoryVersion] = useState(0);
   const [error, setError] = useState("");
   const [response, setResponse] = useState(null);
   const [layout, setLayout] = useState(null);
@@ -699,6 +706,8 @@ export default function ESignaturePage() {
     if (user?.name && !signature.typedName)
       setSignature((current) => ({ ...current, typedName: user.name }));
   }, [user, signerEmail, signerName, signature.typedName]);
+
+  useEffect(() => { setConsentAccepted(false); }, [documents, fields, signature, signerName, signerEmail, workflow, recipients, addSignaturePage]);
 
   const needsOwnerSignature = workflow === "self_sign" || workflow === "self_sign_then_send";
   const needsRecipients = workflow !== "self_sign";
@@ -761,10 +770,11 @@ export default function ESignaturePage() {
       fieldSnapshot = fields,
       signerSnapshot = layoutSigners,
       documentId = activeDocumentId,
+      background = false,
     } = {}) => {
       if (!sourceFile) return null;
-      setLayoutBusy(true);
-      setLayoutError("");
+      const sequence = background ? null : ++layoutSequence.current;
+      if (!background) { setLayoutBusy(true); setLayoutError(""); }
       try {
         const formData = new FormData();
         formData.append("file", sourceFile);
@@ -791,6 +801,7 @@ export default function ESignaturePage() {
           formData,
           true,
         );
+        if (background || sequence !== layoutSequence.current) return nextLayout;
         setLayout(nextLayout);
         setActivePage(parseInteger(nextLayout?.preview_page_number, pageNumber));
         setSignatureSuggestions((current) => {
@@ -808,10 +819,10 @@ export default function ESignaturePage() {
         });
         return nextLayout;
       } catch (caught) {
-        setLayoutError(resolveErrorMessage(caught, language, "PREVIEW_UNAVAILABLE"));
+        if (!background && sequence === layoutSequence.current) setLayoutError(resolveErrorMessage(caught, language, "PREVIEW_UNAVAILABLE"));
         return null;
       } finally {
-        setLayoutBusy(false);
+        if (!background && sequence === layoutSequence.current) setLayoutBusy(false);
       }
     },
     [file, activePage, addSignaturePage, fields, layoutSigners, activeDocumentId, t.layoutFailed],
@@ -977,6 +988,7 @@ export default function ESignaturePage() {
       }
     }
     if (needsOwnerSignature) {
+      if (!consentAccepted) return language === "fr" ? "Confirmez votre consentement à la signature électronique." : "Confirm your electronic-signature consent.";
       const ownerSignatureField = fields.find(
         (item) =>
           item.assigned_to_email?.toLowerCase() === signerEmail.toLowerCase() &&
@@ -988,6 +1000,7 @@ export default function ESignaturePage() {
       if (
         !buildSignatureOperation({
           ...signature,
+          consentAccepted,
           rectangle: signatureRectangle,
           pageNumber: ownerSignatureField?.page_number || 1,
         })
@@ -1000,6 +1013,8 @@ export default function ESignaturePage() {
   async function handlePickedPdfFiles(pickedFiles) {
     const selectedFiles = Array.from(pickedFiles || []);
     if (!selectedFiles.length) {
+      ++layoutSequence.current;
+      setLayoutBusy(false);
       setFile(null);
       setDocuments([]);
       setLayout(null);
@@ -1055,6 +1070,10 @@ export default function ESignaturePage() {
   }
   async function handleSubmit(event) {
     event.preventDefault();
+    if (submissionLock.current) return;
+    submissionLock.current = true;
+    setBusy(true);
+    try {
     setError("");
     setResponse(null);
 
@@ -1064,29 +1083,8 @@ export default function ESignaturePage() {
       return;
     }
 
-    for (const document of documents) {
-      const preflight = await requestLayout({
-        sourceFile: document.file,
-        pageNumber: 1,
-        fieldSnapshot: fields.filter(
-          (field) => field.document_id === document.document_id,
-        ),
-        addPage: addSignaturePage,
-        documentId: document.document_id,
-      });
-      if (!preflight) {
-        setError(t.layoutFailed);
-        return;
-      }
-      const blockedPlacements = (preflight.collisions || []).filter(
-        (item) => item.blocking,
-      );
-      if (blockedPlacements.length) {
-        setError(t.collisionBlocking);
-        return;
-      }
-    }
-
+    // Final placement checks are performed on the exact uploaded PDF by the
+    // backend. Do not re-upload every document for a redundant preflight.
     const ownerEmail = signerEmail.trim().toLowerCase();
     const ownerSignatureField = fields.find(
       (item) =>
@@ -1099,6 +1097,7 @@ export default function ESignaturePage() {
     const ownerSignature = needsOwnerSignature
       ? buildSignatureOperation({
           ...signature,
+          consentAccepted,
           rectangle: ownerFieldRect,
           pageNumber: ownerSignatureField?.page_number || 1,
         })
@@ -1129,7 +1128,7 @@ export default function ESignaturePage() {
               effectiveRoutingMode === "parallel"
                 ? 1
                 : parseInteger(recipient.signing_order, index + 1),
-            required: Boolean(recipient.required),
+            required: true,
           }))
         : [],
       fields: fields.map((field, index) => {
@@ -1172,7 +1171,7 @@ export default function ESignaturePage() {
     formData.append("send_emails", String(sendEmails));
     formData.append("system_language", systemLanguageFor(language));
     const signatureAsset =
-      signature.signatureType === "drawn"
+      !needsOwnerSignature ? null : signature.signatureType === "drawn"
         ? signature.drawnImageFile
         : signature.signatureType === "uploaded_image"
           ? signature.uploadedImageFile
@@ -1181,13 +1180,22 @@ export default function ESignaturePage() {
       formData.append("signature_assets", signatureAsset);
     }
 
-    setBusy(true);
-    try {
-      const data = await postAnalyzerFeature(FEATURE_PATH, formData, true);
-      setResponse(data);
+    const fingerprint = JSON.stringify({payload, sendEmails, language,
+      files: documents.map(d => [d.file.name, d.file.size, d.file.lastModified]),
+      asset: signatureAsset ? [signatureAsset.name, signatureAsset.size, signatureAsset.lastModified] : null});
+    if (!submissionKey.current || submissionKey.current.fingerprint !== fingerprint) {
+      submissionKey.current = {fingerprint, key: crypto.randomUUID()};
+    }
+    formData.append("idempotency_key", submissionKey.current.key);
+    const data = await postAnalyzerFeature(FEATURE_PATH, formData, true);
+    setResponse(data);
+    setHistoryVersion(v => v + 1);
+    submissionKey.current = null;
+    setConsentAccepted(false);
     } catch (caught) {
       setError(resolveErrorMessage(caught, language, "PROCESSING_FAILED"));
     } finally {
+      submissionLock.current = false;
       setBusy(false);
     }
   }
@@ -1258,7 +1266,9 @@ export default function ESignaturePage() {
           <p className="mt-3 max-w-3xl app-text-muted">{t.description}</p>
         </section>
 
+        <ESignatureEnvelopeHistory language={language} refreshVersion={historyVersion} />
         <form
+          aria-busy={busy}
           onSubmit={handleSubmit}
           className="grid gap-6 lg:grid-cols-[1.1fr_0.9fr]"
         >
@@ -2063,9 +2073,15 @@ export default function ESignaturePage() {
               </p>
             ) : null}
 
+            {needsOwnerSignature ? (
+              <label className="flex items-start gap-3 rounded-2xl border app-surface p-4 text-sm app-text">
+                <input type="checkbox" checked={consentAccepted} required disabled={busy} onChange={event => setConsentAccepted(event.target.checked)} />
+                {language === "fr" ? "Je confirme avoir examiné tous les documents et je consens à les signer électroniquement." : "I confirm that I have reviewed all documents and consent to signing them electronically."}
+              </label>
+            ) : null}
             <button
               type="submit"
-              disabled={busy}
+              disabled={busy || (needsOwnerSignature && !consentAccepted)}
               className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--app-button-bg)] px-5 py-4 text-sm font-semibold text-[var(--app-button-text)] disabled:opacity-60"
             >
               {busy ? (

@@ -359,12 +359,14 @@ class ESignatureService:
         token_repository: Optional[SigningTokenRepository] = None,
         download_url_builder: Optional[DownloadUrlBuilder] = None,
         pades_config: Optional[PAdESConfig] = None,
+        notification_queue: Optional[Callable[..., None]] = None,
     ) -> None:
         self.config = config or ESignatureServiceConfig()
         self.storage_backend = storage_backend
         self.source_path_resolver = source_path_resolver
         self.asset_path_resolver = asset_path_resolver
         self.email_client = email_client
+        self.notification_queue = notification_queue
         self.envelope_repository = envelope_repository
         self.token_repository = token_repository
         self.download_url_builder = download_url_builder
@@ -556,10 +558,13 @@ class ESignatureService:
         token = self.token_repository.get_valid_for_raw_token(
             raw_token,
             secret=self.config.token_secret,
-            for_update=should_lock,
+            for_update=False,
         )
+        if token.purpose != "sign":
+            raise ValueError("This link cannot authorize signing.")
         if should_lock and hasattr(self.envelope_repository, "get_for_update"):
             state = self.envelope_repository.get_for_update(token.envelope_id)
+            token = self.token_repository.get_valid_for_raw_token(raw_token, secret=self.config.token_secret, for_update=True)
         else:
             state = self.envelope_repository.get(token.envelope_id)
 
@@ -620,6 +625,7 @@ class ESignatureService:
         *,
         signature: AddSignatureOperation,
         field_values: Optional[Mapping[str, str]] = None,
+        reviewed_revisions: Optional[Mapping[str, str]] = None,
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
     ) -> AnalyzerResponse:
@@ -631,6 +637,14 @@ class ESignatureService:
             ip_address=ip_address,
             user_agent=user_agent,
         )
+        expected = {document.document_id: document.current_sha256 for document in session.state.documents}
+        if dict(reviewed_revisions or {}) != expected:
+            raise ValueError("The document revision has changed. Reload and review every document before signing.")
+        if not signature.consent_accepted or "consent_accepted" not in signature.model_fields_set:
+            raise ValueError("Explicit signing consent is required.")
+        allowed_fields = {field.field_id or field.label or f"{field.document_id or 'document_1'}:{field.field_type.value}:{field.page_number}" for field in session.fields}
+        if set(field_values or {}) - allowed_fields:
+            raise ValueError("A submitted field is not assigned to this signer.")
         source_request = session.state.source_request
         if source_request is None or not isinstance(source_request.payload, ESignatureRequest):
             raise RuntimeError(
@@ -709,6 +723,9 @@ class ESignatureService:
                 f"No durable PDF is available for envelope {state.envelope_id}, "
                 f"document {document.document_id}."
             )
+        for document in state.documents:
+            if sha256_file(resolved[document.document_id]) != document.current_sha256:
+                raise RuntimeError("Stored e-signature document integrity verification failed.")
         return resolved
 
     def get_completed_session(self, raw_token: str) -> CompletedEnvelopeSession:
@@ -722,6 +739,8 @@ class ESignatureService:
             secret=self.config.token_secret,
             for_update=False,
         )
+        if token.purpose != "complete":
+            raise ValueError("This link cannot authorize completed-document access.")
         state = self.envelope_repository.get(token.envelope_id)
         if state.status != ESignatureEnvelopeStatus.completed:
             raise ValueError("This envelope has not been completed.")
@@ -738,11 +757,14 @@ class ESignatureService:
         certificate_path = self._path_from_file_result(state.audit_certificate)
         if certificate_path is None:
             raise FileNotFoundError("Completed envelope artifacts could not be resolved.")
+        current_paths = self.current_pdf_paths(state)
+        if state.certificate_sha256 and sha256_file(certificate_path) != state.certificate_sha256:
+            raise RuntimeError("Completion certificate integrity verification failed.")
         completed_documents: list[CompletedDocumentSession] = []
         for document in state.documents:
             if document.signed_pdf is None:
                 raise RuntimeError("A completed envelope document is missing its signed PDF.")
-            signed_path = self._path_from_file_result(document.signed_pdf)
+            signed_path = Path(current_paths[document.document_id])
             if signed_path is None:
                 raise FileNotFoundError("A completed document artifact could not be resolved.")
             completed_documents.append(
@@ -758,6 +780,8 @@ class ESignatureService:
             resolved_bundle = self._path_from_file_result(state.signed_bundle)
             if resolved_bundle is None:
                 raise FileNotFoundError("The completed envelope bundle could not be resolved.")
+            if state.bundle_sha256 and sha256_file(resolved_bundle) != state.bundle_sha256:
+                raise RuntimeError("Completion bundle integrity verification failed.")
             bundle_path = str(resolved_bundle)
         return CompletedEnvelopeSession(
             token=token,
@@ -827,6 +851,8 @@ class ESignatureService:
         signer_name = signer_name_for_email(payload, normalized_email)
         signing_order = signer_order_for_email(payload, normalized_email)
 
+        if not signature.consent_accepted or "consent_accepted" not in signature.model_fields_set:
+            raise ValueError("Explicit signing consent is required.")
         # Record viewing/consent before signing, useful for audit trails.
         state = self._mark_signer_viewed(
             state,
@@ -834,14 +860,11 @@ class ESignatureService:
             ip_address=ip_address,
             user_agent=user_agent,
         )
-        state = self._append_audit_event(
-            state,
-            event_type="signer_consented",
-            actor_email=normalized_email,
-            document_sha256=state.source_document_sha256,
-            ip_address=ip_address,
-            user_agent=user_agent,
-        )
+        for reviewed in state.documents:
+            event = create_audit_event(event_type="signer_consented", actor_email=normalized_email,
+                document_id=reviewed.document_id, document_sha256=reviewed.current_sha256,
+                ip_address=ip_address, user_agent=user_agent, consent_version="redocx-esign-consent-v1")
+            state = replace(state, audit_events=(*state.audit_events, event), updated_at_iso=event.created_at_iso)
 
         all_fields = self._fields_for_signing(
             payload,
@@ -869,6 +892,7 @@ class ESignatureService:
             )
             signed_artifact = apply_signer_fields_to_pdf(
                 source_pdf_path=current_paths[document.document_id],
+                expected_source_sha256=document.current_sha256,
                 output_pdf_path=output_path,
                 fields=document_fields,
                 signer_email=normalized_email,
@@ -882,6 +906,8 @@ class ESignatureService:
                 ),
             )
 
+            if signed_artifact.fields_applied != len(document_fields):
+                raise RuntimeError("Not every assigned signing field was applied.")
             signed_pdf_result = self._persist_pdf_as_document_result(
                 path=Path(signed_artifact.path),
                 filename=f"{Path(document.filename).stem}-signed.pdf",
@@ -1009,6 +1035,7 @@ class ESignatureService:
             signed_pdf_sha256=sealed_documents[0].current_sha256,
             sender_email=sender_email,
             algorithm_version=self.config.algorithm_version,
+            persist_artifact=False,
         )
 
         bundle_path: Optional[Path] = None
@@ -1079,6 +1106,8 @@ class ESignatureService:
             completed_state,
             audit_certificate=certificate.result,
             signed_bundle=signed_bundle,
+            certificate_sha256=sha256_file(certificate.path),
+            bundle_sha256=sha256_file(bundle_path) if bundle_path is not None else None,
         )
 
 
@@ -1276,7 +1305,8 @@ class ESignatureService:
             if recipient.status == ESignatureRecipientStatus.pending
         ]
         if payload.routing_mode == ESignatureRoutingMode.sequential and pending:
-            minimum_order = min(recipient.signing_order for recipient in pending)
+            minimum_order = min(recipient.signing_order for recipient in state.recipients
+                                if recipient.status != ESignatureRecipientStatus.signed)
             pending = [
                 recipient
                 for recipient in pending
@@ -1296,34 +1326,40 @@ class ESignatureService:
                 expires_in_days=payload.expires_in_days,
                 expires_at_iso=state.expires_at_iso,
                 secret=self.config.token_secret,
+                purpose="sign", recoverable_for_delivery=self.notification_queue is not None,
             )
             stored = to_stored_token(token)
             self.token_repository.save(stored)
 
             signing_url = build_signing_url(token.raw_token, base_url=self.config.signing_base_url)
 
-            try:
-                delivery = send_signing_invitation(
-                    email_client=self.email_client,
-                    signer_name=recipient.name,
-                    signer_email=recipient.email,
-                    document_name=document_name,
-                    signing_url=signing_url,
-                    sender_name=sender_name,
-                    expires_at_iso=token.expires_at_iso,
-                    subject=payload.email_subject,
-                    message=payload.email_message,
-                )
-                accepted = {
-                    str(value).strip().lower()
-                    for value in getattr(delivery, "accepted_recipients", ())
-                }
-                if recipient.email.strip().lower() not in accepted:
-                    raise RuntimeError("The email provider rejected the recipient.")
-            except Exception as exc:  # pragma: no cover - provider/network dependent
-                raise RuntimeError(
-                    f"Could not deliver the signing invitation to {recipient.email}."
-                ) from exc
+            if self.notification_queue is not None:
+                self.notification_queue(token=token, payload={"recipient_name": recipient.name,
+                    "document_name": document_name, "sender_name": sender_name,
+                    "subject": payload.email_subject, "message": payload.email_message})
+            else:
+                try:
+                    delivery = send_signing_invitation(
+                        email_client=self.email_client,
+                        signer_name=recipient.name,
+                        signer_email=recipient.email,
+                        document_name=document_name,
+                        signing_url=signing_url,
+                        sender_name=sender_name,
+                        expires_at_iso=token.expires_at_iso,
+                        subject=payload.email_subject,
+                        message=payload.email_message,
+                    )
+                    accepted = {
+                        str(value).strip().lower()
+                        for value in getattr(delivery, "accepted_recipients", ())
+                    }
+                    if recipient.email.strip().lower() not in accepted:
+                        raise RuntimeError("The email provider rejected the recipient.")
+                except Exception as exc:  # pragma: no cover - provider/network dependent
+                    raise RuntimeError(
+                        f"Could not deliver the signing invitation to {recipient.email}."
+                    ) from exc
 
             dispatches.append(
                 SigningDispatch(
@@ -1343,7 +1379,7 @@ class ESignatureService:
                 for item in next_state.recipients
             )
             email_event = create_audit_event(
-                event_type="email_sent",
+                event_type="email_queued" if self.notification_queue is not None else "email_sent",
                 actor_email=next_state.owner_email,
                 document_sha256=next_state.source_document_sha256,
             )
@@ -1398,8 +1434,12 @@ class ESignatureService:
                     signer_email=recipient_email,
                     expires_in_days=self.config.completion_access_days,
                     secret=self.config.token_secret,
+                    purpose="complete", recoverable_for_delivery=self.notification_queue is not None,
                 )
                 self.token_repository.save(to_stored_token(access_token))
+                if self.notification_queue is not None:
+                    self.notification_queue(token=access_token, payload={"recipient_name": recipient_name, "document_name": document_name})
+                    continue
                 completion_url = build_completion_url(
                     access_token.raw_token,
                     base_url=self.config.signing_base_url,
@@ -1420,6 +1460,8 @@ class ESignatureService:
                 if recipient_email.strip().lower() not in accepted:
                     raise RuntimeError("The email provider rejected the recipient.")
             except Exception as exc:  # pragma: no cover - provider/network dependent
+                if self.notification_queue is not None:
+                    raise
                 logger.warning(
                     "E-signature completion email delivery failed; completed signing will continue.",
                     extra={
@@ -1619,9 +1661,9 @@ class ESignatureService:
             )
             prepared_inputs.append(durable_input)
             durable_path = self._resolve_persisted_path(durable_storage_key)
-            source_paths[document_id] = self._require_existing_pdf(
-                durable_path or source_path
-            )
+            source_paths[document_id] = self._require_existing_pdf(durable_path or source_path)
+            if sha256_file(source_paths[document_id]) != source_hash:
+                raise RuntimeError("Persisted source PDF failed integrity verification.")
             document_states.append(
                 EnvelopeDocumentState(
                     document_id=document_id,
@@ -1765,8 +1807,11 @@ class ESignatureService:
         if not isinstance(value, str) or not value.strip():
             return None
         candidate = Path(value.strip()).expanduser()
-        if candidate.exists() and candidate.is_file():
-            return candidate.resolve()
+        if (candidate.is_absolute() or self.storage_backend is None) and candidate.is_file():
+            root = getattr(self.storage_backend, "base_dir", None)
+            if root is None or Path(root).resolve() in candidate.resolve().parents:
+                return candidate.resolve()
+            return None
 
         resolver = getattr(self.storage_backend, "resolve_storage_key", None)
         if callable(resolver):
@@ -2012,6 +2057,8 @@ class ESignatureService:
                 if document.signed_pdf is None or document.pades_signature is None:
                     raise RuntimeError("Cannot bundle an unsealed envelope document.")
                 source = self._path_from_file_result(document.signed_pdf)
+                if source is not None and sha256_file(source) != document.current_sha256:
+                    raise RuntimeError("Completed document integrity verification failed.")
                 if source is None:
                     raise FileNotFoundError(
                         f"Signed document artifact is unavailable: {document.document_id}"
@@ -2042,6 +2089,7 @@ class ESignatureService:
                     {
                         "envelope_id": envelope_id,
                         "document_count": len(resolved_documents),
+                        "certificate_sha256": sha256_file(certificate_path),
                         "documents": manifest_documents,
                     },
                     sort_keys=True,
@@ -2061,7 +2109,7 @@ class ESignatureService:
         return placeholder.meta
 
     def _path_from_file_result(self, result: Any) -> Optional[Path]:
-        candidates = [result.storage_key, result.filename]
+        candidates = [result.storage_key] if result.storage_key else [result.filename]
         for candidate in candidates:
             resolved = self._resolve_persisted_path(candidate)
             if resolved is not None:

@@ -13,13 +13,14 @@ from collections import Counter
 from dataclasses import asdict
 from functools import lru_cache
 from pathlib import Path
-from tempfile import SpooledTemporaryFile
+from tempfile import SpooledTemporaryFile, TemporaryDirectory
+from dataclasses import replace
 from typing import Any, Callable, Literal, Mapping, Union
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
 
 from backend.auth0_dependencies import (
     AuthenticatedUser,
@@ -32,6 +33,10 @@ from backend.src.storage.vault_names import validate_vault_filename
 from backend.database import get_db
 from backend.account_lifecycle import account_operation, require_active_account
 from backend.email_client import ConsoleEmailClient, build_esignature_email_client
+from backend.esignature_notifications import enqueue_notification
+from backend.src.processing.esignature.audit import sha256_file
+from backend.src.processing.esignature.envelope import void_envelope, build_envelope_result
+from backend.src.processing.esignature.tokens import create_signing_token, to_stored_token, is_expired, iso_in_days
 from backend.esignature_persistence import (
     PostgresEnvelopeRepository,
     PostgresSigningTokenRepository,
@@ -1250,6 +1255,11 @@ def _parse_esignature_request(payload_json: str) -> ESignatureRequest:
     loaded = _loads_json(payload_json, default={})
     if not isinstance(loaded, dict):
         raise _bad_request("payload_json must be a JSON object.")
+    self_signer = loaded.get("self_signer")
+    if isinstance(self_signer, dict) and self_signer.get("signature") is not None:
+        signature = self_signer["signature"]
+        if not isinstance(signature, dict) or signature.get("consent_accepted") is not True:
+            raise _bad_request("Explicit signing consent is required.")
     loaded.setdefault("feature", FeatureType.e_signature.value)
     return ESignatureRequest.model_validate(loaded)
 
@@ -4436,8 +4446,22 @@ def compress_pdf_job_status_route(
 
 
 class RecipientSigningSubmission(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def require_explicit_consent(cls, value):
+        if not isinstance(value, dict) or not isinstance(value.get("signature"), dict) or value["signature"].get("consent_accepted") is not True:
+            raise ValueError("Explicit signing consent is required.")
+        return value
+
     signature: AddSignatureOperation
-    field_values: dict[str, str] = Field(default_factory=dict)
+    field_values: dict[str, str] = Field(default_factory=dict, max_length=250)
+    reviewed_revisions: dict[str, str] = Field(..., max_length=MAX_ESIGN_DOCUMENTS)
+
+
+class ESignatureManagementRequest(BaseModel):
+    envelope_id: str = Field(..., min_length=1, max_length=128)
+    operation: Literal["resend", "void", "completion_link"]
+    recipient_email: str | None = Field(default=None, max_length=320)
 
 
 def _esignature_public_base_url() -> str:
@@ -4462,6 +4486,8 @@ def _build_esignature_service(
     require_email: bool,
     require_token_access: bool = False,
     require_pades: bool = True,
+    validated_assets: Mapping[str, str] | None = None,
+    work_dir: str | None = None,
 ) -> ESignatureService:
     if getattr(conn, "autocommit", False):
         raise RuntimeError(
@@ -4514,7 +4540,7 @@ def _build_esignature_service(
 
     storage = LocalArtifactStorage(
         base_dir=str(artifact_dir),
-        retention_minutes=esignature_retention_days * 24 * 60,
+        retention_minutes=max(210, esignature_retention_days) * 24 * 60,
     )
 
     def resolve_esignature_source(payload):
@@ -4530,6 +4556,15 @@ def _build_esignature_service(
             return storage.resolve_storage_key(raw_key)
         raise FileNotFoundError("The e-signature PDF source could not be resolved.")
 
+    # Only paths produced by the already-existing scanned upload pipeline may
+    # be used as image signature inputs. Never grant arbitrary filesystem access.
+    allowed_assets = {str(Path(value).resolve()) for value in (validated_assets or {}).values()}
+    def resolve_esignature_asset(key):
+        candidate = Path(key).resolve()
+        if str(candidate) not in allowed_assets or not candidate.is_file():
+            raise ValueError("Signature image is not an authorized upload for this operation.")
+        return candidate
+
     envelope_repository = PostgresEnvelopeRepository(conn)
     token_repository = PostgresSigningTokenRepository(conn)
     pades_config = (
@@ -4538,25 +4573,29 @@ def _build_esignature_service(
         else PAdESConfig.disabled()
     )
 
+    if require_pades and not pades_config.enabled:
+        raise RuntimeError("E-signature sealing is not configured. Contact ReDOCX support.")
+    work_root = Path(work_dir) if work_dir else artifact_dir / "work"
     return ESignatureService(
         config=ESignatureServiceConfig(
             algorithm_version="esignature-service-v2.0.0",
-            signed_artifacts_dir=str(artifact_dir / "work" / "signed"),
-            preview_artifacts_dir=str(artifact_dir / "work" / "previews"),
-            certificate_artifacts_dir=str(artifact_dir / "work" / "certificates"),
-            bundle_artifacts_dir=str(artifact_dir / "work" / "bundles"),
+            signed_artifacts_dir=str(work_root / "signed"),
+            preview_artifacts_dir=str(work_root / "previews"),
+            certificate_artifacts_dir=str(work_root / "certificates"),
+            bundle_artifacts_dir=str(work_root / "bundles"),
             signing_base_url=signing_base_url,
             token_secret=token_secret,
             send_completion_emails=True,
         ),
         storage_backend=storage,
         source_path_resolver=resolve_esignature_source,
-        asset_path_resolver=storage.resolve_storage_key,
+        asset_path_resolver=resolve_esignature_asset,
         email_client=email_client,
         envelope_repository=envelope_repository,
         token_repository=token_repository,
         download_url_builder=_download_url_for_storage_key,
         pades_config=pades_config,
+        notification_queue=(lambda **kwargs: enqueue_notification(conn, **kwargs)) if require_email else None,
     )
 
 
@@ -4571,6 +4610,40 @@ def _recipient_token(value: str | None) -> str:
             },
         )
     return token
+
+
+def _esignature_public_rate_limit(request: Request, raw_token: str) -> None:
+    # Rate-limit the actual network peer rather than untrusted forwarded headers.
+    # Next.js may share a peer IP, so keep the peer limit configurable/high.
+    from backend.src.processing.esignature.tokens import hash_token
+    token_hash = hash_token(raw_token)
+    peer = hashlib.sha256((_client_ip(request) or "unknown").encode()).hexdigest()
+    with get_db() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM esignature_rate_buckets WHERE window_start < NOW()-INTERVAL '10 minutes'")
+        cur.execute("SELECT 1 FROM esignature_tokens WHERE token_hash=%s",(token_hash,))
+        scopes=[("peer:"+peer,int(os.getenv("ESIGN_PUBLIC_PEER_REQUESTS_PER_MINUTE","600")))]
+        if cur.fetchone(): scopes.append(("token:"+token_hash,int(os.getenv("ESIGN_PUBLIC_TOKEN_REQUESTS_PER_MINUTE","60"))))
+        limited=False
+        for scope,limit in scopes:
+            cur.execute("""INSERT INTO esignature_rate_buckets(scope,window_start,hits)
+                VALUES (%s,date_trunc('minute',NOW()),1) ON CONFLICT(scope,window_start)
+                DO UPDATE SET hits=esignature_rate_buckets.hits+1 RETURNING hits""",(scope,))
+            hits = cur.fetchone()[0]
+            limited = limited or hits > max(1,limit)
+    if limited:
+        raise HTTPException(status_code=429,detail={"error":"rate_limit_exceeded","message":"Too many signing requests. Please retry shortly."},headers={"Retry-After":"60"})
+
+
+def _esignature_receipt(conn, raw_token, fingerprint=None):
+    from backend.src.processing.esignature.tokens import hash_token
+    with conn.cursor() as cur:
+        cur.execute("""SELECT used_at_iso,revoked_at_iso,expires_at_iso,purpose,submission_fingerprint,submission_result
+            FROM esignature_tokens WHERE token_hash=%s""",(hash_token(raw_token),))
+        row=cur.fetchone()
+    if not row or not row[0] or row[1] or is_expired(row[2]) or row[3]!="sign" or not row[5]: return None
+    if fingerprint is not None and row[4]!=fingerprint:
+        raise ValueError("This link has already been used for a different signing submission.")
+    return json.loads(row[5]) if isinstance(row[5],str) else row[5]
 
 
 def _recipient_http_exception(exc: Exception) -> HTTPException:
@@ -4588,7 +4661,7 @@ def _recipient_http_exception(exc: Exception) -> HTTPException:
     if isinstance(exc, ValueError):
         return HTTPException(
             status_code=409,
-            detail={"error": "signing_not_available", "message": str(exc)},
+            detail={"error": "signing_not_available", "message": str(exc) if len(str(exc))<400 and not any(x in str(exc) for x in ("/", "\\")) else "This signing operation is not currently available."},
         )
     return HTTPException(
         status_code=503,
@@ -4611,13 +4684,15 @@ def _esignature_owner_state_for_token(
     token = service.token_repository.get_valid_for_raw_token(
         raw_token,
         secret=service.config.token_secret,
-        for_update=for_update,
+        for_update=False,
     )
     state = (
         service.envelope_repository.get_for_update(token.envelope_id)
         if for_update
         else service.envelope_repository.get(token.envelope_id)
     )
+    if for_update:
+        service.token_repository.get_valid_for_raw_token(raw_token, secret=service.config.token_secret, for_update=True)
     if not state.owner_user_id:
         raise RuntimeError("The envelope is missing its artifact owner identity.")
     return state
@@ -4704,6 +4779,7 @@ def esignature_route(
     signer_signature_json: str | None = Form(default=None),
     send_emails: bool = Form(True),
     system_language: SystemLanguage = Form(SystemLanguage.english),
+    idempotency_key: str | None = Form(default=None),
 ) -> AnalyzerResponse:
     uploads = ([file] if file is not None else []) + list(files or [])
     if not 1 <= len(uploads) <= MAX_ESIGN_DOCUMENTS:
@@ -4718,6 +4794,16 @@ def esignature_route(
         raise _bad_request(
             "An e-signature envelope cannot contain the same uploaded PDF more than once."
         )
+    if idempotency_key is not None and not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", idempotency_key):
+        raise _bad_request("Invalid e-signature request identifier.")
+    try:
+        max_bytes = int(os.getenv("ESIGN_MAX_ENVELOPE_BYTES", str(500 * 1024 * 1024)))
+        if max_bytes <= 0:
+            raise ValueError
+    except ValueError:
+        raise _service_unavailable("E-signature workload limits are invalid.")
+    if sum(int(getattr(f, "size", 0) or 0) for f in uploads) > max_bytes:
+        raise _bad_request("The total envelope size exceeds the permitted limit.")
     source_filename = _uploaded_filename(uploads[0])
     input_payload = (
         _build_single_pdf_input(FeatureType.e_signature, uploads[0])
@@ -4728,8 +4814,24 @@ def esignature_route(
     operation_succeeded = False
     try:
         asset_paths = _save_pdf_edit_assets(signature_assets)
+        original_payload = _parse_esignature_request(payload_json)
+        if original_payload.workflow.value in {"send_to_single_recipient","send_to_multiple_recipients"} and original_payload.self_signer is not None:
+            raise _bad_request("The selected workflow does not include an owner signature.")
+        if original_payload.action in {ESignatureAction.send,ESignatureAction.complete_signing} and not original_payload.fields:
+            raise _bad_request("Place a signature or initials field for every signer before submission.")
+        if original_payload.self_signer and original_payload.action in {ESignatureAction.send,ESignatureAction.complete_signing}:
+            if not any(field.assigned_to_email.lower()==original_payload.self_signer.email.lower() and field.field_type.value in {"signature","initials"} for field in original_payload.fields):
+                raise _bad_request("Place a signature or initials field for the owner.")
+        if any(not item.required or item.role.value != "external_signer" for item in original_payload.recipients):
+            raise _bad_request("All external recipients must be required signers in this signing workflow.")
+        field_ids = [item.field_id for item in original_payload.fields]
+        if any(not key or len(key)>256 for key in field_ids) or len(set(field_ids)) != len(field_ids):
+            raise _bad_request("Every signing field must have a unique field identifier.")
+        if original_payload.self_signer and original_payload.self_signer.signature:
+            if "consent_accepted" not in original_payload.self_signer.signature.model_fields_set:
+                raise _bad_request("Explicit signing consent is required.")
         payload = _resolve_esignature_signature_assets(
-            _parse_esignature_request(payload_json),
+            original_payload,
             asset_paths=asset_paths,
         )
         authenticated_email = _user_email(current_user)
@@ -4766,7 +4868,16 @@ def esignature_route(
             raise _bad_request(
                 "The submitted signer email must match your authenticated account email."
             )
+        if signer_signature_json:
+            raw_signature = _loads_json(signer_signature_json, default={})
+            if not isinstance(raw_signature, dict) or raw_signature.get("consent_accepted") is not True:
+                raise _bad_request("Explicit signing consent is required.")
         supplied_signature = _parse_optional_signature(signer_signature_json)
+        if supplied_signature is not None:
+            if ("consent_accepted" not in supplied_signature.model_fields_set
+                or supplied_signature.signature_type != SignatureRepresentationType.typed
+                or (payload.self_signer is not None and payload.self_signer.signature is not None)):
+                raise _bad_request("Provide one explicit, authorized owner signature in the signing payload.")
         signer_signature = (
             payload.self_signer.signature
             if payload.self_signer is not None and payload.self_signer.signature is not None
@@ -4780,16 +4891,46 @@ def esignature_route(
             policy=_policy_for_action(FeatureType.e_signature),
             system_language=system_language,
         )
-        requires_email = payload.action == ESignatureAction.send and bool(payload.recipients)
-        if requires_email and not send_emails:
+        requires_invitation = payload.action == ESignatureAction.send and bool(payload.recipients)
+        requires_email = requires_invitation or (send_emails and payload.action == ESignatureAction.complete_signing)
+        if requires_invitation and not send_emails:
             raise _bad_request(
                 "Recipient workflows require invitation email delivery."
             )
 
-        with get_db() as conn:
+        source_inputs = input_payload.documents if hasattr(input_payload, "documents") else [input_payload]
+        source_inputs = [item.model_copy(update={"filename":_safe_download_filename(_uploaded_filename(upload, default="document.pdf"), default="document.pdf")}) for item,upload in zip(source_inputs,uploads)]
+        input_payload = (input_payload.model_copy(update={"documents":source_inputs}) if hasattr(input_payload,"documents") else source_inputs[0])
+        request = request.model_copy(update={"input":input_payload})
+        doc_hashes = [sha256_file(item.storage_key) for item in source_inputs]
+        actual_bytes = sum(Path(item.storage_key).stat().st_size for item in source_inputs)
+        total_pages = sum(int(item.metadata.page_count or 0) for item in source_inputs)
+        if actual_bytes > max_bytes or total_pages > int(os.getenv("ESIGN_MAX_ENVELOPE_PAGES", "2000")):
+            raise _bad_request("The envelope exceeds its aggregate document workload limit.")
+        fingerprint = hashlib.sha256(json.dumps({
+            "payload": original_payload.model_dump(mode="json"), "documents": doc_hashes,
+            "filenames": [_uploaded_filename(item) for item in uploads],
+            "assets": {key: sha256_file(path) for key, path in asset_paths.items()},
+            "signature": supplied_signature.model_dump(mode="json") if supplied_signature else None,
+            "send_emails": send_emails, "language": system_language.value,
+        }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        owner = _artifact_owner_kwargs(current_user)
+        owner_id, org = owner["artifact_owner_user_id"], owner["artifact_owner_organization_id"] or ""
+        with TemporaryDirectory(prefix="redocx-esign-") as work_dir, get_db() as conn:
+            require_active_account(conn, str(current_user.user_id))
+            if idempotency_key:
+                with conn.cursor() as cur:
+                    lock_key = json.dumps([owner_id, org, idempotency_key])
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (lock_key,))
+                    cur.execute("SELECT fingerprint,response_json FROM esignature_idempotency WHERE owner_user_id=%s AND organization_scope=%s AND request_key=%s", (owner_id,org,idempotency_key))
+                    previous = cur.fetchone()
+                if previous:
+                    if previous[0] != fingerprint:
+                        raise _bad_request("This request identifier was already used with different documents or signing details.")
+                    operation_succeeded = True
+                    return AnalyzerResponse.model_validate(previous[1])
             esignature_service = _build_esignature_service(
-                conn,
-                require_email=requires_email,
+                conn, require_email=requires_email, validated_assets=asset_paths, work_dir=work_dir,
             )
             dispatcher = WorkflowRouter(
                 esignature_service=esignature_service,
@@ -4805,8 +4946,15 @@ def esignature_route(
                 send_emails=send_emails,
                 ip_address=_client_ip(http_request),
                 user_agent=_user_agent(http_request),
-                **_artifact_owner_kwargs(current_user),
+                **owner,
             )
+            response = _apply_esignature_download_filenames(_ensure_download_url(response), source_filename)
+            if idempotency_key:
+                with conn.cursor() as cur:
+                    cur.execute("""INSERT INTO esignature_idempotency
+                        (owner_user_id,organization_scope,request_key,fingerprint,envelope_id,response_json)
+                        VALUES (%s,%s,%s,%s,%s,%s::jsonb)""",
+                        (owner_id,org,idempotency_key,fingerprint,response.result.envelope_id,response.model_dump_json()))
         operation_succeeded = True
     except HTTPException:
         raise
@@ -4819,10 +4967,107 @@ def esignature_route(
             asset_paths.values(),
             success=operation_succeeded,
         )
-    return _apply_esignature_download_filenames(
-        _ensure_download_url(response),
-        source_filename,
-    )
+    return response
+
+
+
+@router.get("/e-signature/manage", dependencies=[Depends(rate_limit_for_feature(FeatureType.e_signature))])
+def esignature_manage_list(offset: int = 0, current_user: AuthenticatedUser = Depends(get_current_user)):
+    owner = _artifact_owner_kwargs(current_user)
+    with get_db() as conn:
+        require_active_account(conn, str(current_user.user_id))
+        with conn.cursor() as cur:
+            cur.execute("""SELECT envelope_id,state_json FROM esignature_envelopes
+                WHERE state_json->>'owner_user_id'=%s AND COALESCE(state_json->>'owner_organization_id','')=%s
+                ORDER BY created_at DESC,envelope_id LIMIT 26 OFFSET %s""",
+                (owner["artifact_owner_user_id"],owner["artifact_owner_organization_id"] or "", max(0,min(offset,100000))))
+            rows=cur.fetchall()
+            summaries=[]
+            for envelope_id,data in rows[:25]:
+                if isinstance(data,str): data=json.loads(data)
+                cur.execute("""SELECT recipient_email,purpose,status,attempts FROM esignature_notification_outbox
+                    WHERE envelope_id=%s ORDER BY created_at DESC LIMIT 100""",(envelope_id,))
+                notifications=[dict(recipient_email=r[0],purpose=r[1],status=r[2],attempts=r[3]) for r in cur.fetchall()]
+                documents=[{"document_id":d.get("document_id"), "filename":d.get("filename"),
+                    "download_url":_download_url_for_storage_key((d.get("signed_pdf") or {}).get("storage_key")) if data.get("status")=="completed" else None}
+                    for d in data.get("documents",[])]
+                summaries.append({"envelope_id":envelope_id,"status":data.get("status"),"created_at_iso":data.get("created_at_iso"),
+                    "expires_at_iso":data.get("expires_at_iso"), "owner_email":data.get("owner_email"), "recipients":data.get("recipients",[]),
+                    "documents":documents,"notifications":notifications,
+                    "certificate_url":_download_url_for_storage_key((data.get("audit_certificate") or {}).get("storage_key")) if data.get("status")=="completed" else None,
+                    "bundle_url":_download_url_for_storage_key((data.get("signed_bundle") or {}).get("storage_key")) if data.get("status")=="completed" else None})
+    return JSONResponse({"envelopes":summaries,"has_more":len(rows)>25}, headers={"Cache-Control":"private, no-store"})
+
+
+@router.post("/e-signature/manage", dependencies=[Depends(rate_limit_for_feature(FeatureType.e_signature))])
+def esignature_manage_action(submission: ESignatureManagementRequest, http_request: Request,
+                            current_user: AuthenticatedUser = Depends(get_current_user)):
+    owner = _artifact_owner_kwargs(current_user)
+    try:
+        with get_db() as conn:
+            require_active_account(conn, str(current_user.user_id))
+            service = _build_esignature_service(conn, require_email=submission.operation != "void", require_pades=False)
+            state = service.envelope_repository.get_for_update(submission.envelope_id)
+            if state.owner_user_id != owner["artifact_owner_user_id"] or (state.owner_organization_id or "") != (owner["artifact_owner_organization_id"] or ""):
+                raise HTTPException(status_code=404,detail={"error":"signing_not_available","message":"Envelope not found."})
+            if submission.operation == "void":
+                if state.status.value in {"completed","voided","expired"}:
+                    raise ValueError("This envelope cannot be cancelled.")
+                state = void_envelope(state,actor_email=state.owner_email,ip_address=_client_ip(http_request),user_agent=_user_agent(http_request))
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE esignature_tokens SET revoked_at_iso=%s WHERE envelope_id=%s AND used_at_iso IS NULL AND revoked_at_iso IS NULL", (state.updated_at_iso,state.envelope_id))
+                    cur.execute("UPDATE esignature_notification_outbox SET status='cancelled',lease_id=NULL,lease_until=NULL WHERE envelope_id=%s AND status IN ('queued','retry','sending')",(state.envelope_id,))
+                service.envelope_repository.save(state)
+            else:
+                email=(submission.recipient_email or "").strip().lower()
+                recipient=next((r for r in state.recipients if r.email.lower()==email),None)
+                if submission.operation == "resend":
+                    if state.status.value not in {"sent","viewed","partially_signed"} or (state.expires_at_iso and is_expired(state.expires_at_iso)):
+                        raise ValueError("This envelope no longer accepts signatures.")
+                    if recipient is None or recipient.status.value not in {"sent","viewed"}:
+                        raise ValueError("Only an invited, unsigned recipient can be reminded.")
+                    service._assert_signer_can_act(state,payload=service._payload_from_state(state),signer_email=email)
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1 FROM esignature_notification_outbox WHERE envelope_id=%s AND recipient_email=%s AND purpose='sign' AND created_at > NOW()-INTERVAL '60 seconds' LIMIT 1",(state.envelope_id,email))
+                        if cur.fetchone(): raise ValueError("A recent invitation is already being processed. Try again later.")
+                    from backend.src.schema import ESignatureRecipientStatus
+                    state=replace(state,recipients=tuple(service._recipient_with_status(r,ESignatureRecipientStatus.pending) if r.email.lower()==email else r for r in state.recipients))
+                    state,_=service._send_signing_invitations(request=state.source_request,state=state,document_name=service._envelope_display_name(state.source_request),sender_name=_user_name(current_user))
+                    service.envelope_repository.save(state)
+                else:
+                    if state.status.value != "completed" or (recipient is None and email != (state.owner_email or "").lower()):
+                        raise ValueError("A completed envelope and authorized recipient are required.")
+                    with artifact_owner_context(state.owner_user_id,organization_id=state.owner_organization_id,feature=FeatureType.e_signature.value):
+                        service.current_pdf_paths(state)
+                        expiry = iso_in_days(service.config.completion_access_days)
+                        artifacts = [d.signed_pdf for d in state.documents] + [state.audit_certificate]
+                        if state.signed_bundle is not None:
+                            artifacts.append(state.signed_bundle)
+                        for artifact in artifacts:
+                            if artifact is None or not artifact.storage_key:
+                                raise ValueError("A completed artifact is unavailable.")
+                            metadata = get_artifact_owner(artifact.storage_key, base_dir=str(service.storage_backend.base_dir))
+                            if metadata is None or metadata.owner_user_id != state.owner_user_id or is_artifact_expired(metadata) or not metadata.expires_at_iso:
+                                raise ValueError("Completed document retention has expired or is unavailable.")
+                            from datetime import datetime
+                            if datetime.fromisoformat(metadata.expires_at_iso) < datetime.fromisoformat(expiry):
+                                expiry = metadata.expires_at_iso
+                        for artifact, digest in ((state.audit_certificate, state.certificate_sha256), (state.signed_bundle, state.bundle_sha256)):
+                            if artifact is not None:
+                                path = service._path_from_file_result(artifact)
+                                if path is None or (digest and sha256_file(path) != digest):
+                                    raise ValueError("Completion artifact integrity verification failed.")
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1 FROM esignature_notification_outbox WHERE envelope_id=%s AND recipient_email=%s AND purpose='complete' AND created_at>NOW()-INTERVAL '60 seconds' LIMIT 1",(state.envelope_id,email))
+                        if cur.fetchone(): raise ValueError("A recent completion email is already being processed. Try again later.")
+                    token=create_signing_token(envelope_id=state.envelope_id,signer_email=email,expires_at_iso=expiry,secret=service.config.token_secret,purpose="complete",recoverable_for_delivery=True)
+                    service.token_repository.save(to_stored_token(token))
+                    service.notification_queue(token=token,payload={"recipient_name":recipient.name if recipient else "Document sender","document_name":service._envelope_display_name(state.source_request)})
+        return JSONResponse({"envelope_id":submission.envelope_id,"status":state.status.value},headers={"Cache-Control":"private, no-store"})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise _recipient_http_exception(exc) from exc
 
 
 @router.get("/e-signature/recipient")
@@ -4834,8 +5079,12 @@ def esignature_recipient_context_route(
     ),
 ):
     raw_token = _recipient_token(x_redocx_signing_token)
+    _esignature_public_rate_limit(http_request, raw_token)
     try:
         with get_db() as conn:
+            receipt = _esignature_receipt(conn,raw_token)
+            if receipt:
+                return JSONResponse(receipt,headers={"Cache-Control":"private, no-store","Referrer-Policy":"no-referrer"})
             service = _build_esignature_service(
                 conn,
                 require_email=False,
@@ -4858,6 +5107,7 @@ def esignature_recipient_context_route(
                 {
                     "document_id": document.document_id,
                     "filename": document.filename,
+                    "sha256": next(item.current_sha256 for item in session.state.documents if item.document_id == document.document_id),
                     "fields": [
                         field.model_dump(mode="json") for field in document.fields
                     ],
@@ -4900,6 +5150,7 @@ def esignature_recipient_document_route(
     ),
 ):
     raw_token = _recipient_token(x_redocx_signing_token)
+    _esignature_public_rate_limit(http_request, raw_token)
     try:
         with get_db() as conn:
             service = _build_esignature_service(
@@ -4937,9 +5188,7 @@ def esignature_recipient_document_route(
                     selected_document.filename,
                     default="document-to-sign.pdf",
                 ),
-            )
-            response.headers["Content-Disposition"] = (
-                f'inline; filename="{_safe_download_filename(selected_document.filename)}"'
+                content_disposition_type="inline",
             )
             response.headers["Cache-Control"] = "private, no-store, max-age=0"
             response.headers["Pragma"] = "no-cache"
@@ -4953,7 +5202,7 @@ def esignature_recipient_document_route(
         raise _recipient_http_exception(exc) from exc
 
 
-@router.post("/e-signature/recipient", response_model=AnalyzerResponse)
+@router.post("/e-signature/recipient")
 def esignature_recipient_sign_route(
     submission: RecipientSigningSubmission,
     http_request: Request,
@@ -4961,8 +5210,13 @@ def esignature_recipient_sign_route(
         default=None,
         alias="X-ReDOCX-Signing-Token",
     ),
-) -> AnalyzerResponse:
+) -> JSONResponse:
     raw_token = _recipient_token(x_redocx_signing_token)
+    _esignature_public_rate_limit(http_request, raw_token)
+    if "consent_accepted" not in submission.signature.model_fields_set or not submission.signature.consent_accepted:
+        raise _bad_request("Explicit signing consent is required.")
+    if any(not re.fullmatch(r"[0-9a-f]{64}", v) for v in submission.reviewed_revisions.values()):
+        raise _bad_request("Invalid reviewed document revision.")
     if submission.signature.signature_type != SignatureRepresentationType.typed:
         raise _bad_request("Recipient signing currently accepts typed signatures only.")
     if len(submission.field_values) > 250:
@@ -4972,11 +5226,19 @@ def esignature_recipient_sign_route(
             raise _bad_request("An e-signature field value exceeds the supported size limit.")
 
     try:
-        with get_db() as conn:
+        with TemporaryDirectory(prefix="redocx-esign-") as work_dir, get_db() as conn:
+            from backend.src.processing.esignature.tokens import hash_token
+            token_hash=hash_token(raw_token)
+            fingerprint=hashlib.sha256(json.dumps(submission.model_dump(mode="json"),sort_keys=True,separators=(",", ":")).encode()).hexdigest()
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",("esignature:recipient:"+token_hash,))
+            receipt = _esignature_receipt(conn,raw_token,fingerprint)
+            if receipt:
+                return JSONResponse(receipt,headers={"Cache-Control":"private, no-store","Referrer-Policy":"no-referrer"})
             service = _build_esignature_service(
                 conn,
                 require_email=True,
-                require_token_access=True,
+                require_token_access=True, work_dir=work_dir,
             )
             locked_state = _esignature_owner_state_for_token(
                 service,
@@ -4992,10 +5254,14 @@ def esignature_recipient_sign_route(
                     raw_token,
                     signature=submission.signature,
                     field_values=submission.field_values,
+                    reviewed_revisions=submission.reviewed_revisions,
                     ip_address=_client_ip(http_request),
                     user_agent=_user_agent(http_request),
                 )
-            return _ensure_download_url(response)
+            result = {"envelope_id": response.result.envelope_id, "status": response.result.status.value, "signed": True}
+            with conn.cursor() as cur:
+                cur.execute("UPDATE esignature_tokens SET submission_fingerprint=%s,submission_result=%s::jsonb WHERE token_hash=%s AND purpose='sign' AND used_at_iso IS NOT NULL",(fingerprint,json.dumps(result),token_hash))
+        return JSONResponse(result, headers={"Cache-Control":"private, no-store", "Referrer-Policy":"no-referrer"})
     except HTTPException:
         raise
     except Exception as exc:
@@ -5004,12 +5270,14 @@ def esignature_recipient_sign_route(
 
 @router.get("/e-signature/completed")
 def esignature_completed_context_route(
+    http_request: Request,
     x_redocx_signing_token: str | None = Header(
         default=None,
         alias="X-ReDOCX-Signing-Token",
     ),
 ):
     raw_token = _recipient_token(x_redocx_signing_token)
+    _esignature_public_rate_limit(http_request, raw_token)
     try:
         with get_db() as conn:
             service = _build_esignature_service(
@@ -5054,6 +5322,7 @@ def esignature_completed_context_route(
 
 @router.get("/e-signature/completed/document")
 def esignature_completed_document_route(
+    http_request: Request,
     artifact: Literal["signed_pdf", "document", "certificate", "bundle"] = "signed_pdf",
     document_id: str | None = None,
     x_redocx_signing_token: str | None = Header(
@@ -5062,6 +5331,7 @@ def esignature_completed_document_route(
     ),
 ):
     raw_token = _recipient_token(x_redocx_signing_token)
+    _esignature_public_rate_limit(http_request, raw_token)
     try:
         with get_db() as conn:
             service = _build_esignature_service(

@@ -204,6 +204,16 @@ async def lifespan(app: FastAPI):
                 logging.getLogger(__name__).exception("Team staging cleanup failed")
             await asyncio.sleep(300)
     team_cleanup_task=asyncio.create_task(team_cleanup_loop())
+    async def esignature_notifications_loop():
+        from backend.esignature_notifications import dispatch_one
+        while True:
+            try:
+                did_work = await anyio.to_thread.run_sync(dispatch_one)
+                await asyncio.sleep(0.2 if did_work else 5)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("E-signature notification worker unavailable: %s", type(exc).__name__)
+                await asyncio.sleep(30)
+    esignature_notifications_task=asyncio.create_task(esignature_notifications_loop())
     try:
         staged_cleanup = start_cleanup()
         try:
@@ -227,6 +237,11 @@ async def lifespan(app: FastAPI):
             )
         yield
     finally:
+        esignature_notifications_task.cancel()
+        try:
+            await esignature_notifications_task
+        except asyncio.CancelledError:
+            pass
         team_cleanup_task.cancel()
         try:
             await team_cleanup_task

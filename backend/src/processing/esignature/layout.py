@@ -302,7 +302,7 @@ def _page_words(page: fitz.Page) -> list[dict[str, Any]]:
         clean = str(text or "").strip()
         if not clean:
             continue
-        rect = fitz.Rect(float(x0), float(y0), float(x1), float(y1))
+        rect = fitz.Rect(float(x0), float(y0), float(x1), float(y1)) * page.rotation_matrix
         words.append({"rect": rect, "text": clean})
     return words
 
@@ -318,7 +318,7 @@ def _page_small_images(page: fitz.Page) -> list[fitz.Rect]:
         bbox = info.get("bbox") if isinstance(info, Mapping) else None
         if not bbox:
             continue
-        rect = fitz.Rect(bbox)
+        rect = fitz.Rect(bbox) * page.rotation_matrix
         coverage = (rect.width * rect.height) / page_area
         # A scan/background image often covers the whole page. Treat its visual
         # ink, not the image object itself, as the collision signal.
@@ -392,7 +392,8 @@ def _page_vector_regions(page: fitz.Page) -> list[fitz.Rect]:
                     regions.append(
                         fitz.Rect(min(xs) - half, min(ys) - half, max(xs) + half, max(ys) + half)
                     )
-    return [rect & page.rect for rect in regions if not (rect & page.rect).is_empty]
+    rotated = [rect * page.rotation_matrix for rect in regions]
+    return [rect & page.rect for rect in rotated if not (rect & page.rect).is_empty]
 
 
 def _visual_ink_ratio(page: fitz.Page, rect: fitz.Rect, *, zoom: float = 1.5) -> float:
@@ -417,7 +418,7 @@ def _visual_ink_ratio(page: fitz.Page, rect: fitz.Rect, *, zoom: float = 1.5) ->
         ink = gray <= 225.0
         return float(ink.mean())
     except Exception:
-        return 0.0
+        return 1.0
 
 
 def _native_widgets(page: fitz.Page, page_number: int) -> list[dict[str, Any]]:
@@ -427,7 +428,7 @@ def _native_widgets(page: fitz.Page, page_number: int) -> list[dict[str, Any]]:
     except Exception:
         widgets = []
     for index, widget in enumerate(widgets):
-        rect = fitz.Rect(widget.rect)
+        rect = fitz.Rect(widget.rect) * page.rotation_matrix
         type_name = str(getattr(widget, "field_type_string", "") or "").lower()
         if "sign" in type_name:
             field_type = "signature"
@@ -464,7 +465,7 @@ def _horizontal_lines(page: fitz.Page) -> list[fitz.Rect]:
                 continue
             kind = item[0]
             if kind == "l" and len(item) >= 3:
-                p1, p2 = item[1], item[2]
+                p1, p2 = item[1] * page.rotation_matrix, item[2] * page.rotation_matrix
                 if abs(float(p1.y) - float(p2.y)) <= 2.0 and abs(float(p2.x) - float(p1.x)) >= 70.0:
                     lines.append(
                         fitz.Rect(
@@ -475,7 +476,7 @@ def _horizontal_lines(page: fitz.Page) -> list[fitz.Rect]:
                         )
                     )
             elif kind == "re" and len(item) >= 2:
-                rect = fitz.Rect(item[1])
+                rect = fitz.Rect(item[1]) * page.rotation_matrix
                 if rect.width >= 70.0 and rect.height <= 4.0:
                     lines.append(rect)
     return lines
@@ -752,6 +753,18 @@ def analyze_field_collisions(pdf: fitz.Document, fields: Sequence[Any]) -> list[
             native_name = _native_widget_name(field)
             native_match = native_by_name.get(native_name) if native_name else None
             kinds: list[str] = []
+            if native_name:
+                if native_match is None:
+                    kinds.append("invalid_native_widget")
+                else:
+                    widget_rect = _fitz_rect_from_data(page.rect, native_match["rectangle"])
+                    overlap = _intersection_area(rect, widget_rect)
+                    if overlap / max(1.0, rect.width * rect.height, widget_rect.width * widget_rect.height) < 0.90:
+                        kinds.append("native_widget_mismatch")
+                    field_type = _field_type(field)
+                    widget_type = native_match["field_type"]
+                    if not (widget_type == field_type or (widget_type == "text" and field_type in {"text","name","email","date_signed"})):
+                        kinds.append("native_widget_type_mismatch")
             if text_hits:
                 kinds.append("text")
             if image_hit:

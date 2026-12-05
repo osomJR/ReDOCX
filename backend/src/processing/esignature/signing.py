@@ -83,7 +83,7 @@ def normalized_rect_to_fitz(page: fitz.Page, rectangle: PdfRectangle) -> fitz.Re
     y0 = page_rect.y0 + rectangle.y * page_rect.height
     x1 = x0 + rectangle.width * page_rect.width
     y1 = y0 + rectangle.height * page_rect.height
-    return fitz.Rect(x0, y0, x1, y1)
+    return fitz.Rect(x0, y0, x1, y1) * page.derotation_matrix
 
 
 def _rgb_from_hex(value: str) -> tuple[float, float, float]:
@@ -174,15 +174,27 @@ def _insert_textbox(
     color: tuple[float, float, float] = (0, 0, 0),
     align: int = 0,
 ) -> None:
-    page.insert_textbox(
-        rect,
-        text,
-        fontsize=fontsize,
-        fontname=DEFAULT_FONT_NAME,
-        color=color,
-        align=align,
-        overlay=True,
-    )
+    if not text.strip():
+        return
+    # Existing Debian font package in the supplied Dockerfile. Never silently
+    # substitute missing glyphs (e.g. legal names with unsupported characters).
+    font_path = Path(os.getenv("ESIGN_TEXT_FONT_PATH", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+    if font_path.is_file():
+        font = fitz.Font(fontfile=str(font_path))
+        font_args = {"fontname": "RedocxSign", "fontfile": str(font_path)}
+    else:
+        font = fitz.Font(fontname="helv")
+        font_args = {"fontname": DEFAULT_FONT_NAME}
+    if any(not font.has_glyph(ord(ch), fallback=False) for ch in text if ch not in "\r\n\t"):
+        raise PdfSigningError("A signing field contains characters unsupported by the configured signing font.")
+    size = max(7.0, float(fontsize))
+    while size >= 7.0:
+        remaining = page.insert_textbox(rect, text, fontsize=size, color=color,
+            align=align, overlay=True, rotate=page.rotation, **font_args)
+        if remaining >= 0:
+            return
+        size -= 0.5
+    raise PdfSigningError("A signing field cannot fit legibly in its rectangle. Enlarge the field or shorten the value.")
 
 
 def _apply_signature_to_rect(
@@ -200,10 +212,12 @@ def _apply_signature_to_rect(
     image_path = _signature_image_path(signature, resolver=resolver, workdir=workdir)
     if image_path is not None:
         try:
-            page.insert_image(rect, filename=str(image_path), keep_proportion=True, overlay=True)
+            xref = page.insert_image(rect, filename=str(image_path), keep_proportion=True, overlay=True, rotate=page.rotation)
+            if xref <= 0:
+                raise PdfSigningError("Signature image was not inserted.")
             return
         except Exception as exc:
-            raise PdfSigningError(f"Could not insert signature image: {image_path}") from exc
+            raise PdfSigningError("Could not insert signature image.") from exc
 
     # Typed signatures are rendered as text. Image-backed signatures must have
     # resolved successfully above and must never silently degrade to typed text.
@@ -290,7 +304,7 @@ def _field_text_value(
     if field.field_type == ESignatureFieldType.email:
         return signer_email
 
-    key = field.field_id or field.label or f"{field.field_type.value}:{field.page_number}"
+    key = field.field_id or field.label or f"{field.document_id or 'document_1'}:{field.field_type.value}:{field.page_number}"
     if key in values:
         return str(values[key])
     if field.default_value is not None:
@@ -315,7 +329,7 @@ def _typed_signature_for_field(
     if signature.signature_type != SignatureRepresentationType.typed:
         return signature
 
-    key = field.field_id or field.label or f"{field.field_type.value}:{field.page_number}"
+    key = field.field_id or field.label or f"{field.document_id or 'document_1'}:{field.field_type.value}:{field.page_number}"
     explicit = str(values.get(key, "")).strip()
     if explicit:
         if len(explicit) > 200:
@@ -348,6 +362,7 @@ def apply_signer_fields_to_pdf(
     values: Optional[Mapping[str, str]] = None,
     signed_at_iso: Optional[str] = None,
     storage_key_resolver: Optional[StorageKeyResolver] = None,
+    expected_source_sha256: Optional[str] = None,
 ) -> SignedPdfArtifact:
     """
     Apply the fields assigned to one signer to a new PDF.
@@ -373,6 +388,8 @@ def apply_signer_fields_to_pdf(
         workdir = Path(tmp)
         working = workdir / source.name
         shutil.copy2(source, working)
+        if expected_source_sha256 and sha256_file(working) != expected_source_sha256:
+            raise PdfSigningError("The PDF revision failed integrity verification.")
 
         with fitz.open(working) as pdf:
             if bool(getattr(pdf, "needs_pass", False)):
@@ -424,7 +441,10 @@ def apply_signer_fields_to_pdf(
                         raise PdfSigningError(
                             f"Required checkbox '{field.label or field.field_id or 'checkbox'}' must be checked."
                         )
-                    if native_widget is None or not _fill_native_checkbox_widget(native_widget, checked):
+                    if native_widget is not None:
+                        if not _fill_native_checkbox_widget(native_widget, checked):
+                            raise PdfSigningError("Could not fill native checkbox.")
+                    else:
                         _apply_checkbox(page, rect, checked)
                     applied += 1
                     continue
@@ -432,7 +452,10 @@ def apply_signer_fields_to_pdf(
                 text = _field_text_value(field, signer_name=signer_name, signer_email=normalized_email, signed_at_iso=signed_at, values=value_map)
                 if field.required and not str(text).strip():
                     raise PdfSigningError(f"Required field '{field.label or field.field_id or field.field_type.value}' is empty.")
-                if native_widget is None or not _fill_native_text_widget(native_widget, str(text)):
+                if native_widget is not None:
+                    if not _fill_native_text_widget(native_widget, str(text)):
+                        raise PdfSigningError("Could not fill native text field.")
+                else:
                     _insert_textbox(page, rect, str(text), fontsize=max(7, min(14, rect.height * 0.42)))
                 applied += 1
 

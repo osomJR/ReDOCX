@@ -2513,6 +2513,7 @@ class ESignatureAuditEventType(str, Enum):
     field_added = "field_added"
     envelope_sent = "envelope_sent"
     email_sent = "email_sent"
+    email_queued = "email_queued"
     signer_viewed = "signer_viewed"
     signer_consented = "signer_consented"
     signer_signed = "signer_signed"
@@ -2532,6 +2533,7 @@ class ESignatureAuditEvent(BaseModel):
     document_id: Optional[NonEmptyStr] = None
     document_sha256: Optional[SHA256Hex] = None
     created_at_iso: NonEmptyStr
+    consent_version: Optional[NonEmptyStr] = None
 
 
 class ESignatureStepPreview(BaseModel):

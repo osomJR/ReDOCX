@@ -180,6 +180,8 @@ def envelope_state_from_json(payload: Mapping[str, Any]) -> EnvelopeState:
         owner_email=data.get("owner_email"),
         owner_user_id=data.get("owner_user_id"),
         owner_organization_id=data.get("owner_organization_id"),
+        certificate_sha256=data.get("certificate_sha256"),
+        bundle_sha256=data.get("bundle_sha256"),
         source_request=(
             AnalyzerRequest.model_validate(data["source_request"])
             if data.get("source_request") is not None
@@ -365,10 +367,27 @@ class PostgresEnvelopeRepository:
 
     def _replace_audit_events(self, cur: Any, state: EnvelopeState) -> None:
         cur.execute(
-            "DELETE FROM esignature_audit_events WHERE envelope_id = %s",
+            "SELECT event_id, previous_event_hash, event_hash, event_json FROM esignature_audit_events WHERE envelope_id = %s",
             (state.envelope_id,),
         )
-        for ledger_entry in build_hash_chain(state.audit_events):
+        existing = {row[0]: (row[1], row[2], _loads_jsonb(row[3])) for row in cur.fetchall()}
+        entries = build_hash_chain(state.audit_events)
+        if set(existing) - {entry.event.event_id for entry in entries}:
+            raise ESignaturePersistenceError("Audit history cannot be removed.")
+        seen_new = False
+        for ledger_entry in entries:
+            prior = existing.get(ledger_entry.event.event_id)
+            if prior is not None:
+                if seen_new or ESignatureAuditEvent.model_validate(prior[2]) != ledger_entry.event:
+                    raise ESignaturePersistenceError("Existing audit evidence does not match the immutable chain.")
+                if prior[0] is None and prior[1] is None:
+                    # Pre-027 legacy rows: add hashes only, never change historical event content.
+                    cur.execute("UPDATE esignature_audit_events SET previous_event_hash=%s,event_hash=%s WHERE event_id=%s AND envelope_id=%s AND event_hash IS NULL",
+                        (ledger_entry.previous_hash,ledger_entry.event_hash,ledger_entry.event.event_id,state.envelope_id))
+                elif prior[0] != ledger_entry.previous_hash or prior[1] != ledger_entry.event_hash:
+                    raise ESignaturePersistenceError("Existing audit hash chain does not match.")
+                continue
+            seen_new = True
             event = ledger_entry.event
             payload = _model_dump(event)
             _execute_json(
@@ -389,18 +408,6 @@ class PostgresEnvelopeRepository:
                     event_json
                 )
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                ON CONFLICT (event_id) DO UPDATE SET
-                    envelope_id = EXCLUDED.envelope_id,
-                    event_type = EXCLUDED.event_type,
-                    actor_email = EXCLUDED.actor_email,
-                    ip_address = EXCLUDED.ip_address,
-                    user_agent = EXCLUDED.user_agent,
-                    document_id = EXCLUDED.document_id,
-                    document_sha256 = EXCLUDED.document_sha256,
-                    previous_event_hash = EXCLUDED.previous_event_hash,
-                    event_hash = EXCLUDED.event_hash,
-                    created_at_iso = EXCLUDED.created_at_iso,
-                    event_json = EXCLUDED.event_json
                 """,
                 (
                     event.event_id,
@@ -660,16 +667,17 @@ class PostgresSigningTokenRepository:
                     token_hash,
                     expires_at_iso,
                     used_at_iso,
-                    revoked_at_iso
+                    revoked_at_iso, purpose
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (token_id) DO UPDATE SET
                     envelope_id = EXCLUDED.envelope_id,
                     signer_email = EXCLUDED.signer_email,
                     token_hash = EXCLUDED.token_hash,
                     expires_at_iso = EXCLUDED.expires_at_iso,
                     used_at_iso = EXCLUDED.used_at_iso,
-                    revoked_at_iso = EXCLUDED.revoked_at_iso
+                    revoked_at_iso = EXCLUDED.revoked_at_iso,
+                    purpose = EXCLUDED.purpose
                 """,
                 (
                     token.token_id,
@@ -679,6 +687,7 @@ class PostgresSigningTokenRepository:
                     token.expires_at_iso,
                     token.used_at_iso,
                     token.revoked_at_iso,
+                    token.purpose,
                 ),
             )
 
@@ -707,7 +716,7 @@ class PostgresSigningTokenRepository:
                     token_hash,
                     expires_at_iso,
                     used_at_iso,
-                    revoked_at_iso
+                    revoked_at_iso, purpose
                 FROM esignature_tokens
                 WHERE token_hash = %s
                 LIMIT 1
@@ -752,6 +761,7 @@ class PostgresSigningTokenRepository:
                   AND signer_email = %s
                   AND used_at_iso IS NULL
                   AND revoked_at_iso IS NULL
+                  AND purpose = 'sign'
                 """,
                 (revoked_at, envelope_id, signer_email.strip().lower()),
             )
@@ -767,6 +777,7 @@ class PostgresSigningTokenRepository:
                 expires_at_iso=str(row["expires_at_iso"]),
                 used_at_iso=row.get("used_at_iso"),
                 revoked_at_iso=row.get("revoked_at_iso"),
+                purpose=str(row["purpose"]),
             )
 
         return StoredSigningToken(
@@ -777,6 +788,7 @@ class PostgresSigningTokenRepository:
             expires_at_iso=str(row[4]),
             used_at_iso=row[5],
             revoked_at_iso=row[6],
+            purpose=str(row[7]),
         )
 
 

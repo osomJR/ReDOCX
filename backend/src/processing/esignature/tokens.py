@@ -11,6 +11,7 @@ Production rule:
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import base64
 import hashlib
 import hmac
 import os
@@ -34,6 +35,7 @@ class SigningToken:
     raw_token: str
     token_hash: str
     expires_at_iso: str
+    purpose: str = "sign"
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class StoredSigningToken:
     expires_at_iso: str
     used_at_iso: Optional[str] = None
     revoked_at_iso: Optional[str] = None
+    purpose: str = "sign"
 
 
 def utcnow() -> datetime:
@@ -100,6 +103,13 @@ def is_expired(expires_at_iso: str, *, now: Optional[datetime] = None) -> bool:
     return (now or utcnow()) >= expires_at
 
 
+def derive_delivery_token(token_id: str, *, secret: str, purpose: str) -> str:
+    if len(secret.strip()) < 32 or purpose not in {"sign", "complete"}:
+        raise ValueError("Invalid signing token configuration.")
+    digest = hmac.new(secret.strip().encode(), ("redocx:esign:delivery:v1:" + purpose + ":" + token_id).encode(), hashlib.sha384).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
 def create_signing_token(
     *,
     envelope_id: str,
@@ -107,18 +117,25 @@ def create_signing_token(
     expires_in_days: int = DEFAULT_SIGNING_TOKEN_TTL_DAYS,
     expires_at_iso: Optional[str] = None,
     secret: Optional[str] = None,
+    purpose: str = "sign",
+    recoverable_for_delivery: bool = False,
 ) -> SigningToken:
-    raw = generate_raw_token()
+    if purpose not in {"sign", "complete"}:
+        raise ValueError("Invalid token purpose.")
+    token_id = f"tok_{uuid4().hex}"
+    raw = (derive_delivery_token(token_id, secret=_pepper(secret), purpose=purpose)
+           if recoverable_for_delivery else generate_raw_token())
     resolved_expiry = expires_at_iso or iso_in_days(expires_in_days)
     if is_expired(resolved_expiry):
         raise ValueError("Signing token expiry must be in the future.")
     return SigningToken(
-        token_id=f"tok_{uuid4().hex}",
+        token_id=token_id,
         envelope_id=envelope_id,
         signer_email=signer_email.strip().lower(),
         raw_token=raw,
         token_hash=hash_token(raw, secret=secret),
         expires_at_iso=resolved_expiry,
+        purpose=purpose,
     )
 
 
@@ -129,6 +146,7 @@ def to_stored_token(token: SigningToken) -> StoredSigningToken:
         signer_email=token.signer_email,
         token_hash=token.token_hash,
         expires_at_iso=token.expires_at_iso,
+        purpose=token.purpose,
     )
 
 
@@ -160,6 +178,7 @@ def mark_token_used(stored: StoredSigningToken, *, used_at_iso: Optional[str] = 
         expires_at_iso=stored.expires_at_iso,
         used_at_iso=used_at_iso or utcnow_iso(),
         revoked_at_iso=stored.revoked_at_iso,
+        purpose=stored.purpose,
     )
 
 
@@ -202,6 +221,7 @@ __all__ = [
     "iso_in_days",
     "is_expired",
     "create_signing_token",
+    "derive_delivery_token",
     "to_stored_token",
     "validate_stored_token",
     "mark_token_used",

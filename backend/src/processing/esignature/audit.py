@@ -53,6 +53,7 @@ def create_audit_event(
     document_sha256: Optional[str] = None,
     created_at_iso: Optional[str] = None,
     event_id: Optional[str] = None,
+    consent_version: Optional[str] = None,
 ) -> ESignatureAuditEvent:
     return ESignatureAuditEvent(
         event_id=event_id or f"evt_{uuid4().hex}",
@@ -63,6 +64,7 @@ def create_audit_event(
         document_id=document_id.strip() if isinstance(document_id, str) and document_id.strip() else None,
         document_sha256=document_sha256.lower() if isinstance(document_sha256, str) and document_sha256 else None,
         created_at_iso=created_at_iso or utcnow_iso(),
+        consent_version=consent_version,
     )
 
 
@@ -89,6 +91,7 @@ def event_payload_for_hash(event: ESignatureAuditEvent) -> dict[str, object]:
         "document_id": event.document_id,
         "document_sha256": event.document_sha256,
         "created_at_iso": event.created_at_iso,
+        **({"consent_version": event.consent_version} if event.consent_version else {}),
     }
 
 

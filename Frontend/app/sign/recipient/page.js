@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useLanguage } from "@/components/language_provider";
 import { fetchReDOCXDownload } from "@/lib/direct_download_client";
 import {
@@ -10,6 +10,15 @@ import {
 import { CheckCircle2, FileSignature, Loader2, ShieldCheck } from "lucide-react";
 
 
+
+async function verifiedDocumentBlob(response, expectedHash) {
+  const blob = await response.blob();
+  if (!/^[0-9a-f]{64}$/.test(expectedHash || "")) throw new Error("Document revision is unavailable.");
+  const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+  const actual = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2,"0")).join("");
+  if (actual !== expectedHash) throw new Error("The document changed. Reload and review the latest version.");
+  return blob;
+}
 
 const TOKEN_SESSION_KEY = "redocx:recipient-signing-token";
 
@@ -71,6 +80,11 @@ export default function RecipientSigningPage() {
   const [documentUrl, setDocumentUrl] = useState("");
   const [activeDocumentId, setActiveDocumentId] = useState("");
   const [reviewedDocumentIds, setReviewedDocumentIds] = useState([]);
+  const [verifiedDocumentId, setVerifiedDocumentId] = useState("");
+  const [documentLoading, setDocumentLoading] = useState(false);
+  const documentSequence = useRef(0);
+  const signingLock = useRef(false);
+  const [reviewError, setReviewError] = useState("");
   const [fieldValues, setFieldValues] = useState({});
   const [signatureName, setSignatureName] = useState("");
   const [initials, setInitials] = useState("");
@@ -100,6 +114,7 @@ export default function RecipientSigningPage() {
           headers,
         });
         const nextContext = await responsePayload(contextResponse);
+        if (nextContext?.signed) { setResult(nextContext); window.sessionStorage.removeItem(TOKEN_SESSION_KEY); return; }
         setContext(nextContext);
         const signerName = nextContext?.signer?.name || "";
         setSignatureName(signerName);
@@ -131,8 +146,10 @@ export default function RecipientSigningPage() {
         if (!documentResponse.ok) {
           await responsePayload(documentResponse);
         }
-        setDocumentUrl(URL.createObjectURL(await documentResponse.blob()));
-        setReviewedDocumentIds([firstDocument.document_id]);
+        const blob = await verifiedDocumentBlob(documentResponse, firstDocument.sha256);
+        if (controller.signal.aborted) return;
+        setDocumentUrl(URL.createObjectURL(blob));
+        setVerifiedDocumentId(firstDocument.document_id);
       } catch (caught) {
         if (caught?.name !== "AbortError") {
           setError(resolveErrorMessage(caught, language, "SIGNING_LINK_INVALID"));
@@ -156,8 +173,11 @@ export default function RecipientSigningPage() {
   );
 
   async function selectDocument(documentId) {
-    if (!token || documentId === activeDocumentId) return;
+    if (!token || (documentId === activeDocumentId && verifiedDocumentId === documentId)) return;
+    const sequence = ++documentSequence.current;
+    setDocumentLoading(true);
     setError("");
+    setReviewError("");
     try {
       const response = await fetchReDOCXDownload(
         `/api/sign/recipient/document?document_id=${encodeURIComponent(documentId)}`,
@@ -168,14 +188,19 @@ export default function RecipientSigningPage() {
         },
       );
       if (!response.ok) await responsePayload(response);
-      setDocumentUrl(URL.createObjectURL(await response.blob()));
+      const document = context.documents.find(d => d.document_id === documentId);
+      const blob = await verifiedDocumentBlob(response, document?.sha256);
+      if (sequence !== documentSequence.current) return;
+      setDocumentUrl(URL.createObjectURL(blob));
       setActiveDocumentId(documentId);
-      setReviewedDocumentIds((current) =>
-        current.includes(documentId) ? current : [...current, documentId],
-      );
+      setVerifiedDocumentId(documentId);
     } catch (caught) {
-      setError(resolveErrorMessage(caught, language, "SIGNING_LINK_INVALID"));
-    }
+      if (sequence === documentSequence.current) {
+        setError(resolveErrorMessage(caught, language, "SIGNING_LINK_INVALID"));
+        setReviewError(language === "fr" ? "Rechargez la page si le document a changé." : "Reload this page if the document has changed.");
+        setConsent(false);
+      }
+    } finally { if (sequence === documentSequence.current) setDocumentLoading(false); }
   }
 
   const signableFields = useMemo(
@@ -199,6 +224,7 @@ export default function RecipientSigningPage() {
 
   async function submitSignature(event) {
     event.preventDefault();
+    if (signingLock.current || documentLoading) return;
     setError("");
 
     if (!signableField) {
@@ -247,6 +273,7 @@ export default function RecipientSigningPage() {
         field.field_type === "initials" ? initials.trim() : signatureName.trim();
     }
 
+    signingLock.current = true;
     setSubmitting(true);
     try {
       const response = await fetch("/api/sign/recipient", {
@@ -267,6 +294,7 @@ export default function RecipientSigningPage() {
             rectangle: signableField.rectangle,
           },
           field_values: submittedFieldValues,
+          reviewed_revisions: Object.fromEntries(context.documents.map(d => [d.document_id, d.sha256])),
         }),
       });
       setResult(await responsePayload(response));
@@ -275,6 +303,7 @@ export default function RecipientSigningPage() {
     } catch (caught) {
       setError(resolveErrorMessage(caught, language, "SIGNATURE_APPLY_FAILED"));
     } finally {
+      signingLock.current = false;
       setSubmitting(false);
     }
   }
@@ -341,6 +370,7 @@ export default function RecipientSigningPage() {
                   <button
                     key={document.document_id}
                     type="button"
+                    disabled={submitting || documentLoading}
                     onClick={() => selectDocument(document.document_id)}
                     className={`shrink-0 rounded-xl border px-3 py-2 text-left text-xs ${
                       document.document_id === activeDocumentId
@@ -356,6 +386,8 @@ export default function RecipientSigningPage() {
                 ))}
               </nav>
             ) : null}
+            {documentLoading ? <p className="p-4" role="status">{t.loading}</p> : null}
+            {reviewError ? <p className="p-4 text-sm" role="alert">{reviewError}</p> : null}
             {documentUrl ? (
               <iframe
                 title={activeDocument?.filename || context.document_filename}
@@ -363,6 +395,15 @@ export default function RecipientSigningPage() {
                 className="h-[72vh] w-full bg-white"
               />
             ) : null}
+            {documentUrl && verifiedDocumentId === activeDocumentId ? <div className="p-4 space-y-3">
+              <a href={documentUrl} target="_blank" rel="noopener noreferrer" className="underline text-sm">{language === "fr" ? "Ouvrir le PDF séparément" : "Open PDF separately"}</a>
+              <label className="flex gap-2 text-sm"><input type="checkbox" disabled={submitting || documentLoading}
+                checked={reviewedDocumentIds.includes(activeDocumentId)}
+                onChange={event => { const checked = event.target.checked; setReviewedDocumentIds(current => checked ? [...new Set([...current,activeDocumentId])] : current.filter(id => id !== activeDocumentId)); setConsent(false); }} />
+                {language === "fr" ? "J’ai examiné ce document." : "I have reviewed this document."}
+              </label>
+              <p className="text-xs app-text-muted">{reviewedDocumentIds.length}/{context.documents.length}</p>
+            </div> : null}
           </section>
 
           <form onSubmit={submitSignature} className="space-y-5">
@@ -466,12 +507,12 @@ export default function RecipientSigningPage() {
                 checked={consent}
                 onChange={(event) => setConsent(event.target.checked)}
               />
-              {t.consent}
+              {language === "fr" ? "Je confirme avoir examiné tous les documents et je consens à les signer électroniquement." : "I confirm that I have reviewed all documents and consent to signing them electronically."}
             </label>
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || documentLoading || !consent || reviewedDocumentIds.length !== (context?.documents?.length || 1)}
               className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--app-button-bg)] px-5 py-4 font-semibold text-[var(--app-button-text)] disabled:opacity-60"
             >
               {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
