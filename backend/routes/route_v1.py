@@ -174,7 +174,7 @@ from backend.src.processing.pdf_tools.source_text import (
 from backend.src.workflow_router import WorkflowRouter
 from backend.src.esignature_service import ESignatureService, ESignatureServiceConfig
 from backend.src.processing.esignature.layout import analyze_esignature_pdf
-from backend.src.processing.esignature.pades import PAdESConfig
+from backend.src.processing.esignature.pades import PAdESConfig, PAdESConfigurationError
 from backend.src.storage.artifacts import (
     LocalArtifactStorage,
     artifact_owner_context,
@@ -887,6 +887,8 @@ def _run_request(
         raise
     except TypeError as exc:
         raise _bad_request(str(exc)) from exc
+    except PAdESConfigurationError as exc:
+        raise _esignature_seal_configuration_error(exc) from exc
     except RuntimeError as exc:
         if getattr(request, "action", None) == FeatureType.compliance and isinstance(
             exc, (RuleRegistryError, EvidenceExtractionError, ComplianceEvaluationError, ComplianceRenderError)
@@ -4574,7 +4576,7 @@ def _build_esignature_service(
     )
 
     if require_pades and not pades_config.enabled:
-        raise RuntimeError("E-signature sealing is not configured. Contact ReDOCX support.")
+        raise PAdESConfigurationError("ESIGN_PADES_ENABLED must be true to complete E-signature operations.")
     work_root = Path(work_dir) if work_dir else artifact_dir / "work"
     return ESignatureService(
         config=ESignatureServiceConfig(
@@ -4646,7 +4648,19 @@ def _esignature_receipt(conn, raw_token, fingerprint=None):
     return json.loads(row[5]) if isinstance(row[5],str) else row[5]
 
 
+def _esignature_seal_configuration_error(exc: PAdESConfigurationError) -> HTTPException:
+    # Keep variable-level diagnostics in operator logs; never expose credential
+    # values, certificate locations or provider details to a signer.
+    logger.error("E-signature seal configuration unavailable: %s", exc)
+    return HTTPException(status_code=503, detail={
+        "error": "esignature_seal_not_configured",
+        "message": "Secure E-Signature sealing is not configured.",
+    })
+
+
 def _recipient_http_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, PAdESConfigurationError):
+        return _esignature_seal_configuration_error(exc)
     message = str(exc).lower()
     if isinstance(exc, KeyError) or any(
         token in message for token in ("expired", "revoked", "already been used")
@@ -4960,6 +4974,8 @@ def esignature_route(
         raise
     except (ValidationError, TypeError, ValueError) as exc:
         raise _bad_request(f"Invalid e-signature request: {exc}") from exc
+    except PAdESConfigurationError as exc:
+        raise _esignature_seal_configuration_error(exc) from exc
     except RuntimeError as exc:
         raise _service_unavailable(str(exc)) from exc
     finally:

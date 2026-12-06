@@ -11,11 +11,15 @@ This module deliberately fails closed. A PDF is never described as PAdES-signed
 unless pyHanko validates its integrity, CMS signature and X.509 trust chain.
 """
 
-from dataclasses import dataclass
+from base64 import b64decode
+from binascii import Error as Base64Error
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import re
 from typing import Iterable, Optional
 from urllib.parse import urlsplit
@@ -57,8 +61,27 @@ def _secret_from_env_or_file(*, value_name: str, file_name: str) -> Optional[str
         path = Path(secret_file).expanduser()
         if not path.is_file():
             raise PAdESConfigurationError(f"{file_name} does not identify a file.")
-        return path.read_text(encoding="utf-8").rstrip("\r\n")
+        try:
+            return path.read_text(encoding="utf-8").rstrip("\r\n")
+        except (OSError, UnicodeError):
+            raise PAdESConfigurationError(f"{file_name} could not be read.") from None
     return direct
+
+
+def _optional_base64_secret(name: str, *, max_bytes: int) -> Optional[bytes]:
+    raw = os.getenv(name, "")
+    if not raw.strip():
+        return None
+    # Bound the encoded size before allocating decoded credential material.
+    if len(raw) > 2 * max_bytes:
+        raise PAdESConfigurationError(f"{name} exceeds the supported size limit.")
+    try:
+        decoded = b64decode("".join(raw.split()), validate=True)
+    except (Base64Error, ValueError):
+        raise PAdESConfigurationError(f"{name} must contain valid base64.") from None
+    if not decoded or len(decoded) > max_bytes:
+        raise PAdESConfigurationError(f"{name} has an invalid decoded size.")
+    return decoded
 
 
 def _path_list(raw: str) -> tuple[str, ...]:
@@ -86,7 +109,7 @@ class PAdESConfig:
     enabled: bool
     profile: PAdESProfile
     pkcs12_path: Optional[str]
-    pkcs12_password: Optional[str]
+    pkcs12_password: Optional[str] = field(repr=False)
     tsa_url: Optional[str]
     trust_root_paths: tuple[str, ...]
     allow_revocation_fetching: bool = True
@@ -96,6 +119,8 @@ class PAdESConfig:
     reason: str = "ReDOCX envelope completion seal"
     location: Optional[str] = None
     contact_info: Optional[str] = None
+    pkcs12_data: Optional[bytes] = field(default=None, repr=False)
+    trust_root_data: Optional[bytes] = field(default=None, repr=False)
 
     @classmethod
     def disabled(cls) -> "PAdESConfig":
@@ -161,6 +186,8 @@ class PAdESConfig:
             or "ReDOCX envelope completion seal",
             location=os.getenv("ESIGN_PADES_LOCATION", "").strip() or None,
             contact_info=os.getenv("ESIGN_PADES_CONTACT_INFO", "").strip() or None,
+            pkcs12_data=_optional_base64_secret("ESIGN_PADES_PKCS12_BASE64", max_bytes=1024 * 1024),
+            trust_root_data=_optional_base64_secret("ESIGN_PADES_TRUST_ROOTS_BASE64", max_bytes=2 * 1024 * 1024),
         )
         config.validate(production=production)
         return config
@@ -173,13 +200,16 @@ class PAdESConfig:
                 )
             return
 
-        if not self.pkcs12_path:
-            raise PAdESConfigurationError("ESIGN_PADES_PKCS12_PATH is required.")
-        pfx = Path(self.pkcs12_path).expanduser()
-        if not pfx.is_file():
-            raise PAdESConfigurationError(
-                "ESIGN_PADES_PKCS12_PATH does not identify a readable PKCS#12 file."
-            )
+        if self.pkcs12_path and self.pkcs12_data is not None:
+            raise PAdESConfigurationError("Configure only one of ESIGN_PADES_PKCS12_PATH or ESIGN_PADES_PKCS12_BASE64.")
+        if not self.pkcs12_path and not self.pkcs12_data:
+            raise PAdESConfigurationError("ESIGN_PADES_PKCS12_PATH or ESIGN_PADES_PKCS12_BASE64 is required.")
+        if self.pkcs12_path:
+            pfx = Path(self.pkcs12_path).expanduser()
+            if not pfx.is_file() or not os.access(pfx, os.R_OK):
+                raise PAdESConfigurationError(
+                    "ESIGN_PADES_PKCS12_PATH does not identify a readable PKCS#12 file."
+                )
 
         timestamp_profiles = {
             PAdESProfile.baseline_t,
@@ -194,15 +224,16 @@ class PAdESConfig:
             raise PAdESConfigurationError(
                 "ESIGN_PADES_REQUIRE_TRUSTED_CERTIFICATE must remain true."
             )
-        if not self.trust_root_paths:
+        if self.trust_root_paths and self.trust_root_data is not None:
+            raise PAdESConfigurationError("Configure only one of ESIGN_PADES_TRUST_ROOTS or ESIGN_PADES_TRUST_ROOTS_BASE64.")
+        if not self.trust_root_paths and not self.trust_root_data:
             raise PAdESConfigurationError(
-                "ESIGN_PADES_TRUST_ROOTS is required for explicit document-signing trust."
+                "ESIGN_PADES_TRUST_ROOTS or ESIGN_PADES_TRUST_ROOTS_BASE64 is required for explicit document-signing trust."
             )
         for root in self.trust_root_paths:
-            if not Path(root).expanduser().is_file():
-                raise PAdESConfigurationError(
-                    f"Configured PAdES trust root is not readable: {root}"
-                )
+            path = Path(root).expanduser()
+            if not path.is_file() or not os.access(path, os.R_OK):
+                raise PAdESConfigurationError("A configured PAdES trust root is not readable.")
         if self.revocation_mode not in {"soft-fail", "hard-fail", "require"}:
             raise PAdESConfigurationError(
                 "ESIGN_PADES_REVOCATION_MODE must be soft-fail, hard-fail, or require."
@@ -225,6 +256,32 @@ class PAdESConfig:
             raise PAdESConfigurationError(
                 "ESIGN_PADES_TSA_TIMEOUT_SECONDS must be between 1 and 30."
             )
+
+
+def _write_private_credential(path: Path, data: bytes) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(data)
+
+
+@contextmanager
+def _credential_paths(config: PAdESConfig):
+    """Materialize optional env secrets only while the local signer loads them."""
+    paths = tuple(str(Path(p).expanduser()) for p in config.trust_root_paths)
+    pfx = Path(config.pkcs12_path).expanduser() if config.pkcs12_path else None
+    if config.pkcs12_data is None and config.trust_root_data is None:
+        yield pfx, paths
+        return
+    with TemporaryDirectory(prefix="redocx-pades-credentials-") as directory:
+        root = Path(directory)
+        if config.pkcs12_data is not None:
+            pfx = root / "signing.p12"
+            _write_private_credential(pfx, config.pkcs12_data)
+        if config.trust_root_data is not None:
+            trust = root / "trust.pem"
+            _write_private_credential(trust, config.trust_root_data)
+            paths = (str(trust),)
+        yield pfx, paths
 
 
 def _load_runtime():
@@ -302,25 +359,30 @@ def sign_pdf_pades(
         ValidationContext,
     ) = _load_runtime()
 
-    roots = list(load_certs_from_pemder(config.trust_root_paths))
-    validation_context = ValidationContext(
-        trust_roots=roots,
-        allow_fetching=config.allow_revocation_fetching,
-        revocation_mode=config.revocation_mode,
-    )
     passphrase = (
         config.pkcs12_password.encode("utf-8")
         if config.pkcs12_password is not None
         else None
     )
-    signer = signers.SimpleSigner.load_pkcs12(
-        pfx_file=Path(config.pkcs12_path or "").expanduser(),
-        passphrase=passphrase,
-    )
-    if signer is None:
+    try:
+        with _credential_paths(config) as (pfx_file, trust_paths):
+            roots = list(load_certs_from_pemder(trust_paths))
+            signer = signers.SimpleSigner.load_pkcs12(
+                pfx_file=pfx_file,
+                passphrase=passphrase,
+            )
+    except Exception:
+        # Do not chain library errors that might include temporary paths or data.
+        raise PAdESConfigurationError("The configured PAdES certificate, password or trust roots could not be loaded.") from None
+    if signer is None or not roots:
         raise PAdESConfigurationError(
-            "The configured PKCS#12 file or password could not be loaded."
+            "The configured PKCS#12 file, password or trust roots could not be loaded."
         )
+    validation_context = ValidationContext(
+        trust_roots=roots,
+        allow_fetching=config.allow_revocation_fetching,
+        revocation_mode=config.revocation_mode,
+    )
 
     timestamped = config.profile != PAdESProfile.baseline_b
     embed_validation_info = config.profile in {

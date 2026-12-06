@@ -2901,6 +2901,8 @@ export const esignaturePageTranslations = {
     addSuggestion: "Add field",
     resizeField: "Resize field",
     layoutFailed: "Could not analyze the PDF layout.",
+    previewImageLoading: "Loading the document preview…",
+    previewImageFailed: "The document preview could not be displayed. Select Check field placement to retry.",
     collisionBlocking:
       "One or more signing fields overlap existing PDF content or another field. Move them to clear space or add a signature page before sending.",
     fieldType: "What should be entered?",
@@ -3033,6 +3035,8 @@ export const esignaturePageTranslations = {
     addSuggestion: "Ajouter le champ",
     resizeField: "Redimensionner le champ",
     layoutFailed: "Impossible d’analyser la mise en page du PDF.",
+    previewImageLoading: "Chargement de l’aperçu du document…",
+    previewImageFailed: "Impossible d’afficher l’aperçu du document. Sélectionnez Vérifier le placement pour réessayer.",
     collisionBlocking:
       "Un ou plusieurs champs chevauchent du contenu PDF existant ou un autre champ. Déplacez-les vers une zone libre ou ajoutez une page de signature avant l’envoi.",
     fieldType: "Que faut-il saisir ?",
@@ -5073,6 +5077,7 @@ export const errorTranslations = {
     FEATURE_NOT_AVAILABLE:
       "This feature isn't available for the current account or plan.",
     FEATURE_NOT_CONFIGURED: "This feature is temporarily unavailable.",
+    ESIGNATURE_SEAL_NOT_CONFIGURED: "Secure E-Signature sealing is not configured. Contact ReDOCX support. No new signing operation was completed.",
     RATE_LIMIT_EXCEEDED:
       "You've reached a usage limit for this operation. Please try again later.",
     RATE_LIMIT_UNAVAILABLE:
@@ -5320,6 +5325,7 @@ export const errorTranslations = {
       "Cette fonctionnalité n’est pas disponible pour ce compte ou ce forfait.",
     FEATURE_NOT_CONFIGURED:
       "Cette fonctionnalité est temporairement indisponible.",
+    ESIGNATURE_SEAL_NOT_CONFIGURED: "Le scellement sécurisé des signatures électroniques n’est pas configuré. Contactez l’assistance ReDOCX. Aucune nouvelle opération de signature n’a été finalisée.",
     RATE_LIMIT_EXCEEDED:
       "Vous avez atteint une limite d’utilisation pour cette opération. Réessayez plus tard.",
     RATE_LIMIT_UNAVAILABLE:

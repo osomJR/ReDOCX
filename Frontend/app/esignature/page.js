@@ -523,6 +523,7 @@ function PdfFieldDesigner({
 }) {
   const hostRef = useRef(null);
   const interactionRef = useRef(null);
+  const [previewStatus, setPreviewStatus] = useState("loading");
 
   useEffect(() => {
     function move(event) {
@@ -569,7 +570,7 @@ function PdfFieldDesigner({
   if (!layout?.preview_data_url) {
     return (
       <div className="rounded-2xl border border-dashed app-surface p-8 text-center text-sm app-text-muted">
-        {t.designerEmpty}
+        {layout ? t.previewImageFailed : t.designerEmpty}
       </div>
     );
   }
@@ -602,13 +603,27 @@ function PdfFieldDesigner({
         aspectRatio: `${layout.pages?.[pageNumber - 1]?.width || 612} / ${layout.pages?.[pageNumber - 1]?.height || 792}`,
       }}
     >
-      <image
+      {/* Render the backend's private data URL directly; no remote image optimization. */}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
         src={layout.preview_data_url}
         alt={`${t.previewPage} ${pageNumber}`}
-        className="absolute inset-0 h-full w-full select-none object-fill"
+        className="pointer-events-none absolute inset-0 h-full w-full select-none object-fill"
         draggable={false}
+        onLoad={(event) => setPreviewStatus(event.currentTarget.naturalWidth > 0 ? "ready" : "error")}
+        onError={() => setPreviewStatus("error")}
+        style={{ visibility: previewStatus === "ready" ? "visible" : "hidden" }}
       />
-      {pageFields.map((field) => {
+      {previewStatus !== "ready" ? (
+        <div role={previewStatus === "error" ? "alert" : "status"} className="absolute inset-0 flex flex-col items-center justify-center gap-2 p-5 text-center text-sm text-neutral-700">
+          {previewStatus === "error" ? (
+            <><AlertTriangle className="h-6 w-6" />{t.previewImageFailed}</>
+          ) : (
+            <><Loader2 className="h-6 w-6 animate-spin" />{t.previewImageLoading}</>
+          )}
+        </div>
+      ) : null}
+      {previewStatus === "ready" && pageFields.map((field) => {
         const rectangle = normalizeRectangle(field.rectangle);
         if (!rectangle) return null;
         const collision = fieldCollisionSummary(field, fields, layout);
@@ -686,6 +701,7 @@ export default function ESignaturePage() {
   const [error, setError] = useState("");
   const [response, setResponse] = useState(null);
   const [layout, setLayout] = useState(null);
+  const [layoutRevision, setLayoutRevision] = useState(0);
   const [layoutBusy, setLayoutBusy] = useState(false);
   const [layoutError, setLayoutError] = useState("");
   const [activePage, setActivePage] = useState(1);
@@ -803,6 +819,7 @@ export default function ESignaturePage() {
         );
         if (background || sequence !== layoutSequence.current) return nextLayout;
         setLayout(nextLayout);
+        setLayoutRevision((version) => version + 1);
         setActivePage(parseInteger(nextLayout?.preview_page_number, pageNumber));
         setSignatureSuggestions((current) => {
           const incoming = nextLayout?.signature_suggestions || [];
@@ -1714,14 +1731,21 @@ export default function ESignaturePage() {
               </label>
 
               <div className="mt-4">
+                {layoutBusy ? (
+                  <div role="status" className="flex items-center justify-center gap-2 rounded-2xl border app-surface p-8 text-sm app-text-muted">
+                    <Loader2 className="h-5 w-5 animate-spin" />{t.previewImageLoading}
+                  </div>
+                ) : (
                 <PdfFieldDesigner
+                  key={layoutRevision}
                   t={t}
-                  layout={layout}
+                  layout={layoutError ? null : layout}
                   fields={activeFields}
                   selectedFieldId={selectedFieldId}
                   onSelectField={setSelectedFieldId}
                   onChangeRectangle={updateFieldRectangle}
                 />
+                )}
               </div>
 
               {layoutError ? (

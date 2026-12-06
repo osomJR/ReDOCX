@@ -103,6 +103,7 @@ class ErrorCode(str, Enum):
     WORKFLOW_PREREQUISITE_REQUIRED = "WORKFLOW_PREREQUISITE_REQUIRED"
     FEATURE_NOT_AVAILABLE = "FEATURE_NOT_AVAILABLE"
     FEATURE_NOT_CONFIGURED = "FEATURE_NOT_CONFIGURED"
+    ESIGNATURE_SEAL_NOT_CONFIGURED = "ESIGNATURE_SEAL_NOT_CONFIGURED"
 
     # Usage / plans.
     RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
@@ -424,6 +425,13 @@ ERRORS: dict[ErrorCode, ErrorDefinition] = {
         "A required feature dependency is not configured or available.",
         "This feature is temporarily unavailable.",
         retryable=True,
+    ),
+    ErrorCode.ESIGNATURE_SEAL_NOT_CONFIGURED: ErrorDefinition(
+        ErrorCode.ESIGNATURE_SEAL_NOT_CONFIGURED,
+        503,
+        "The E-Signature digital seal is not configured or its signing credentials cannot be loaded.",
+        "Secure E-Signature sealing is not configured. Contact ReDOCX support. No new signing operation was completed.",
+        retryable=False,
     ),
     ErrorCode.RATE_LIMIT_EXCEEDED: ErrorDefinition(
         ErrorCode.RATE_LIMIT_EXCEEDED,
@@ -1409,6 +1417,7 @@ def _build_raw_error_rules() -> dict[str, _RawErrorRule]:
     )
 
     # E-signature recipient links.
+    add(ErrorCode.ESIGNATURE_SEAL_NOT_CONFIGURED, "esignature_seal_not_configured")
     add(
         ErrorCode.RESOURCE_GONE,
         "signing_link_expired",

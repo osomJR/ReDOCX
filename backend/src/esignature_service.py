@@ -370,7 +370,11 @@ class ESignatureService:
         self.envelope_repository = envelope_repository
         self.token_repository = token_repository
         self.download_url_builder = download_url_builder
-        self.pades_config = pades_config or PAdESConfig.from_env(production=False)
+        # The shared WorkflowRouter also serves unrelated features. Do not load
+        # E-Signature credentials eagerly during application import/startup.
+        # The actual E-Signature API injects a validated production config;
+        # standalone callers resolve their configuration only at finalization.
+        self.pades_config = pades_config
 
     def process(
         self,
@@ -965,6 +969,7 @@ class ESignatureService:
         if not state.documents:
             raise ValueError("Cannot complete an envelope without documents.")
 
+        pades_config = self.pades_config or PAdESConfig.from_env(production=False)
         current_paths = self.current_pdf_paths(state)
         sealed_documents: list[EnvelopeDocumentState] = []
         next_state = state
@@ -976,7 +981,7 @@ class ESignatureService:
             signature_info = sign_pdf_pades(
                 source_pdf_path=current_paths[document.document_id],
                 output_pdf_path=sealed_path,
-                config=self.pades_config,
+                config=pades_config,
                 document_id=document.document_id,
             )
             sealed_result = self._persist_pdf_as_document_result(
