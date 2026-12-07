@@ -72,7 +72,8 @@ def _artifact_storages() -> list[LocalArtifactStorage]:
 def run_retention_sweep() -> dict[str, int]:
     uploads = cleanup_due_uploads()
     artifacts = sum(storage.cleanup_expired() for storage in _artifact_storages())
-    team = purge_expired_team_attachments(
+    # In the optional compatibility split, API owns shared team cleanup.
+    team = {} if os.getenv("REDOCX_SERVICE_ROLE") == "worker" else purge_expired_team_attachments(
         limit=int(os.getenv("TEAM_ATTACHMENT_RETENTION_BATCH_SIZE", "500"))
     )
     return {

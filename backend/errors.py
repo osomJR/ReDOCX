@@ -74,6 +74,11 @@ class ErrorCode(str, Enum):
     UNSAFE_FILE = "UNSAFE_FILE"
     MALWARE_DETECTED = "MALWARE_DETECTED"
     UPLOAD_SECURITY_UNAVAILABLE = "UPLOAD_SECURITY_UNAVAILABLE"
+    SCANNER_BUSY = "SCANNER_BUSY"
+    SCANNER_TIMEOUT = "SCANNER_TIMEOUT"
+    SCAN_LIMIT_EXCEEDED = "SCAN_LIMIT_EXCEEDED"
+    PROCESSING_CAPACITY_REACHED = "PROCESSING_CAPACITY_REACHED"
+    PROCESSING_WORKER_UNAVAILABLE = "PROCESSING_WORKER_UNAVAILABLE"
     EXTRACTION_FAILED = "EXTRACTION_FAILED"
     SOURCE_FILE_NOT_FOUND = "SOURCE_FILE_NOT_FOUND"
     UPLOAD_PERSIST_FAILED = "UPLOAD_PERSIST_FAILED"
@@ -262,6 +267,11 @@ ERRORS: dict[ErrorCode, ErrorDefinition] = {
         "Malware was detected in the uploaded file.",
         "This file was blocked because it failed the malware safety check.",
     ),
+    ErrorCode.SCANNER_BUSY: ErrorDefinition(ErrorCode.SCANNER_BUSY, 503, "Scanner busy.", "Secure file checking is busy. Please retry shortly.", retryable=True),
+    ErrorCode.SCANNER_TIMEOUT: ErrorDefinition(ErrorCode.SCANNER_TIMEOUT, 503, "Scanner timed out.", "Secure file checking took too long. Please retry.", retryable=True),
+    ErrorCode.SCAN_LIMIT_EXCEEDED: ErrorDefinition(ErrorCode.SCAN_LIMIT_EXCEEDED, 422, "Inspection limit exceeded.", "This file could not be fully inspected within security limits."),
+    ErrorCode.PROCESSING_WORKER_UNAVAILABLE: ErrorDefinition(ErrorCode.PROCESSING_WORKER_UNAVAILABLE, 503, "Processing worker interrupted.", "Processing service was interrupted. Check the result before retrying."),
+    ErrorCode.PROCESSING_CAPACITY_REACHED: ErrorDefinition(ErrorCode.PROCESSING_CAPACITY_REACHED, 503, "Processing capacity reached.", "Processing is busy. Please retry shortly.", retryable=True),
     ErrorCode.UPLOAD_SECURITY_UNAVAILABLE: ErrorDefinition(
         ErrorCode.UPLOAD_SECURITY_UNAVAILABLE,
         503,
@@ -1754,6 +1764,12 @@ def _normalized_error_from_message(
 
     # Upload malware/security infrastructure must be checked before generic file
     # validation so fail-closed scanner failures are never described as bad files.
+    if "file security scanner capacity reached" in lowered:
+        return _norm(ErrorCode.SCANNER_BUSY, text, status_code=status, headers=headers)
+    if "file security scanning timed out" in lowered:
+        return _norm(ErrorCode.SCANNER_TIMEOUT, text, status_code=status, headers=headers)
+    if "file security inspection limit exceeded" in lowered:
+        return _norm(ErrorCode.SCAN_LIMIT_EXCEEDED, text, status_code=status, headers=headers)
     if "malware detected" in lowered:
         return _norm(ErrorCode.MALWARE_DETECTED, text, status_code=status, headers=headers)
     if _contains_any(
@@ -2266,6 +2282,10 @@ def normalize_exception(exc: Exception) -> NormalizedError:
         "UploadSecurityInfrastructureError",
         "MalwareScannerUnavailableError",
     }:
+        if "file security scanner capacity reached" in message.lower():
+            return _norm(ErrorCode.SCANNER_BUSY, message, status_code=503)
+        if "file security scanning timed out" in message.lower():
+            return _norm(ErrorCode.SCANNER_TIMEOUT, message, status_code=503)
         return _norm(ErrorCode.UPLOAD_SECURITY_UNAVAILABLE, message, status_code=503)
 
     if class_name == "PdfToDocxFidelityError":

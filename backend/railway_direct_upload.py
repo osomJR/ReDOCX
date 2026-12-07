@@ -13,7 +13,7 @@ from collections.abc import Mapping
 import time
 from functools import lru_cache
 from pathlib import Path
-from tempfile import SpooledTemporaryFile
+from tempfile import TemporaryFile
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException, Request, Response
@@ -245,14 +245,19 @@ def hydrate(ticket, manifest):
     files=[]
     # The original ingestion pipeline creates additional quarantine/processing copies.
     required = 2 * sum(f['size'] for f in manifest) + number('RAILWAY_UPLOAD_FREE_DISK_RESERVE_BYTES', 256*MB)
-    if shutil.disk_usage(tempfile.gettempdir()).free < required:
+    # Transitional admission middleware limits hydration to one analyzer request.
+    # Check both the spool filesystem and ingestion filesystem; no cross-service
+    # reservation guarantee is claimed until incremental jobs are integrated.
+    upload_root = Path(os.getenv('UPLOAD_BASE_DIR','uploads')).expanduser()
+    upload_root.mkdir(parents=True,exist_ok=True)
+    if min(shutil.disk_usage(tempfile.gettempdir()).free, shutil.disk_usage(upload_root).free) < required:
         raise error(503,'staged_upload_unavailable','Temporary processing storage is busy. Try a smaller selection.')
     deadline = time.monotonic()+number('RAILWAY_UPLOAD_FETCH_DEADLINE_SECONDS',1200)
     try:
         for i,f in enumerate(manifest):
             response = client.get_object(Bucket=bucket,Key=object_key(ticket,i))
             body = response['Body']
-            stream = SpooledTemporaryFile(max_size=MB,mode='w+b')
+            stream = TemporaryFile(mode='w+b')
             try:
                 if response.get('ContentLength') != f['size']:
                     raise error(400,'staged_upload_size_mismatch','Uploaded file size differs from the reservation.')

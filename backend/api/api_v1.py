@@ -190,6 +190,15 @@ def _cors_origins() -> list[str]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     del app
+    from backend.processing_proxy import role
+    if role() == "worker":
+        assert_billing_schema_ready(force=True)
+        start_storage_retention_services()
+        try:
+            yield
+        finally:
+            stop_storage_retention_services()
+        return
     # Billing is money movement. Refuse to serve a release whose database schema
     # cannot safely activate the plans this code can sell.
     assert_billing_schema_ready(force=True)
@@ -267,6 +276,15 @@ def create_app() -> FastAPI:
     )
 
     install_error_handlers(app)
+    from backend.processing_admission import ProcessingAdmissionMiddleware
+    from backend.processing_proxy import role, ProcessingProxyMiddleware, WorkerBoundaryMiddleware
+    service_role = role()
+    if service_role == "gateway":
+        app.add_middleware(ProcessingProxyMiddleware)
+    else:
+        app.add_middleware(ProcessingAdmissionMiddleware)
+    if service_role == "worker":
+        app.add_middleware(WorkerBoundaryMiddleware)
 
     # Preserve FastAPI/Starlette HTTPException statuses even if backend.errors
     # installs a broad Exception handler for unexpected failures.
@@ -293,17 +311,16 @@ def create_app() -> FastAPI:
         return PlainTextResponse(_load_robots_txt(), media_type="text/plain")
 
     v1_router = APIRouter(prefix=API_V1_PREFIX)
-    v1_router.include_router(analyzer_router)
-    v1_router.include_router(account_router)
-    v1_router.include_router(organizations_router)
-    v1_router.include_router(team_communications_router)
-    v1_router.include_router(team_attachment_router)
-    v1_router.include_router(team_governance_router)
-    v1_router.include_router(billing_router)
-
-    # Webhooks must be registered before the parent router is mounted.
-    # FastAPI copies routes into the app at include_router(...) time.
-    v1_router.include_router(billing_webhooks_router)
+    if service_role != "gateway":
+        v1_router.include_router(analyzer_router)
+    if service_role != "worker":
+        v1_router.include_router(account_router)
+        v1_router.include_router(organizations_router)
+        v1_router.include_router(team_communications_router)
+        v1_router.include_router(team_attachment_router)
+        v1_router.include_router(team_governance_router)
+        v1_router.include_router(billing_router)
+        v1_router.include_router(billing_webhooks_router)
     app.include_router(v1_router)
 
     @app.get("/", tags=["system"])
@@ -323,6 +340,24 @@ def create_app() -> FastAPI:
             raise _vault_http_error(exc) from exc
         return {"status": "ok"}
 
+    @app.get("/health/uploads", tags=["system"])
+    @app.get("/health/scanner", tags=["system"])
+    def scanner_health():
+        from backend.scanner_client import ScannerError, ready
+        try:
+            ready()
+        except ScannerError:
+            return JSONResponse(status_code=503, content={"status": "unavailable"}, headers={"Cache-Control":"no-store"})
+        return {"status":"ok"}
+
+    @app.get("/health/worker", tags=["system"])
+    async def worker_health():
+        from backend.processing_proxy import worker_live
+        if service_role == "gateway" and not await worker_live():
+            return JSONResponse(status_code=503, content={"status":"unavailable"}, headers={"Cache-Control":"no-store"})
+        return {"status":"ok", "mode":"compatibility" if service_role != "combined" else "combined"}
+
+    @app.get("/health/live", tags=["system"])
     @app.get("/health", tags=["system"])
     def health() -> dict[str, str]:
         return {

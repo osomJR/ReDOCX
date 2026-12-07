@@ -5039,6 +5039,11 @@ export const errorTranslations = {
       "This file was blocked because it failed the malware safety check.",
     UPLOAD_SECURITY_UNAVAILABLE:
       "Secure file checking is temporarily unavailable. Please try again later.",
+    SCANNER_BUSY: "Secure file checking is busy. Please retry shortly.",
+    SCANNER_TIMEOUT: "Secure file checking took too long. Please retry.",
+    SCAN_LIMIT_EXCEEDED: "This file could not be fully inspected within security limits.",
+    PROCESSING_CAPACITY_REACHED: "Processing is busy. Please retry shortly.",
+    PROCESSING_WORKER_UNAVAILABLE: "Processing service was interrupted. Check the result before retrying.",
     EXTRACTION_FAILED: "We couldn't read usable content from this file.",
     SOURCE_FILE_NOT_FOUND:
       "The required file is no longer available. Please upload it again.",
@@ -5284,6 +5289,11 @@ export const errorTranslations = {
       "Ce fichier a été bloqué car il n’a pas satisfait au contrôle de sécurité contre les logiciels malveillants.",
     UPLOAD_SECURITY_UNAVAILABLE:
       "Le contrôle sécurisé des fichiers est temporairement indisponible. Réessayez plus tard.",
+    SCANNER_BUSY: "Le contrôle sécurisé des fichiers est occupé. Réessayez bientôt.",
+    SCANNER_TIMEOUT: "Le contrôle sécurisé des fichiers a pris trop de temps. Réessayez.",
+    SCAN_LIMIT_EXCEEDED: "Ce fichier n’a pas pu être entièrement inspecté dans les limites de sécurité.",
+    PROCESSING_CAPACITY_REACHED: "Le service de traitement est occupé. Réessayez bientôt.",
+    PROCESSING_WORKER_UNAVAILABLE: "Le traitement a été interrompu. Vérifiez le résultat avant de réessayer.",
     EXTRACTION_FAILED:
       "Nous n’avons pas pu extraire de contenu exploitable de ce fichier.",
     SOURCE_FILE_NOT_FOUND:

@@ -196,8 +196,7 @@ def validate_upload_file(
 
     This function deliberately trusts neither filename nor client-provided MIME.
     It validates declared extension against an allowlist, verifies file content,
-    checks format-specific active-content risks, then runs a malware scanner when
-    configured.
+    runs malware scanning when configured, then checks format-specific active-content risks.
     """
     source = Path(path)
     normalized_extension = _normalize_extension(extension)
@@ -217,12 +216,30 @@ def validate_upload_file(
     _reject_dangerous_filename(source.name)
     _assert_magic_signature(source, normalized_extension)
 
+    if os.getenv("REDOCX_SCANNER_BACKEND", "local") == "remote":
+        # Remote production mode is fail-closed even if a caller requests an override.
+        run_malware_scan = True
+        malware_scan_mode = "required"
+    # Cheap checks above; malware verdict BEFORE expensive format parsers.
+    # The PDF recovery path additionally scans the repaired byte sequence.
+    scanner_used = None
+    scanned_digest = None
+    if run_malware_scan:
+        before_scan_digest = sha256_file(source)
+        scanner_used = (
+            scan_with_malware_scanner(source, mode=malware_scan_mode)
+            if malware_scan_mode is not None else scan_with_malware_scanner(source)
+        )
+        if scanner_used:
+            scanned_digest = before_scan_digest
+            if sha256_file(source) != scanned_digest:
+                raise UploadSecurityError("Uploaded file changed during security verification.")
     detected_type = normalized_extension.lstrip(".")
     if normalized_extension == ".pdf":
         # Repair is opt-in for the private quarantine ingestion paths only.
         # Never normalize a caller's file when scanning has been disabled.
         if repair_pdf_xref and run_malware_scan:
-            repaired = _repair_shifted_pdf_xref(source)
+            repaired = _repair_shifted_pdf_xref(source, original_scanner=scanner_used)
             if repaired is not None:
                 return repaired
         _assert_safe_pdf(source)
@@ -259,16 +276,11 @@ def validate_upload_file(
         _assert_safe_media_container(source, normalized_extension)
         detected_type = "media"
 
-    scanner_used = None
-    if run_malware_scan:
-        scanner_used = (
-            scan_with_malware_scanner(source, mode=malware_scan_mode)
-            if malware_scan_mode is not None
-            else scan_with_malware_scanner(source)
-        )
-
+    final_digest = sha256_file(source)
+    if scanned_digest is not None and final_digest != scanned_digest:
+        raise UploadSecurityError("Uploaded file changed during security verification.")
     return UploadSecurityVerdict(
-        sha256=sha256_file(source),
+        sha256=final_digest,
         extension=normalized_extension,
         detected_type=detected_type,
         scanner=scanner_used,
@@ -284,6 +296,24 @@ def scan_with_malware_scanner(path: str | Path, *, mode: Optional[str] = None) -
     - best_effort: scan when available, but do not block if unavailable.
     - disabled: skip scanning; useful only for local development.
     """
+    if os.getenv("REDOCX_SCANNER_BACKEND", "local") == "remote":
+        from backend.scanner_client import ScannerError, scan
+        try:
+            result = scan(path)
+        except ScannerError as exc:
+            logger.warning("Remote file scan failed: reason=%s", exc.reason)
+            if exc.reason == "uninspectable":
+                raise UploadSecurityError("File security inspection limit exceeded.") from exc
+            if exc.reason == "busy":
+                raise MalwareScannerUnavailableError("File security scanner capacity reached.") from exc
+            if exc.reason == "timeout":
+                raise MalwareScannerUnavailableError("File security scanning timed out.") from exc
+            raise MalwareScannerUnavailableError("File security scanning is temporarily unavailable.") from exc
+        if result == "detected":
+            raise MalwareDetectedError("Malware detected in uploaded file.")
+        if result != "clean":
+            raise UploadSecurityError("File security inspection limit exceeded.")
+        return "remote-clamav"
     mode = (mode if mode is not None else os.getenv("UPLOAD_MALWARE_SCAN_MODE", "required")).strip().lower()
     if mode in {"0", "false", "off", "disabled", "none"}:
         return None
@@ -781,8 +811,15 @@ def _require_repair_scanner_ready() -> None:
     daemon reports the installed daily database version; the main database must
     also be present. This is a readiness check, not a malware-free guarantee.
     """
-    scanner = _resolve_scanner_binary()
     unavailable = "File security scanning is temporarily unavailable; PDF recovery requires complete malware signature databases."
+    if os.getenv("REDOCX_SCANNER_BACKEND", "local") == "remote":
+        from backend.scanner_client import ScannerError, ready
+        try:
+            ready()
+        except ScannerError as exc:
+            raise MalwareScannerUnavailableError(unavailable) from exc
+        return
+    scanner = _resolve_scanner_binary()
     if not scanner or Path(scanner).name != "clamdscan":
         raise MalwareScannerUnavailableError(unavailable)
     directory = Path(os.getenv("CLAMAV_DB_DIR", "/var/lib/clamav"))
@@ -800,7 +837,7 @@ def _require_repair_scanner_ready() -> None:
         raise MalwareScannerUnavailableError(unavailable) from exc
 
 
-def _repair_shifted_pdf_xref(source: Path) -> Optional[UploadSecurityVerdict]:
+def _repair_shifted_pdf_xref(source: Path, *, original_scanner: Optional[str] = None) -> Optional[UploadSecurityVerdict]:
     info = _classic_repair_index(source, shifted=True)
     if info is None:
         return None
@@ -821,15 +858,19 @@ def _repair_shifted_pdf_xref(source: Path) -> Optional[UploadSecurityVerdict]:
             target.seek(digit)
             target.write(b"0")
             target.flush()
-        _repair_validation_worker(candidate)
         _require_repair_scanner_ready()
-        # Mandatory independent verdicts for both byte sequences. A failed,
-        # missing, disabled or best-effort scanner cannot authorize recovery.
-        original_scanner = scan_with_malware_scanner(source, mode="required")
+        # The original was already scanned on the mandatory production path;
+        # development modes must still obtain its required independent verdict.
+        if not original_scanner or os.getenv("REDOCX_SCANNER_BACKEND", "local") != "remote":
+            original_scanner = scan_with_malware_scanner(source, mode="required")
+        candidate_digest = sha256_file(candidate)
         normalized_scanner = scan_with_malware_scanner(candidate, mode="required")
+        _repair_validation_worker(candidate)
         if not original_scanner or not normalized_scanner:
             raise MalwareScannerUnavailableError("File security scanning is temporarily unavailable; PDF recovery requires both scans.")
         digest = sha256_file(candidate)
+        if digest != candidate_digest:
+            raise UploadSecurityError("Uploaded file changed during security verification.")
         os.replace(candidate, source)
         logger.info("PDF upload normalized: classic_xref_origin_1_to_0")
         return UploadSecurityVerdict(sha256=digest, extension=".pdf", detected_type="pdf", scanner=normalized_scanner)

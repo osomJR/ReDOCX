@@ -5,9 +5,6 @@
 #   - explicit pdf2docx runtime verification for editable PDF -> DOCX conversion
 # -----------------------------------------------------------------------------
 
-ARG CLAMAV_VERSION=1.4.7
-FROM clamav/clamav:${CLAMAV_VERSION}-debian AS clamav-signatures
-
 FROM eclipse-temurin:17-jdk-jammy AS verapdf-builder
 
 ARG VERAPDF_SERIES=1.30
@@ -108,18 +105,11 @@ ENV GHOSTSCRIPT_PATH=/usr/bin/gs
 ENV REDOCX_PDFA_ICC_PROFILE=/usr/share/color/icc/ghostscript/srgb.icc
 ENV REDOCX_PDF_TO_DOCX_MODE=auto
 
-ARG CLAMAV_VERSION
 
 WORKDIR /app/backend
 
 COPY --from=verapdf-builder /opt/verapdf-jre /opt/java/openjdk
 COPY --from=verapdf-builder /opt/verapdf /opt/verapdf
-# A new Railway volume can start from the official signatures even during a CDN cooldown.
-COPY --from=clamav-signatures /var/lib/clamav/ /opt/clamav-seed/
-RUN set -eu; for name in main daily; do \
-        test -s "/opt/clamav-seed/$name.cvd" || test -s "/opt/clamav-seed/$name.cld"; \
-    done
-
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -164,26 +154,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-liberation \
     fonts-crosextra-carlito \
     fonts-crosextra-caladea \
-    && curl -fsSL -o /tmp/clamav.deb \
-       "https://www.clamav.net/downloads/production/clamav-${CLAMAV_VERSION}.linux.x86_64.deb" \
-    && apt-get install -y /tmp/clamav.deb \
-    && clamscan --version \
-    && command -v clamdscan \
-    && command -v clamd \
-    && rm -f /tmp/clamav.deb \
     && rm -rf /var/lib/apt/lists/*
-
-RUN set -eux; \
-    if ! getent group clamav >/dev/null; then groupadd --system clamav; fi; \
-    if ! id -u clamav >/dev/null 2>&1; then \
-        useradd --system \
-            --gid clamav \
-            --home-dir /var/lib/clamav \
-            --shell /usr/sbin/nologin \
-            clamav; \
-    fi; \
-    mkdir -p /var/lib/clamav /var/run/clamav /var/log/clamav; \
-    chown -R clamav:clamav /var/lib/clamav /var/run/clamav /var/log/clamav
 
 COPY requirements.txt /app/backend/requirements.txt
 
