@@ -13,7 +13,7 @@ unless pyHanko validates its integrity, CMS signature and X.509 trust chain.
 
 from base64 import b64decode
 from binascii import Error as Base64Error
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -36,6 +36,13 @@ class PAdESConfigurationError(RuntimeError):
 
 class PAdESSealError(RuntimeError):
     """Raised when signing or post-signature verification fails."""
+
+
+class PAdESProviderError(PAdESSealError):
+    """Remote seal could not be completed; message contains safe diagnostics only."""
+    def __init__(self, category: str):
+        self.category = category
+        super().__init__(f"GlobalSign DSS sealing failed: {category}.")
 
 
 def _bool_env(name: str, default: bool) -> bool:
@@ -121,6 +128,8 @@ class PAdESConfig:
     contact_info: Optional[str] = None
     pkcs12_data: Optional[bytes] = field(default=None, repr=False)
     trust_root_data: Optional[bytes] = field(default=None, repr=False)
+    provider: str = "pkcs12"
+    globalsign_config: object = field(default=None, repr=False)
 
     @classmethod
     def disabled(cls) -> "PAdESConfig":
@@ -146,7 +155,7 @@ class PAdESConfig:
 
         default_revocation_mode = (
             "require"
-            if production and profile in {PAdESProfile.baseline_lt, PAdESProfile.baseline_lta}
+            if (production or os.getenv("ESIGN_PADES_PROVIDER", "pkcs12").strip().lower() == "globalsign") and profile in {PAdESProfile.baseline_lt, PAdESProfile.baseline_lta}
             else "hard-fail"
         )
         timeout_raw = os.getenv("ESIGN_PADES_TSA_TIMEOUT_SECONDS", "10").strip()
@@ -157,7 +166,19 @@ class PAdESConfig:
                 "ESIGN_PADES_TSA_TIMEOUT_SECONDS must be an integer."
             ) from exc
 
+        provider = os.getenv("ESIGN_PADES_PROVIDER", "pkcs12").strip().lower()
+        if provider not in {"pkcs12", "globalsign"}:
+            raise PAdESConfigurationError("ESIGN_PADES_PROVIDER must be pkcs12 or globalsign.")
+        remote_config = None
+        if provider == "globalsign" and _bool_env("ESIGN_PADES_ENABLED", production):
+            from .globalsign_signer import GlobalSignConfig, GlobalSignConfigError
+            try:
+                remote_config = GlobalSignConfig.from_env()
+            except GlobalSignConfigError as exc:
+                raise PAdESConfigurationError(str(exc)) from None
         config = cls(
+            provider=provider,
+            globalsign_config=remote_config,
             enabled=_bool_env("ESIGN_PADES_ENABLED", production),
             profile=profile,
             pkcs12_path=os.getenv("ESIGN_PADES_PKCS12_PATH", "").strip() or None,
@@ -200,23 +221,38 @@ class PAdESConfig:
                 )
             return
 
-        if self.pkcs12_path and self.pkcs12_data is not None:
-            raise PAdESConfigurationError("Configure only one of ESIGN_PADES_PKCS12_PATH or ESIGN_PADES_PKCS12_BASE64.")
-        if not self.pkcs12_path and not self.pkcs12_data:
-            raise PAdESConfigurationError("ESIGN_PADES_PKCS12_PATH or ESIGN_PADES_PKCS12_BASE64 is required.")
-        if self.pkcs12_path:
-            pfx = Path(self.pkcs12_path).expanduser()
-            if not pfx.is_file() or not os.access(pfx, os.R_OK):
-                raise PAdESConfigurationError(
-                    "ESIGN_PADES_PKCS12_PATH does not identify a readable PKCS#12 file."
-                )
+        if self.provider not in {"pkcs12", "globalsign"}:
+            raise PAdESConfigurationError("Unknown PAdES signing provider.")
+        if self.provider == "globalsign":
+            if self.globalsign_config is None:
+                raise PAdESConfigurationError("GlobalSign DSS credentials are required.")
+            if self.pkcs12_path or self.pkcs12_data is not None or self.pkcs12_password is not None:
+                raise PAdESConfigurationError("Remove PKCS#12 signing credentials when using GlobalSign DSS.")
+            if self.tsa_url:
+                raise PAdESConfigurationError("Remove ESIGN_PADES_TSA_URL when using GlobalSign DSS timestamps.")
+            # Never weaken production remote trust, even in a directly constructed config.
+            if self.profile in {PAdESProfile.baseline_lt, PAdESProfile.baseline_lta} and (
+                self.revocation_mode != "require" or not self.allow_revocation_fetching
+            ):
+                raise PAdESConfigurationError("GlobalSign B-LT/B-LTA requires revocation fetching and mode=require.")
+        else:
+            if self.pkcs12_path and self.pkcs12_data is not None:
+                raise PAdESConfigurationError("Configure only one of ESIGN_PADES_PKCS12_PATH or ESIGN_PADES_PKCS12_BASE64.")
+            if not self.pkcs12_path and not self.pkcs12_data:
+                raise PAdESConfigurationError("ESIGN_PADES_PKCS12_PATH or ESIGN_PADES_PKCS12_BASE64 is required.")
+            if self.pkcs12_path:
+                pfx = Path(self.pkcs12_path).expanduser()
+                if not pfx.is_file() or not os.access(pfx, os.R_OK):
+                    raise PAdESConfigurationError(
+                        "ESIGN_PADES_PKCS12_PATH does not identify a readable PKCS#12 file."
+                    )
 
         timestamp_profiles = {
             PAdESProfile.baseline_t,
             PAdESProfile.baseline_lt,
             PAdESProfile.baseline_lta,
         }
-        if self.profile in timestamp_profiles and not self.tsa_url:
+        if self.provider == "pkcs12" and self.profile in timestamp_profiles and not self.tsa_url:
             raise PAdESConfigurationError(
                 f"ESIGN_PADES_TSA_URL is required for profile {self.profile.value}."
             )
@@ -333,7 +369,13 @@ def sign_pdf_pades(
     document_id: str,
 ) -> PAdESSignatureInfo:
     """Apply and verify one incremental X.509/PAdES completion seal."""
+    with ExitStack() as resources:
+        return _sign_pdf_pades_impl(source_pdf_path=source_pdf_path,
+                                    output_pdf_path=output_pdf_path, config=config,
+                                    document_id=document_id, resources=resources)
 
+
+def _sign_pdf_pades_impl(*, source_pdf_path, output_pdf_path, config, document_id, resources):
     config.validate(production=False)
     if not config.enabled:
         raise PAdESConfigurationError("PAdES completion sealing is disabled.")
@@ -364,40 +406,53 @@ def sign_pdf_pades(
         if config.pkcs12_password is not None
         else None
     )
-    try:
-        with _credential_paths(config) as (pfx_file, trust_paths):
-            roots = list(load_certs_from_pemder(trust_paths))
-            signer = signers.SimpleSigner.load_pkcs12(
-                pfx_file=pfx_file,
-                passphrase=passphrase,
-            )
-    except Exception:
-        # Do not chain library errors that might include temporary paths or data.
-        raise PAdESConfigurationError("The configured PAdES certificate, password or trust roots could not be loaded.") from None
-    if signer is None or not roots:
-        raise PAdESConfigurationError(
-            "The configured PKCS#12 file, password or trust roots could not be loaded."
-        )
-    validation_context = ValidationContext(
-        trust_roots=roots,
-        allow_fetching=config.allow_revocation_fetching,
-        revocation_mode=config.revocation_mode,
-    )
-
     timestamped = config.profile != PAdESProfile.baseline_b
     embed_validation_info = config.profile in {
         PAdESProfile.baseline_lt,
         PAdESProfile.baseline_lta,
     }
     use_pades_lta = config.profile == PAdESProfile.baseline_lta
-    timestamper = (
-        timestamps.HTTPTimeStamper(
-            url=config.tsa_url,
-            timeout=config.tsa_timeout_seconds,
-        )
-        if timestamped
-        else None
+    try:
+        with _credential_paths(config) as (pfx_file, trust_paths):
+            roots = list(load_certs_from_pemder(trust_paths))
+            if not roots:
+                raise ValueError("No trust roots")
+            if config.provider == "pkcs12":
+                signer = signers.SimpleSigner.load_pkcs12(
+                    pfx_file=pfx_file, passphrase=passphrase,
+                )
+                if signer is None:
+                    raise ValueError("No signing certificate")
+    except Exception:
+        raise PAdESConfigurationError("The configured PAdES certificate, password or trust roots could not be loaded.") from None
+
+    remote_validation = {}
+    if config.provider == "globalsign":
+        from .globalsign_signer import (GlobalSignConfigError, GlobalSignError,
+                                       open_client, build_adapters)
+        try:
+            client = resources.enter_context(open_client(config.globalsign_config))
+            identity = client.create_identity()
+            signer, remote_timestamper = build_adapters(client, identity)
+            remote_validation = {"other_certs": identity.chain, "ocsps": identity.ocsps}
+            timestamper = remote_timestamper if timestamped else None
+        except GlobalSignConfigError as exc:
+            raise PAdESConfigurationError(str(exc)) from None
+        except GlobalSignError as exc:
+            raise PAdESProviderError(exc.category) from None
+        except Exception:
+            raise PAdESProviderError("adapter_initialization") from None
+    else:
+        timestamper = (timestamps.HTTPTimeStamper(url=config.tsa_url,
+                       timeout=config.tsa_timeout_seconds) if timestamped else None)
+
+    validation_context = ValidationContext(
+        trust_roots=roots,
+        allow_fetching=config.allow_revocation_fetching,
+        revocation_mode=config.revocation_mode,
+        **remote_validation,
     )
+
     field_name = _safe_field_name(document_id)
     signature_meta = signers.PdfSignatureMetadata(
         field_name=field_name,
@@ -463,6 +518,16 @@ def sign_pdf_pades(
         raise
     except Exception as exc:
         output.unlink(missing_ok=True)
+        if config.provider == "globalsign":
+            # Preserve safe provider categories, including errors wrapped by pyHanko.
+            from .globalsign_signer import GlobalSignError
+            current, seen = exc, set()
+            while current is not None and id(current) not in seen:
+                seen.add(id(current))
+                if isinstance(current, GlobalSignError):
+                    raise PAdESProviderError(current.category) from None
+                current = current.__cause__ or current.__context__
+            raise PAdESProviderError("signing_or_validation_failed") from None
         raise PAdESSealError("PAdES signing or verification failed.") from exc
 
     integrity_ok = bool(
@@ -531,5 +596,6 @@ __all__ = [
     "PAdESConfig",
     "PAdESConfigurationError",
     "PAdESSealError",
+    "PAdESProviderError",
     "sign_pdf_pades",
 ]

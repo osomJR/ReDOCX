@@ -5083,6 +5083,7 @@ export const errorTranslations = {
       "This feature isn't available for the current account or plan.",
     FEATURE_NOT_CONFIGURED: "This feature is temporarily unavailable.",
     ESIGNATURE_SEAL_NOT_CONFIGURED: "Secure E-Signature sealing is not configured. Contact ReDOCX support. No new signing operation was completed.",
+    ESIGNATURE_PROVIDER_UNAVAILABLE: "Secure document sealing could not be completed. Contact ReDOCX support before retrying.",
     RATE_LIMIT_EXCEEDED:
       "You've reached a usage limit for this operation. Please try again later.",
     RATE_LIMIT_UNAVAILABLE:
@@ -5336,6 +5337,7 @@ export const errorTranslations = {
     FEATURE_NOT_CONFIGURED:
       "Cette fonctionnalité est temporairement indisponible.",
     ESIGNATURE_SEAL_NOT_CONFIGURED: "Le scellement sécurisé des signatures électroniques n’est pas configuré. Contactez l’assistance ReDOCX. Aucune nouvelle opération de signature n’a été finalisée.",
+    ESIGNATURE_PROVIDER_UNAVAILABLE: "Le scellement sécurisé du document n’a pas pu être finalisé. Contactez l’assistance ReDOCX avant de réessayer.",
     RATE_LIMIT_EXCEEDED:
       "Vous avez atteint une limite d’utilisation pour cette opération. Réessayez plus tard.",
     RATE_LIMIT_UNAVAILABLE:
@@ -6072,7 +6074,6 @@ export const pageRuntimeTranslations = {
       moreAttachments: "and {count} more attachments",
       audioDescription: "OGG audio",
       minuteUnit: "min ·",
-      teamName: "Équipe",
       teamName: "Team",
     },
     fr: {
@@ -6083,6 +6084,7 @@ export const pageRuntimeTranslations = {
       moreAttachments: "et {count} autres pièces jointes",
       audioDescription: "Audio OGG",
       minuteUnit: "min ·",
+      teamName: "Équipe",
     },
   },
   transcribe: {

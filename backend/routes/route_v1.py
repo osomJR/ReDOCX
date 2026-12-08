@@ -174,7 +174,7 @@ from backend.src.processing.pdf_tools.source_text import (
 from backend.src.workflow_router import WorkflowRouter
 from backend.src.esignature_service import ESignatureService, ESignatureServiceConfig
 from backend.src.processing.esignature.layout import analyze_esignature_pdf
-from backend.src.processing.esignature.pades import PAdESConfig, PAdESConfigurationError
+from backend.src.processing.esignature.pades import PAdESConfig, PAdESConfigurationError, PAdESProviderError
 from backend.src.storage.artifacts import (
     LocalArtifactStorage,
     artifact_owner_context,
@@ -887,6 +887,8 @@ def _run_request(
         raise
     except TypeError as exc:
         raise _bad_request(str(exc)) from exc
+    except PAdESProviderError as exc:
+        raise _esignature_provider_http_error(exc) from None
     except PAdESConfigurationError as exc:
         raise _esignature_seal_configuration_error(exc) from exc
     except RuntimeError as exc:
@@ -4658,7 +4660,17 @@ def _esignature_seal_configuration_error(exc: PAdESConfigurationError) -> HTTPEx
     })
 
 
+def _esignature_provider_http_error(exc: PAdESProviderError) -> HTTPException:
+    logger.warning("E-signature remote seal failed: %s", exc.category)
+    return HTTPException(status_code=503, detail={
+        "error": "esignature_provider_unavailable",
+        "message": "Secure document sealing could not be completed. Contact ReDOCX support before retrying.",
+    })
+
+
 def _recipient_http_exception(exc: Exception) -> HTTPException:
+    if isinstance(exc, PAdESProviderError):
+        return _esignature_provider_http_error(exc)
     if isinstance(exc, PAdESConfigurationError):
         return _esignature_seal_configuration_error(exc)
     message = str(exc).lower()
@@ -4974,6 +4986,8 @@ def esignature_route(
         raise
     except (ValidationError, TypeError, ValueError) as exc:
         raise _bad_request(f"Invalid e-signature request: {exc}") from exc
+    except PAdESProviderError as exc:
+        raise _esignature_provider_http_error(exc) from None
     except PAdESConfigurationError as exc:
         raise _esignature_seal_configuration_error(exc) from exc
     except RuntimeError as exc:
