@@ -86,6 +86,11 @@ def run_retention_sweep() -> dict[str, int]:
 def _retention_loop() -> None:
     while not _STOP_EVENT.is_set():
         try:
+            from backend.sync_processing_ledger import sweep_if_due
+            sweep_if_due()
+        except Exception:
+            logger.warning("Synchronous journal retention unavailable")
+        try:
             result = run_retention_sweep()
             if any(result.values()):
                 logger.info(

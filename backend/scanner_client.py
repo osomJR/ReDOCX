@@ -97,6 +97,12 @@ def _scan(path):
             current=path.stat()
             if (current.st_dev,current.st_ino,current.st_size,current.st_mtime_ns)!=(before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns):
                 raise ScannerError('changed_input')
+            # Observe only an already validated remote verdict; never change it.
+            try:
+                from backend.sync_processing_ledger import note_scan
+                note_scan(verdict)
+            except Exception:
+                pass
             return verdict
         except TimeoutError as exc: raise ScannerError('timeout') from exc
         except (OSError,http.client.HTTPException) as exc: raise ScannerError('unavailable') from exc

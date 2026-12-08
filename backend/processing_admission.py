@@ -29,5 +29,6 @@ class ProcessingAdmissionMiddleware:
             return await JSONResponse(payload('PROCESSING_CAPACITY_REACHED','Processing is busy. Please retry shortly.'),status_code=503,headers={'Retry-After':'10','Cache-Control':'no-store'})(scope,receive,send)
         try:
             # Admission is held through response generation/stream completion.
-            return await self.app(scope,receive,send)
+            from backend.sync_processing_ledger import observe
+            return await observe(self.app,scope,receive,send)
         finally: SLOT.release()

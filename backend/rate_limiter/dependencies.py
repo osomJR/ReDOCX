@@ -202,6 +202,11 @@ def rate_limit_for_feature(
                 )
 
         try:
+            # Operational observation only, after the existing trusted guards.
+            from backend.sync_processing_ledger import guard_passed
+            plan = ("anonymous" if current_user is None else
+                    entitlement.plan if entitlement is not None and entitlement.is_paid else "free")
+            guard_passed(request, plan)
             yield entitlement if paid_batch else None
         finally:
             if paid_lease is not None:
