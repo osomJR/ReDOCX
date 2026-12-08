@@ -2,9 +2,9 @@
 
 import { fetchReDOCXDownload } from "@/lib/direct_download_client";
 
-import { useMemo, useState, useRef } from "react";
+import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useRouter } from "next/navigation";
-import { AlertTriangle, ArrowLeft, CheckCircle2, Download, Files, Loader2, UploadCloud, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CheckCircle2, Download, Files, GripVertical, Loader2, UploadCloud, X } from "lucide-react";
 import { ChevronDown, Printer, Share2, Users } from "lucide-react";
 import { useAccount } from "@/components/account_provider";
 import { useLanguage } from "@/components/language_provider";
@@ -1210,38 +1210,411 @@ function ProductionOutputActions({
   );
 }
 
+// Combine-only copy keeps the shared translations and other feature pages unchanged.
+const combineOrderCopy = {
+  en: {
+    title: "Combine order",
+    help: "Drag the handles to reorder, or choose a position. PDFs are combined from top to bottom.",
+    count: (n) => `${n} PDF${n === 1 ? "" : "s"} selected`,
+    grip: (name, position, total) => `Reorder ${name}, position ${position} of ${total}. Use Up, Down, Home or End.`,
+    position: (name) => `Move ${name} to position`,
+    remove: (name) => `Remove ${name}`,
+    moved: (name, position, total) => `${name} moved to position ${position} of ${total}.`,
+    checking: "Checking PDFs...",
+    duplicates: (n) => `${n} duplicate PDF${n === 1 ? " was" : "s were"} rejected. The remaining PDFs are ready.`,
+    validationFailed: "Could not check the selected PDFs. Please try again.",
+  },
+  fr: {
+    title: "Ordre de combinaison",
+    help: "Faites glisser les poignées ou choisissez une position. Les PDF sont combinés de haut en bas.",
+    count: (n) => `${n} PDF sélectionné${n === 1 ? "" : "s"}`,
+    grip: (name, position, total) => `Réorganiser ${name}, position ${position} sur ${total}. Utilisez les flèches haut et bas, Début ou Fin.`,
+    position: (name) => `Déplacer ${name} à la position`,
+    remove: (name) => `Retirer ${name}`,
+    moved: (name, position, total) => `${name} déplacé à la position ${position} sur ${total}.`,
+    checking: "Vérification des PDF...",
+    duplicates: (n) => `${n} PDF en double ${n === 1 ? "a été rejeté" : "ont été rejetés"}. Les autres PDF sont prêts.`,
+    validationFailed: "Impossible de vérifier les PDF sélectionnés. Veuillez réessayer.",
+  },
+};
+
+function moveCombineFile(files, file, targetIndex) {
+  const from = files.indexOf(file);
+  if (from < 0 || !Number.isInteger(targetIndex)) return files;
+  const to = Math.max(0, Math.min(files.length - 1, targetIndex));
+  if (from === to) return files;
+  const next = [...files];
+  next.splice(from, 1);
+  next.splice(to, 0, file);
+  return next;
+}
+
+function formatCombineFileSize(bytes, language) {
+  const number = new Intl.NumberFormat(language, { maximumFractionDigits: 1 });
+  if (bytes < 1024) return `${number.format(bytes)} ${language === "fr" ? "o" : "B"}`;
+  if (bytes < 1024 * 1024) return `${number.format(bytes / 1024)} ${language === "fr" ? "Ko" : "KB"}`;
+  return `${number.format(bytes / (1024 * 1024))} ${language === "fr" ? "Mo" : "MB"}`;
+}
+
+function CombineOrderList({ files, language, disabled, onMove, onRemove, onDragStateChange }) {
+  const t = combineOrderCopy[language] || combineOrderCopy.en;
+  const listRef = useRef(null);
+  const rowRefs = useRef(new Map());
+  const ids = useRef(new WeakMap());
+  const nextId = useRef(0);
+  const dragRef = useRef(null);
+  const [preview, setPreview] = useState(null);
+  const [announcement, setAnnouncement] = useState("");
+  const canReorder = !disabled && files.length > 1;
+
+  // File identity survives changes of position, even when names are identical.
+  function fileKey(file) {
+    if (!ids.current.has(file)) ids.current.set(file, ++nextId.current);
+    return ids.current.get(file);
+  }
+
+  function targetAt(y) {
+    let closest = -1;
+    let distance = Infinity;
+    files.forEach((file, index) => {
+      const rect = rowRefs.current.get(file)?.getBoundingClientRect();
+      if (!rect) return;
+      const delta = Math.abs(y - (rect.top + rect.bottom) / 2);
+      if (delta < distance) {
+        distance = delta;
+        closest = index;
+      }
+    });
+    return closest;
+  }
+
+  function pointerInside(drag) {
+    const rect = listRef.current?.getBoundingClientRect();
+    return Boolean(rect && drag.x >= rect.left && drag.x <= rect.right &&
+      drag.y >= Math.max(0, rect.top) && drag.y <= Math.min(window.innerHeight, rect.bottom));
+  }
+
+  function updatePreview(drag) {
+    const inside = pointerInside(drag);
+    const target = inside ? targetAt(drag.y) : -1;
+    if (drag.target !== target || !drag.previewed) {
+      drag.target = target;
+      drag.previewed = true;
+      setPreview({ file: drag.file, target });
+    }
+  }
+
+  function scrollWhileDragging() {
+    const drag = dragRef.current;
+    if (!drag?.active) return;
+    const list = listRef.current;
+    if (list && pointerInside(drag)) {
+      const rect = list.getBoundingClientRect();
+      const top = Math.max(0, rect.top);
+      const bottom = Math.min(window.innerHeight, rect.bottom);
+      const edge = Math.min(56, (bottom - top) / 3);
+      let speed = 0;
+      if (edge > 0 && drag.y < top + edge) speed = -Math.ceil(18 * (top + edge - drag.y) / edge);
+      else if (edge > 0 && drag.y > bottom - edge) speed = Math.ceil(18 * (drag.y - bottom + edge) / edge);
+      if (speed) {
+        const previous = list.scrollTop;
+        list.scrollTop += speed;
+        // If the list is partially outside the viewport, allow the page to
+        // follow once the internal scroll boundary has been reached.
+        if (list.scrollTop === previous && ((speed < 0 && rect.top < 0) || (speed > 0 && rect.bottom > window.innerHeight))) {
+          window.scrollBy(0, speed);
+        }
+      }
+    }
+    updatePreview(drag);
+    drag.frame = window.requestAnimationFrame(scrollWhileDragging);
+  }
+
+  function move(file, index) {
+    const next = moveCombineFile(files, file, index);
+    if (next === files) return;
+    onMove(file, index);
+    setAnnouncement(t.moved(file.name, next.indexOf(file) + 1, next.length));
+  }
+
+  function startDrag(event, file) {
+    if (!canReorder || dragRef.current || !event.isPrimary || event.button !== 0) return;
+    const handle = event.currentTarget;
+    // Keep native focus behavior, but prevent text selection / touch scrolling
+    // on the dedicated grip via touch-action and user-select CSS.
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      return; // Position selectors and keyboard movement remain available.
+    }
+    // Window-level listeners also receive the release when auto-scrolling
+    // moves the original grip outside the visible scroll area.
+    const onUp = (nativeEvent) => finishDrag(nativeEvent, true);
+    const onCancel = (nativeEvent) => finishDrag(nativeEvent, false);
+    const detach = () => {
+      window.removeEventListener("pointermove", dragMove, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+    };
+    dragRef.current = {
+      file, handle, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+      x: event.clientX, y: event.clientY, target: files.indexOf(file), active: false, frame: 0, detach,
+    };
+    window.addEventListener("pointermove", dragMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onCancel, true);
+    onDragStateChange(true);
+  }
+
+  function dragMove(event) {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    if (!drag.active) {
+      if (Math.hypot(drag.x - drag.startX, drag.y - drag.startY) < 5) return;
+      drag.active = true;
+      updatePreview(drag);
+      drag.frame = window.requestAnimationFrame(scrollWhileDragging);
+    } else {
+      updatePreview(drag);
+    }
+  }
+
+  function finishDrag(event, commit) {
+    const drag = dragRef.current;
+    if (!drag || (event?.pointerId != null && event.pointerId !== drag.pointerId)) return;
+    if (commit) {
+      drag.x = event.clientX;
+      drag.y = event.clientY;
+    }
+    const target = commit && drag.active && pointerInside(drag) ? targetAt(drag.y) : -1;
+    dragRef.current = null;
+    window.cancelAnimationFrame(drag.frame);
+    drag.detach();
+    if (drag.handle.hasPointerCapture(drag.pointerId)) drag.handle.releasePointerCapture(drag.pointerId);
+    setPreview(null);
+    onDragStateChange(false);
+    if (target >= 0 && !disabled) move(drag.file, target);
+  }
+
+  useEffect(() => {
+    function cancelDrag() {
+      const drag = dragRef.current;
+      if (!drag) return;
+      dragRef.current = null;
+      window.cancelAnimationFrame(drag.frame);
+      drag.detach();
+      if (drag.handle.hasPointerCapture(drag.pointerId)) drag.handle.releasePointerCapture(drag.pointerId);
+      onDragStateChange(false);
+    }
+    function cancelOnBlur() {
+      cancelDrag();
+      setPreview(null);
+    }
+    window.addEventListener("blur", cancelOnBlur);
+    return () => {
+      window.removeEventListener("blur", cancelOnBlur);
+      cancelDrag();
+    };
+  }, [onDragStateChange]);
+
+  function onHandleKeyDown(event, file, index) {
+    if (event.key === "Escape" && dragRef.current) {
+      event.preventDefault();
+      finishDrag(null, false);
+      return;
+    }
+    if (!canReorder || dragRef.current) return;
+    const destinations = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: files.length - 1 };
+    if (!Object.prototype.hasOwnProperty.call(destinations, event.key)) return;
+    event.preventDefault();
+    move(file, destinations[event.key]);
+    // Stable keys preserve focus; reveal the new position within the list.
+    window.requestAnimationFrame(() => rowRefs.current.get(file)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+  }
+
+  if (!files.length) return null;
+  const sourceIndex = preview ? files.indexOf(preview.file) : -1;
+  return (
+    <section className="mt-5 min-w-0" aria-label={t.title}>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <h3 className="text-sm font-semibold app-text">{t.title}</h3>
+        <span className="text-xs tabular-nums app-text-muted">{t.count(files.length)}</span>
+      </div>
+      <p className="mb-3 mt-1 text-xs leading-relaxed app-text-muted">{t.help}</p>
+      <ol
+        ref={listRef}
+        className="max-h-[min(48vh,28rem)] min-h-[4rem] space-y-2 overflow-y-auto overscroll-contain rounded-2xl p-1 pr-2"
+        aria-label={t.title}
+      >
+        {files.map((file, index) => {
+          const dragging = preview?.file === file;
+          const dropTarget = preview?.target === index && !dragging;
+          return (
+            <li
+              key={fileKey(file)}
+              ref={(node) => {
+                if (node) rowRefs.current.set(file, node);
+                else rowRefs.current.delete(file);
+              }}
+              className={`relative flex min-w-0 items-center gap-2 rounded-xl border app-surface px-2 py-2 sm:gap-3 sm:px-3 ${dragging ? "opacity-50" : ""}`}
+            >
+              {dropTarget ? (
+                <span aria-hidden="true" className={`pointer-events-none absolute inset-x-1 z-10 h-1 rounded-full bg-[var(--app-text)] ${index < sourceIndex ? "-top-1" : "-bottom-1"}`} />
+              ) : null}
+              <button
+                type="button"
+                disabled={!canReorder}
+                aria-label={t.grip(file.name, index + 1, files.length)}
+                title={t.grip(file.name, index + 1, files.length)}
+                className="flex h-11 w-9 shrink-0 touch-none select-none items-center justify-center rounded-lg app-text-muted cursor-grab active:cursor-grabbing focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 disabled:cursor-default disabled:opacity-40"
+                onPointerDown={(event) => startDrag(event, file)}
+                onKeyDown={(event) => onHandleKeyDown(event, file, index)}
+              >
+                <GripVertical aria-hidden="true" className="h-5 w-5" />
+              </button>
+              <select
+                aria-label={t.position(file.name)}
+                title={t.position(file.name)}
+                value={index + 1}
+                disabled={!canReorder || Boolean(preview)}
+                onChange={(event) => {
+                  if (dragRef.current) return;
+                  move(file, Number(event.target.value) - 1);
+                  window.requestAnimationFrame(() => rowRefs.current.get(file)?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+                }}
+                className="h-10 w-14 shrink-0 rounded-lg border app-surface px-1 text-center text-xs font-semibold tabular-nums app-text focus-visible:outline focus-visible:outline-2 disabled:opacity-60"
+              >
+                {files.map((_, position) => <option key={position} value={position + 1}>{position + 1}</option>)}
+              </select>
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-medium app-text" title={file.name}>{file.name}</p>
+                <p className="mt-0.5 text-xs app-text-muted">{formatCombineFileSize(file.size, language)}</p>
+              </div>
+              <button
+                type="button"
+                disabled={disabled || Boolean(preview)}
+                onClick={() => { if (!dragRef.current) onRemove(file); }}
+                aria-label={t.remove(file.name)}
+                title={t.remove(file.name)}
+                className="flex h-11 w-10 shrink-0 items-center justify-center rounded-lg text-red-500 hover:bg-red-500/10 focus-visible:outline focus-visible:outline-2 disabled:opacity-40"
+              >
+                <X aria-hidden="true" className="h-4 w-4" />
+              </button>
+            </li>
+          );
+        })}
+      </ol>
+      <p role="status" aria-live="polite" aria-atomic="true" className="sr-only">{announcement}</p>
+    </section>
+  );
+}
+
 export default function CombinePdfPage() {
   const router = useRouter();
   const { language } = useLanguage();
   const { user, authChecked } = useAccount();
   const t = useMemo(() => copy[language] || copy.en, [language]);
+  const orderCopy = combineOrderCopy[language] || combineOrderCopy.en;
   const [files, setFiles] = useState([]);
   const outputFilename = files[0] ? `${getFileStem(files[0].name)}.combined.pdf` : "combined-document.pdf";
   const [preserveBookmarks, setPreserveBookmarks] = useState(true);
   const [preserveMetadata, setPreserveMetadata] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const checkingRef = useRef(false);
+  const busyRef = useRef(false);
+  const draggingRef = useRef(false);
   const [error, setError] = useState("");
   const [response, setResponse] = useState(null);
+  const selectionLocked = busy || checking;
+
+  const updateDragState = useCallback((active) => {
+    draggingRef.current = active;
+    setDragging(active);
+  }, []);
 
   async function addFiles(fileList) {
     const incomingFiles = Array.from(fileList || []);
-    const { message } = await validateBrowserUploads(incomingFiles, FILE_SECURITY_POLICY.pdfTool);
-    if (message) {
-      setError(hidePdfUploadLimitDetails(message, language));
-      return;
+    if (!incomingFiles.length || checkingRef.current || busyRef.current || draggingRef.current) return;
+    checkingRef.current = true;
+    setChecking(true);
+    try {
+      const { message } = await validateBrowserUploads(incomingFiles, FILE_SECURITY_POLICY.pdfTool);
+      if (message) {
+        setError(hidePdfUploadLimitDetails(message, language));
+        return;
+      }
+      const submittedFiles = [...files, ...incomingFiles];
+      const { acceptedFiles, duplicates } = await partitionDuplicateBrowserUploads(submittedFiles);
+      setError([
+        duplicates.length ? orderCopy.duplicates(duplicates.length) : "",
+        acceptedFiles.length > MAX_FILES ? t.tooMany : "",
+      ].filter(Boolean).join(" "));
+      const next = acceptedFiles.slice(0, MAX_FILES);
+      if (next.length !== files.length || next.some((file, index) => file !== files[index])) {
+        setFiles(next);
+        setResponse(null);
+      }
+    } catch {
+      setError(orderCopy.validationFailed);
+    } finally {
+      checkingRef.current = false;
+      setChecking(false);
     }
-    const submittedFiles = [...files, ...incomingFiles];
-    const { acceptedFiles, duplicates } =
-      await partitionDuplicateBrowserUploads(submittedFiles);
-    setError(
-      duplicates.length
-        ? `${duplicates.length} duplicate PDF${duplicates.length === 1 ? " was" : "s were"} rejected. The remaining PDFs are ready.`
-        : "",
-    );
-    setFiles(acceptedFiles.slice(0, MAX_FILES));
   }
-  function validate() { if (files.length < 2) return t.noFiles; if (files.length > MAX_FILES) return t.tooMany; if (files.some((file) => !isPdf(file))) return t.invalidFile; if (files.some((file) => fileSizeMb(file) > MAX_PDF_SIZE_MB)) return t.tooLarge; return ""; }
-  async function handleSubmit(event) { event.preventDefault(); setError(""); setResponse(null); const validationError = validate(); if (validationError) return setError(validationError); const formData = new FormData(); files.forEach((file) => formData.append("files", file)); formData.append("output_filename", normalizePdfFilename(outputFilename, "combined-document.pdf")); formData.append("preserve_bookmarks", String(preserveBookmarks)); formData.append("preserve_metadata", String(preserveMetadata)); formData.append("system_language", systemLanguageFor(language)); setBusy(true); try { setResponse(await postAnalyzerFeature(FEATURE_PATH, formData, Boolean(user))); } catch (caught) { setError(hidePdfUploadLimitDetails(resolveCombinePdfError(caught, language), language)); } finally { setBusy(false); } }
+
+  function reorderFile(file, targetIndex) {
+    if (busyRef.current || checkingRef.current) return;
+    const next = moveCombineFile(files, file, targetIndex);
+    if (next === files) return;
+    setFiles(next);
+    setResponse(null);
+  }
+
+  function removeFile(file) {
+    if (busyRef.current || checkingRef.current || draggingRef.current) return;
+    setFiles((current) => current.filter((item) => item !== file));
+    setResponse(null);
+  }
+
+  function validate() {
+    if (files.length < 2) return t.noFiles;
+    if (files.length > MAX_FILES) return t.tooMany;
+    if (files.some((file) => !isPdf(file))) return t.invalidFile;
+    if (files.some((file) => fileSizeMb(file) > MAX_PDF_SIZE_MB)) return t.tooLarge;
+    return "";
+  }
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    if (busyRef.current || checkingRef.current || draggingRef.current) return;
+    setError("");
+    setResponse(null);
+    const validationError = validate();
+    if (validationError) return setError(validationError);
+    const formData = new FormData();
+    // The visible list is the sole source of truth for the merge sequence.
+    // FormData and the existing staged-upload manifest preserve this order.
+    files.forEach((file) => formData.append("files", file));
+    formData.append("output_filename", normalizePdfFilename(outputFilename, "combined-document.pdf"));
+    formData.append("preserve_bookmarks", String(preserveBookmarks));
+    formData.append("preserve_metadata", String(preserveMetadata));
+    formData.append("system_language", systemLanguageFor(language));
+    busyRef.current = true;
+    setBusy(true);
+    try {
+      setResponse(await postAnalyzerFeature(FEATURE_PATH, formData, Boolean(user)));
+    } catch (caught) {
+      setError(hidePdfUploadLimitDetails(resolveCombinePdfError(caught, language), language));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
   const result = response?.result || null;
   const downloadUrl = normalizeArtifactUrl(result?.download_url || result?.pdf_artifact?.download_url);
 
@@ -1252,7 +1625,41 @@ export default function CombinePdfPage() {
   );
   return (
     <AppSidebarLayout>
-      <main className="app-page min-h-screen px-4 py-6 app-text md:px-8"><button type="button" onClick={() => router.back()} className="mb-6 inline-flex items-center gap-2 text-sm app-text-muted"><ArrowLeft className="h-4 w-4" />{t.back}</button><section className="mb-6 rounded-3xl border app-surface-strong px-6 py-5"><p className="text-xs font-semibold uppercase tracking-[0.18em] app-text-soft">{t.badge}</p><h1 className="mt-2 text-3xl font-semibold app-text md:text-4xl">{t.title}</h1></section><form onSubmit={handleSubmit} className="grid gap-6 lg:grid-cols-[1fr_0.85fr]"><section className="rounded-3xl border app-surface-strong p-5"><h2 className="text-lg font-semibold app-text">{t.uploadTitle}</h2><p className="mt-1 text-sm app-text-muted">{t.uploadHelp}</p><label className="mt-4 flex cursor-pointer flex-col items-center justify-center rounded-3xl border border-dashed app-surface p-8 text-center"><UploadCloud className="h-10 w-10 app-text-muted" /><span className="mt-3 text-sm font-semibold app-text">{t.chooseFiles}</span><input type="file" multiple accept="application/pdf,.pdf" className="hidden" onChange={(event) => addFiles(event.target.files)} /></label><div className="mt-4 space-y-2">{files.map((file, index) => <div key={`${file.name}-${index}`} className="flex items-center justify-between gap-3 rounded-2xl border app-surface px-4 py-3 text-sm"><span className="truncate app-text"><Files className="mr-2 inline h-4 w-4" />{index + 1}. {file.name}</span><button type="button" onClick={() => setFiles((current) => current.filter((_, itemIndex) => itemIndex !== index))} className="text-red-300"><X className="h-4 w-4" /></button></div>)}</div></section><section className="space-y-6"><div className="rounded-3xl border app-surface-strong p-5"><input value={outputFilename} readOnly className="w-full rounded-2xl border app-surface px-4 py-3 app-text" /><label className="mt-4 flex items-center gap-3 text-sm app-text"><input type="checkbox" checked={preserveBookmarks} onChange={(event) => setPreserveBookmarks(event.target.checked)} />{t.preserveBookmarks}</label><label className="mt-3 flex items-center gap-3 text-sm app-text"><input type="checkbox" checked={preserveMetadata} onChange={(event) => setPreserveMetadata(event.target.checked)} />{t.preserveMetadata}</label></div>{error ? <p className="rounded-2xl border border-red-400/30 bg-red-400/10 p-4 text-sm text-red-200"><AlertTriangle className="mr-2 inline h-4 w-4" />{error}</p> : null}<button type="submit" disabled={busy} className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--app-button-bg)] px-5 py-4 text-sm font-semibold text-[var(--app-button-text)] disabled:opacity-60">{busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Files className="h-4 w-4" />}{busy ? t.combining : t.combine}</button>{result ? <section className="rounded-3xl border border-emerald-400/30 bg-emerald-400/10 p-5"><h2 className="flex items-center gap-2 text-lg font-semibold app-text"><CheckCircle2 className="h-5 w-5" />{t.resultTitle}</h2>{downloadUrl ? <a href={downloadUrl} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-4 py-2 text-sm font-semibold text-[var(--app-button-text)]"><Download className="h-4 w-4" />{t.download}</a> : null}<ProductionOutputActions result={result} artifactUrl={downloadUrl} filename={outputFilename} contentType="application/pdf" title={getPageRuntimeCopy("combinePdf", language).outputTitle} /></section> : null}</section></form></main>
+      <main className="app-page min-h-screen px-4 py-6 app-text md:px-8">
+        <button type="button" onClick={() => router.back()} className="mb-6 inline-flex items-center gap-2 text-sm app-text-muted"><ArrowLeft className="h-4 w-4" />{t.back}</button>
+        <section className="mb-6 rounded-3xl border app-surface-strong px-6 py-5">
+          <p className="text-xs font-semibold uppercase tracking-[0.18em] app-text-soft">{t.badge}</p>
+          <h1 className="mt-2 text-3xl font-semibold app-text md:text-4xl">{t.title}</h1>
+        </section>
+        <form onSubmit={handleSubmit} className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,0.85fr)]">
+          <section className="min-w-0 rounded-3xl border app-surface-strong p-4 sm:p-5">
+            <h2 className="text-lg font-semibold app-text">{t.uploadTitle}</h2>
+            <p className="mt-1 text-sm app-text-muted">{t.uploadHelp}</p>
+            <label className={`mt-4 flex flex-col items-center justify-center rounded-3xl border border-dashed app-surface p-6 text-center focus-within:outline focus-within:outline-2 ${selectionLocked || dragging ? "cursor-not-allowed opacity-60" : "cursor-pointer"}`}>
+              {checking ? <Loader2 className="h-10 w-10 animate-spin app-text-muted" /> : <UploadCloud className="h-10 w-10 app-text-muted" />}
+              <span className="mt-3 text-sm font-semibold app-text">{checking ? orderCopy.checking : t.chooseFiles}</span>
+              <input type="file" multiple accept="application/pdf,.pdf" className="sr-only" disabled={selectionLocked || dragging} onChange={(event) => {
+                const chosen = Array.from(event.target.files || []);
+                event.target.value = "";
+                void addFiles(chosen);
+              }} />
+            </label>
+            <CombineOrderList files={files} language={language} disabled={selectionLocked} onMove={reorderFile} onRemove={removeFile} onDragStateChange={updateDragState} />
+          </section>
+          <section className="min-w-0 space-y-6">
+            <div className="rounded-3xl border app-surface-strong p-5">
+              <input value={outputFilename} readOnly className="w-full rounded-2xl border app-surface px-4 py-3 app-text" />
+              <label className="mt-4 flex items-center gap-3 text-sm app-text"><input type="checkbox" checked={preserveBookmarks} onChange={(event) => setPreserveBookmarks(event.target.checked)} />{t.preserveBookmarks}</label>
+              <label className="mt-3 flex items-center gap-3 text-sm app-text"><input type="checkbox" checked={preserveMetadata} onChange={(event) => setPreserveMetadata(event.target.checked)} />{t.preserveMetadata}</label>
+            </div>
+            {error ? <p className="rounded-2xl border border-red-400/30 bg-red-400/10 p-4 text-sm text-red-200"><AlertTriangle className="mr-2 inline h-4 w-4" />{error}</p> : null}
+            <button type="submit" disabled={selectionLocked || dragging} className="inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[var(--app-button-bg)] px-5 py-4 text-sm font-semibold text-[var(--app-button-text)] disabled:opacity-60">
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Files className="h-4 w-4" />}{busy ? t.combining : t.combine}
+            </button>
+            {result ? <section className="rounded-3xl border border-emerald-400/30 bg-emerald-400/10 p-5"><h2 className="flex items-center gap-2 text-lg font-semibold app-text"><CheckCircle2 className="h-5 w-5" />{t.resultTitle}</h2>{downloadUrl ? <a href={downloadUrl} className="mt-4 inline-flex items-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-4 py-2 text-sm font-semibold text-[var(--app-button-text)]"><Download className="h-4 w-4" />{t.download}</a> : null}<ProductionOutputActions result={result} artifactUrl={downloadUrl} filename={outputFilename} contentType="application/pdf" title={getPageRuntimeCopy("combinePdf", language).outputTitle} /></section> : null}
+          </section>
+        </form>
+      </main>
     </AppSidebarLayout>
   );
 }
