@@ -78,6 +78,7 @@ def rate_limit_authenticated_paid_business(
         scope_id=scope_id or f"user:{user_id}",
         feature=feature,
         plan=PLAN_KEY,
+        account_count=account_count if account_count is not None else 1,
     )
 
 

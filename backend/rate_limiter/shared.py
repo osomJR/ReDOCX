@@ -8,6 +8,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import math
 import os
 import secrets
 import time
@@ -19,6 +20,7 @@ from backend.src.schema import FeatureType
 logger = logging.getLogger(__name__)
 
 SECONDS_IN_DAY = 24 * 60 * 60
+SECONDS_IN_30_DAYS = 30 * SECONDS_IN_DAY
 
 DEFAULT_BURST_LIMIT = int(os.getenv("RATE_LIMIT_BURST_LIMIT", "2"))
 DEFAULT_BURST_WINDOW_SECONDS = int(os.getenv("RATE_LIMIT_BURST_WINDOW_SECONDS", "10"))
@@ -237,6 +239,8 @@ AUXILIARY_ROUTE_SUFFIXES = frozenset(
         "/data-mask/review",
         "/compliance/preview",
         "/e-signature/layout",
+        "/redact/detect-document-type",
+        "/data-mask/detect-document-type",
     }
 )
 
@@ -252,8 +256,8 @@ AUTH_FREE_HEAVY_CREDIT_COST = {
     FeatureType.vault: 1,
     FeatureType.redact: 2,
     FeatureType.data_mask: 2,
-    FeatureType.compliance: 4,
-    FeatureType.structured_extract: 3,
+    FeatureType.compliance: 1,
+    FeatureType.structured_extract: 1,
     FeatureType.e_signature: 2,
     FeatureType.edit_pdf: 1,
     FeatureType.combine_pdf: 1,
@@ -262,32 +266,87 @@ AUTH_FREE_HEAVY_CREDIT_COST = {
     FeatureType.split_pdf: 1,
 }
 
-# Paid plans retain unlimited normal document operations. Only variable-cost AI /
-# media workloads participate in a very generous fair-use safety ceiling.
-PAID_AI_CREDIT_COST = {
-    FeatureType.summarize: 1,
-    FeatureType.explain: 1,
-    FeatureType.translate: 1,
-    FeatureType.grammar_correct: 1,
-    FeatureType.generate_questions: 3,
-    FeatureType.generate_answers: 3,
-    FeatureType.transcribe: 5,
-    FeatureType.text_to_speech: 5,
-    FeatureType.redact: 2,
-    FeatureType.data_mask: 2,
-    FeatureType.compliance: 5,
-    FeatureType.structured_extract: 4,
-}
-PAID_EXPENSIVE_FEATURES = frozenset(PAID_AI_CREDIT_COST)
-PAID_BATCH_COST_MULTIPLIER = {
-    "personal": 10,
-    "business": 25,
-    "enterprise": 50,
-}
-
-
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
     return max(minimum, int(os.getenv(name, str(default))))
+
+
+# Provider-backed processing only. These are configurable workload estimates,
+# not provider invoices. Keep local compute protected by throughput/leases.
+PAID_AI_CREDIT_COST = {
+    feature: _env_int(f"RATE_LIMIT_EXTERNAL_COST_{feature.name.upper()}", weight)
+    for feature, weight in {
+        FeatureType.summarize: 1,
+        FeatureType.explain: 1,
+        FeatureType.translate: 1,
+        FeatureType.grammar_correct: 1,
+        FeatureType.generate_questions: 3,
+        FeatureType.generate_answers: 3,
+        FeatureType.transcribe: 3,
+        FeatureType.text_to_speech: 9,
+        FeatureType.redact: 1,
+        FeatureType.data_mask: 1,
+        FeatureType.e_signature: 165,
+    }.items()
+}
+PAID_EXPENSIVE_FEATURES = frozenset(PAID_AI_CREDIT_COST) | frozenset({
+    FeatureType.compliance, FeatureType.structured_extract,
+})
+# Free provider credits are separate from the existing general/heavy counters.
+# A review that really calls Google SDP is not an unmetered provider call.
+FREE_EXTERNAL_LIMITS = {
+    "anonymous": (
+        _env_int("RATE_LIMIT_ANONYMOUS_EXTERNAL_CREDITS_PER_DAY", 3),
+        _env_int("RATE_LIMIT_ANONYMOUS_EXTERNAL_CREDITS_PER_30_DAYS", 12),
+    ),
+    "authenticated_free": (
+        _env_int("RATE_LIMIT_AUTH_FREE_EXTERNAL_CREDITS_PER_DAY", 12),
+        _env_int("RATE_LIMIT_AUTH_FREE_EXTERNAL_CREDITS_PER_30_DAYS", 48),
+    ),
+}
+
+
+# Workload units are estimates, not a claim of exact provider billing units.
+EXTERNAL_TEXT_CHARS_PER_UNIT = _env_int("RATE_LIMIT_EXTERNAL_TEXT_CHARS_PER_UNIT", 6000)
+EXTERNAL_TTS_CHARS_PER_UNIT = _env_int("RATE_LIMIT_EXTERNAL_TTS_CHARS_PER_UNIT", 1000)
+EXTERNAL_TRANSCRIBE_SECONDS_PER_UNIT = _env_int("RATE_LIMIT_EXTERNAL_TRANSCRIBE_SECONDS_PER_UNIT", 60)
+EXTERNAL_PRIVACY_BYTES_PER_UNIT = _env_int("RATE_LIMIT_EXTERNAL_PRIVACY_BYTES_PER_UNIT", 12000)
+EXTERNAL_PRIVACY_PAGES_PER_UNIT = _env_int("RATE_LIMIT_EXTERNAL_PRIVACY_PAGES_PER_UNIT", 10)
+EXTERNAL_PRIVACY_FILE_BYTES_PER_UNIT = _env_int("RATE_LIMIT_EXTERNAL_PRIVACY_FILE_BYTES_PER_UNIT", 1024 * 1024)
+FREE_EXTERNAL_GLOBAL_30D_LIMITS = {
+    "anonymous": _env_int("RATE_LIMIT_ANONYMOUS_EXTERNAL_GLOBAL_CREDITS_PER_30_DAYS", 0, minimum=0),
+    "authenticated_free": _env_int("RATE_LIMIT_AUTH_FREE_EXTERNAL_GLOBAL_CREDITS_PER_30_DAYS", 0, minimum=0),
+}
+
+
+def external_workload_units(feature: FeatureType, input_payload, action_payload=None) -> int:
+    """Calculate units from validated input; never trust submitted media duration."""
+    def blocks(amount: int, size: int) -> int:
+        return max(1, (amount + size - 1) // size)
+
+    if feature == FeatureType.transcribe:
+        # build_uploaded_media_payload has already probed the actual file.
+        duration = getattr(input_payload, "duration_seconds", None)
+        if isinstance(duration, bool) or not isinstance(duration, int) or duration < 1:
+            raise ValueError("A verified media duration is required for usage admission.")
+        return blocks(duration, EXTERNAL_TRANSCRIBE_SECONDS_PER_UNIT)
+    text = getattr(input_payload, "text", None)
+    text = text if isinstance(text, str) else ""
+    if feature == FeatureType.text_to_speech:
+        return blocks(len(text), EXTERNAL_TTS_CHARS_PER_UNIT)
+    if feature in {FeatureType.redact, FeatureType.data_mask}:
+        metadata = getattr(input_payload, "metadata", None)
+        pages = getattr(metadata, "page_count", None) or getattr(input_payload, "page_count", None)
+        page_units = blocks(pages, EXTERNAL_PRIVACY_PAGES_PER_UNIT) if isinstance(pages, int) and pages > 0 else 1
+        size_mb = getattr(input_payload, "file_size_mb", None)
+        file_units = (blocks(math.ceil(size_mb * 1024 * 1024), EXTERNAL_PRIVACY_FILE_BYTES_PER_UNIT)
+                      if isinstance(size_mb, (int, float)) and math.isfinite(size_mb) and size_mb > 0 else 1)
+        return max(page_units, file_units, blocks(len(text.encode("utf-8")), EXTERNAL_PRIVACY_BYTES_PER_UNIT))
+    if feature == FeatureType.generate_answers:
+        questions = getattr(action_payload, "questions", ()) or ()
+        extra = sum(len(q) for q in questions if isinstance(q, str))
+    else:
+        extra = 0
+    return blocks(len(text) + extra, EXTERNAL_TEXT_CHARS_PER_UNIT)
 
 
 @dataclass(frozen=True)
@@ -346,6 +405,7 @@ class PaidPlanPolicy:
     burst_window_seconds: int = 10
     ai_window_seconds: int = SECONDS_IN_DAY
     concurrency_lease_seconds: int = 30 * 60
+    monthly_ai_credit_limit: int = 179
 
 
 PAID_PLAN_POLICIES = {
@@ -353,22 +413,25 @@ PAID_PLAN_POLICIES = {
         plan="personal",
         tier_name="authenticated_paid_personal",
         burst_limit=_env_int("RATE_LIMIT_PERSONAL_BURST_LIMIT", 20),
-        ai_credit_limit=_env_int("RATE_LIMIT_PERSONAL_AI_CREDITS_PER_DAY", 300),
+        ai_credit_limit=_env_int("RATE_LIMIT_PERSONAL_AI_CREDITS_PER_DAY", 179),
+        monthly_ai_credit_limit=_env_int("RATE_LIMIT_PERSONAL_EXTERNAL_CREDITS_PER_30_DAYS", 179),
         concurrent_expensive_jobs=_env_int("RATE_LIMIT_PERSONAL_CONCURRENT_EXPENSIVE", 3),
     ),
     "business": PaidPlanPolicy(
         plan="business",
         tier_name="authenticated_paid_business",
         burst_limit=_env_int("RATE_LIMIT_BUSINESS_BURST_LIMIT", 100),
-        ai_credit_limit=_env_int("RATE_LIMIT_BUSINESS_AI_CREDITS_PER_DAY", 5000),
-        concurrent_expensive_jobs=_env_int("RATE_LIMIT_BUSINESS_CONCURRENT_EXPENSIVE", 20),
+        ai_credit_limit=_env_int("RATE_LIMIT_BUSINESS_AI_CREDITS_PER_DAY", 300),
+        monthly_ai_credit_limit=_env_int("RATE_LIMIT_BUSINESS_EXTERNAL_CREDITS_PER_30_DAYS", 419),
+        concurrent_expensive_jobs=_env_int("RATE_LIMIT_BUSINESS_CONCURRENT_EXPENSIVE", 8),
     ),
     "enterprise": PaidPlanPolicy(
         plan="enterprise",
         tier_name="authenticated_paid_enterprise",
         burst_limit=_env_int("RATE_LIMIT_ENTERPRISE_BURST_LIMIT", 500),
-        ai_credit_limit=_env_int("RATE_LIMIT_ENTERPRISE_AI_CREDITS_PER_DAY", 25000),
-        concurrent_expensive_jobs=_env_int("RATE_LIMIT_ENTERPRISE_CONCURRENT_EXPENSIVE", 100),
+        ai_credit_limit=_env_int("RATE_LIMIT_ENTERPRISE_AI_CREDITS_PER_DAY", 500),
+        monthly_ai_credit_limit=_env_int("RATE_LIMIT_ENTERPRISE_EXTERNAL_CREDITS_PER_30_DAYS", 749),
+        concurrent_expensive_jobs=_env_int("RATE_LIMIT_ENTERPRISE_CONCURRENT_EXPENSIVE", 16),
     ),
 }
 
@@ -699,6 +762,7 @@ class InMemorySlidingWindowLimiter:
 
     def __init__(self) -> None:
         self._buckets: dict[str, deque[int]] = defaultdict(deque)
+        self._bucket_windows: dict[str, int] = {}
         self._bindings: dict[str, tuple[str, int]] = {}
         self._leases: dict[str, dict[str, int]] = defaultdict(dict)
         self._lock = Lock()
@@ -739,6 +803,7 @@ class InMemorySlidingWindowLimiter:
         with self._lock:
             for index, spec in enumerate(buckets):
                 bucket = self._buckets[spec.key]
+                self._bucket_windows[spec.key] = spec.window_seconds
                 self._prune_bucket(bucket, now=now, window_seconds=spec.window_seconds)
                 current_count = len(bucket)
                 if current_count + spec.cost > spec.limit:
@@ -772,6 +837,7 @@ class InMemorySlidingWindowLimiter:
         now = int(timestamp_seconds)
         with self._lock:
             bucket = self._buckets[key]
+            self._bucket_windows[key] = window_seconds
             self._prune_bucket(bucket, now=now, window_seconds=window_seconds)
             bucket.append(now)
 
@@ -780,6 +846,7 @@ class InMemorySlidingWindowLimiter:
         with self._lock:
             for spec in buckets:
                 bucket = self._buckets[spec.key]
+                self._bucket_windows[spec.key] = spec.window_seconds
                 self._prune_bucket(bucket, now=now, window_seconds=spec.window_seconds)
                 for _ in range(spec.cost):
                     bucket.append(now)
@@ -883,13 +950,14 @@ class InMemorySlidingWindowLimiter:
                     self._leases.pop(key, None)
             empty_keys = []
             for key, bucket in self._buckets.items():
-                cutoff = now - SECONDS_IN_DAY
+                cutoff = now - self._bucket_windows.get(key, SECONDS_IN_DAY)
                 while bucket and bucket[0] <= cutoff:
                     bucket.popleft()
                 if not bucket:
                     empty_keys.append(key)
             for key in empty_keys:
                 self._buckets.pop(key, None)
+                self._bucket_windows.pop(key, None)
 
 
 class ResilientSwitchingLimiterBackend:
@@ -956,6 +1024,26 @@ class ResilientSwitchingLimiterBackend:
                         timestamp_seconds=now_seconds,
                     )
         return outcome
+
+    def enforce_many_durable(self, buckets: Sequence[BucketSpec]) -> MultiLimitOutcome:
+        """Provider spend must not reset on process restart or multiply across replicas."""
+        self._maybe_refresh_redis()
+        redis_backend = self._get_redis_backend()
+        if redis_backend is not None:
+            try:
+                now_seconds = int(time.time())
+                outcome = redis_backend.enforce_many(buckets, now_seconds=now_seconds)
+                if outcome.allowed:
+                    self._memory.record_many(buckets, timestamp_seconds=now_seconds)
+                return outcome
+            except Exception:
+                logger.warning("Durable provider-credit admission failed.", exc_info=True)
+                self._demote_to_memory()
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "rate_limit_unavailable", "message": "Provider usage limits are temporarily unavailable. Please retry."},
+            headers={"Retry-After": "5"},
+        )
 
     def bind_once(self, *, key: str, value: str, ttl_seconds: int) -> BindingOutcome:
         self._maybe_refresh_redis()
@@ -1170,6 +1258,19 @@ class SharedRateLimiter:
         return any(path.endswith(suffix) for suffix in AUXILIARY_ROUTE_SUFFIXES)
 
     def _free_usage_cost(self, request: Request, feature: FeatureType, family: str) -> tuple[int, int, bool]:
+        path = self._path(request)
+        # Navigation/download/delete operations are not document processing.
+        if path.endswith("/compliance/options") or (
+            path.endswith("/e-signature/manage") and request.method == "GET"
+        ) or (feature == FeatureType.vault and (
+            request.method == "GET" or (
+                path.endswith("/vault") and "/batch/" not in path
+                and getattr(request, "_form", None) is not None
+                and isinstance(request._form.get("operation"), str)
+                and request._form.get("operation") in {"list", "retrieve", "get", "delete"}
+            )
+        )):
+            return 0, 0, False
         if self._is_auxiliary_request(request):
             return 0, 0, True
         if family == "light":
@@ -1178,15 +1279,101 @@ class SharedRateLimiter:
         return heavy_cost, heavy_cost, False
 
     def _paid_ai_cost(self, request: Request, feature: FeatureType, plan: str) -> int:
-        cost = int(PAID_AI_CREDIT_COST.get(feature, 0))
-        if not cost:
-            return 0
+        # Batch admission is deferred until the existing route validates the
+        # selection and identifies duplicates. Signing admission is deferred
+        # until the validated envelope and idempotency check are available.
         path = self._path(request)
-        if path.endswith("/e-signature/layout"):
+        if getattr(request.state, "redocx_defer_external", False):
             return 0
-        if "/batch/" in path:
-            cost *= int(PAID_BATCH_COST_MULTIPLIER.get(plan, 1))
-        return cost
+        if path.endswith(("/detect-document-type", "/e-signature/layout", "/e-signature/manage")):
+            return 0
+        return int(PAID_AI_CREDIT_COST.get(feature, 0))
+
+    @staticmethod
+    def _external_buckets(prefix: str, cost: int, daily: int, monthly: int,
+                          *, daily_key: str = "external_v2_daily", daily_window: int = SECONDS_IN_DAY,
+                          free: bool = False) -> list[BucketSpec]:
+        if cost <= 0:
+            return []
+        next_step = "Sign in or upgrade for more provider-backed processing." if free else "Try again when credits replenish or submit a smaller workload."
+        return [
+            BucketSpec(key=f"{prefix}:{daily_key}", limit=daily, window_seconds=daily_window,
+                       cost=cost, message=f"Rolling 24-hour provider-backed allowance reached. {next_step}"),
+            BucketSpec(key=f"{prefix}:external_v2_30d", limit=monthly, window_seconds=SECONDS_IN_30_DAYS,
+                       cost=cost, message=f"Rolling 30-day provider-backed allowance reached. {next_step}"),
+        ]
+
+    def _free_external_buckets(self, policy: RateLimitPolicy, identity_kind: str,
+                               identity: str, cost: int) -> list[BucketSpec]:
+        daily, monthly = FREE_EXTERNAL_LIMITS[policy.tier_name]
+        buckets = self._external_buckets(f"rate:{policy.tier_name}:{identity_kind}:{identity}",
+                                        cost, daily, monthly, free=True)
+        global_limit = FREE_EXTERNAL_GLOBAL_30D_LIMITS[policy.tier_name]
+        if cost > 0 and global_limit:
+            buckets.append(BucketSpec(
+                key=f"rate:{policy.tier_name}:external_v2_global_30d", limit=global_limit,
+                window_seconds=SECONDS_IN_30_DAYS, cost=cost,
+                message="The shared free provider-processing allowance is currently exhausted. Try again later or upgrade.",
+            ))
+        return buckets
+
+    def _paid_external_buckets(self, policy: PaidPlanPolicy, scope: str,
+                               cost: int, account_count: int) -> list[BucketSpec]:
+        # account_count is the verified purchased seat capacity, not client input.
+        seats = account_count if policy.plan in {"business", "enterprise"} else 1
+        if isinstance(seats, bool) or not isinstance(seats, int) or seats < 1:
+            raise ValueError("Invalid verified paid seat count.")
+        return self._external_buckets(
+            f"rate:{policy.tier_name}:scope:{scope}", cost,
+            policy.ai_credit_limit * seats, policy.monthly_ai_credit_limit * seats,
+            daily_key="external_v2_daily", daily_window=policy.ai_window_seconds,
+        )
+
+    def charge_authenticated_external(self, *, user_id: str, scope_id: str,
+                                      plan: str, account_count: int,
+                                      feature: FeatureType, units: int,
+                                      pending_buckets: Sequence[BucketSpec] = ()) -> None:
+        """Admit validated unique batch items or a validated signing submission.
+
+        No refund after admission: an attempted provider call can still cost money.
+        This intentionally does not charge the throughput bucket a second time.
+        """
+        if isinstance(units, bool) or not isinstance(units, int) or units < 1:
+            raise ValueError("External workload must be a positive integer.")
+        cost = int(PAID_AI_CREDIT_COST.get(feature, 0)) * units
+        if not cost:
+            return
+        if plan == "free":
+            buckets = self._free_external_buckets(AUTHENTICATED_FREE_POLICY, "user", user_id, cost)
+        else:
+            policy = PAID_PLAN_POLICIES[plan]
+            buckets = self._paid_external_buckets(policy, scope_id, cost, account_count)
+        self._enforce_atomic([*pending_buckets, *buckets], durable=True)
+
+    def charge_anonymous_external(self, *, identity: str, feature: FeatureType,
+                                  units: int, pending_buckets: Sequence[BucketSpec] = ()) -> None:
+        if not identity or isinstance(units, bool) or not isinstance(units, int) or units < 1:
+            raise ValueError("Invalid verified anonymous usage context.")
+        cost = int(PAID_AI_CREDIT_COST.get(feature, 0)) * units
+        if cost:
+            buckets = self._free_external_buckets(ANONYMOUS_POLICY, "anon", identity, cost)
+            self._enforce_atomic([*pending_buckets, *buckets], durable=True)
+
+    def _admit_free_request(self, request: Request, feature: FeatureType,
+                            policy: RateLimitPolicy, identity_kind: str, identity: str,
+                            buckets: list[BucketSpec]) -> None:
+        # On explicitly deferred provider routes, record general/auxiliary usage
+        # atomically with provider credits after input validation. Burst is still
+        # enforced before expensive local parsing. Draft/signing routes retain
+        # their original general quota even when no external seal is requested.
+        if getattr(request.state, "redocx_defer_external", False) and feature in PAID_AI_CREDIT_COST and feature != FeatureType.e_signature:
+            request.state.redocx_pending_free_buckets = tuple(b for b in buckets if not b.key.endswith(":burst"))
+            request.state.redocx_free_usage_identity = identity
+            self._enforce_atomic([b for b in buckets if b.key.endswith(":burst")])
+            return
+        external_cost = self._paid_ai_cost(request, feature, policy.tier_name)
+        buckets.extend(self._free_external_buckets(policy, identity_kind, identity, external_cost))
+        self._enforce_atomic(buckets, durable=external_cost > 0)
 
     def _build_free_buckets(
         self,
@@ -1286,8 +1473,18 @@ class SharedRateLimiter:
             )
         return buckets
 
-    def _enforce_atomic(self, buckets: Sequence[BucketSpec]) -> None:
-        outcome = self.backend.enforce_many(buckets)
+    def _enforce_atomic(self, buckets: Sequence[BucketSpec], *, durable: bool = False) -> None:
+        if any(spec.cost > spec.limit for spec in buckets):
+            raise HTTPException(status_code=429, detail={
+                "error": "rate_limit_exceeded",
+                "message": "This workload exceeds your plan's full allowance. Submit a smaller workload or upgrade.",
+            })
+        # Production uses the existing switching backend; test backends can
+        # exercise the same atomic rules in isolation without a live Redis.
+        if durable and isinstance(self.backend, ResilientSwitchingLimiterBackend):
+            outcome = self.backend.enforce_many_durable(buckets)
+        else:
+            outcome = self.backend.enforce_many(buckets)
         if outcome.allowed:
             return
         rejected_index = outcome.rejected_index
@@ -1553,7 +1750,7 @@ class SharedRateLimiter:
             heavy_cost=heavy_cost,
             auxiliary=auxiliary,
         )
-        self._enforce_atomic(buckets)
+        self._admit_free_request(request, feature, policy, "anon", identity, buckets)
 
     def enforce_authenticated_free(
         self,
@@ -1594,7 +1791,7 @@ class SharedRateLimiter:
             heavy_cost=heavy_cost,
             auxiliary=auxiliary,
         )
-        self._enforce_atomic(buckets)
+        self._admit_free_request(request, feature, policy, "user", user_key, buckets)
 
     def enforce_authenticated_paid(
         self,
@@ -1604,6 +1801,7 @@ class SharedRateLimiter:
         scope_id: str,
         feature: FeatureType,
         plan: str,
+        account_count: int = 1,
     ) -> Optional[PaidLease]:
         policy = PAID_PLAN_POLICIES.get(plan)
         if policy is None:
@@ -1612,7 +1810,18 @@ class SharedRateLimiter:
         prefix = f"rate:{policy.tier_name}:scope:{scope}"
         lease: Optional[PaidLease] = None
 
-        if feature in PAID_EXPENSIVE_FEATURES:
+        ai_cost = self._paid_ai_cost(request, feature, plan)
+        buckets = [
+            BucketSpec(key=f"{prefix}:burst", limit=policy.burst_limit,
+                       window_seconds=policy.burst_window_seconds,
+                       message="Paid-plan safety throughput exceeded. Retry shortly.")
+        ]
+        buckets.extend(self._paid_external_buckets(policy, scope, ai_cost, account_count))
+
+        if feature in PAID_EXPENSIVE_FEATURES and not (
+            self._path(request).endswith(("/compliance/options", "/e-signature/manage"))
+            and request.method == "GET"
+        ):
             lease_key = f"{prefix}:concurrency"
             lease_outcome = self.backend.acquire_lease(
                 key=lease_key,
@@ -1635,30 +1844,8 @@ class SharedRateLimiter:
                 )
             lease = PaidLease(key=lease_key, token=lease_outcome.token)
 
-        ai_cost = self._paid_ai_cost(request, feature, plan)
-        buckets = [
-            BucketSpec(
-                key=f"{prefix}:burst",
-                limit=policy.burst_limit,
-                window_seconds=policy.burst_window_seconds,
-                message="Paid-plan safety throughput exceeded. Retry shortly.",
-            )
-        ]
-        if ai_cost > 0:
-            buckets.append(
-                BucketSpec(
-                    key=f"{prefix}:ai_fair_use",
-                    limit=policy.ai_credit_limit,
-                    window_seconds=policy.ai_window_seconds,
-                    cost=ai_cost,
-                    message=(
-                        "High-cost AI/media fair-use safety ceiling reached for this plan. "
-                        "Normal document tools remain unlimited; contact ReDOCX for higher processing capacity."
-                    ),
-                )
-            )
         try:
-            self._enforce_atomic(buckets)
+            self._enforce_atomic(buckets, durable=ai_cost > 0)
         except Exception:
             if lease is not None:
                 self.release_paid_lease(lease)
@@ -2041,11 +2228,11 @@ ANONYMOUS_POLICY = RateLimitPolicy(
 
 AUTHENTICATED_FREE_POLICY = RateLimitPolicy(
     tier_name="authenticated_free",
-    total_limit=_env_int("RATE_LIMIT_AUTH_FREE_TOTAL_CREDITS", 12),
-    heavy_limit=_env_int("RATE_LIMIT_AUTH_FREE_HEAVY_CREDITS", 8),
+    total_limit=_env_int("RATE_LIMIT_AUTH_FREE_TOTAL_CREDITS", 15),
+    heavy_limit=_env_int("RATE_LIMIT_AUTH_FREE_HEAVY_CREDITS", 10),
     burst_limit=_env_int("RATE_LIMIT_AUTH_FREE_BURST_LIMIT", 4),
     network_burst_limit=_env_int("RATE_LIMIT_AUTH_FREE_NETWORK_BURST_LIMIT", 120),
-    auxiliary_limit=_env_int("RATE_LIMIT_AUTH_FREE_AUXILIARY_PER_DAY", 8),
+    auxiliary_limit=_env_int("RATE_LIMIT_AUTH_FREE_AUXILIARY_PER_DAY", 12),
 )
 
 

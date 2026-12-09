@@ -41,7 +41,9 @@ from backend.esignature_persistence import (
     PostgresEnvelopeRepository,
     PostgresSigningTokenRepository,
 )
-from backend.rate_limiter.dependencies import rate_limit_for_feature
+from backend.rate_limiter.dependencies import (
+    rate_limit_for_feature, charge_request_external_workload, charge_validated_processing,
+)
 from backend.subscriptions import UserEntitlement, get_user_entitlement
 from backend.vault_upload_policy import (
     VaultUploadLimitError,
@@ -174,7 +176,7 @@ from backend.src.processing.pdf_tools.source_text import (
 from backend.src.workflow_router import WorkflowRouter
 from backend.src.esignature_service import ESignatureService, ESignatureServiceConfig
 from backend.src.processing.esignature.layout import analyze_esignature_pdf
-from backend.src.processing.esignature.pades import PAdESConfig, PAdESConfigurationError, PAdESProviderError
+from backend.src.processing.esignature.pades import PAdESConfig, PAdESConfigurationError
 from backend.src.storage.artifacts import (
     LocalArtifactStorage,
     artifact_owner_context,
@@ -843,6 +845,8 @@ def _run_request(
     artifact_owner_user_id: str,
     artifact_owner_organization_id: str | None = None,
     workflow_router_override: WorkflowRouter | None = None,
+    usage_http_request: Request | None = None,
+    usage_entitlement: UserEntitlement | None = None,
     **context: Any,
 ) -> AnalyzerResponse:
     try:
@@ -852,6 +856,8 @@ def _run_request(
             organization_id=artifact_owner_organization_id,
             feature=feature,
         ), upload_processing_session(request):
+            if usage_http_request is not None or usage_entitlement is not None:
+                charge_validated_processing(request, http_request=usage_http_request, entitlement=usage_entitlement)
             dispatcher = workflow_router_override or workflow_router
             return dispatcher.handle(
                 request,
@@ -887,8 +893,6 @@ def _run_request(
         raise
     except TypeError as exc:
         raise _bad_request(str(exc)) from exc
-    except PAdESProviderError as exc:
-        raise _esignature_provider_http_error(exc) from None
     except PAdESConfigurationError as exc:
         raise _esignature_seal_configuration_error(exc) from exc
     except RuntimeError as exc:
@@ -1485,6 +1489,7 @@ def _run_privacy_request(
     artifact_owner_user_id: str,
     artifact_owner_organization_id: str | None = None,
     custom_redactions: list[str] | None = None,
+    usage_http_request: Request | None = None,
 ) -> ProtectedArtifactResult:
     try:
         with artifact_owner_context(
@@ -1492,6 +1497,8 @@ def _run_privacy_request(
             organization_id=artifact_owner_organization_id,
             feature=request.action.value,
         ), upload_processing_session(request):
+            if usage_http_request is not None:
+                charge_validated_processing(request, http_request=usage_http_request)
             execution = workflow_router.execute(
                 request,
                 privacy_source_path=source_path,
@@ -2548,7 +2555,7 @@ def batch_summarize_route(
             policy=_policy_for_action(FeatureType.summarize),
             system_language=system_language,
         )
-        return _run_request(request, **_artifact_owner_kwargs(current_user))
+        return _run_request(request, usage_entitlement=entitlement, **_artifact_owner_kwargs(current_user))
 
     return _run_batch_uploads(action=FeatureType.summarize, files=files, policy=policy, operation=operation)
 
@@ -2571,7 +2578,7 @@ def batch_grammar_correct_route(
             policy=_policy_for_action(FeatureType.grammar_correct),
             system_language=system_language,
         )
-        return _run_request(request, **_artifact_owner_kwargs(current_user))
+        return _run_request(request, usage_entitlement=entitlement, **_artifact_owner_kwargs(current_user))
 
     return _run_batch_uploads(action=FeatureType.grammar_correct, files=files, policy=policy, operation=operation)
 
@@ -2600,7 +2607,7 @@ def batch_translate_route(
             policy=_policy_for_action(FeatureType.translate),
             system_language=system_language,
         )
-        return _run_request(request, **_artifact_owner_kwargs(current_user))
+        return _run_request(request, usage_entitlement=entitlement, **_artifact_owner_kwargs(current_user))
 
     return _run_batch_uploads(action=FeatureType.translate, files=files, policy=policy, operation=operation)
 
@@ -2627,7 +2634,7 @@ def batch_explain_route(
             policy=_policy_for_action(FeatureType.explain),
             system_language=system_language,
         )
-        return _run_request(request, **_artifact_owner_kwargs(current_user))
+        return _run_request(request, usage_entitlement=entitlement, **_artifact_owner_kwargs(current_user))
 
     return _run_batch_uploads(action=FeatureType.explain, files=files, policy=policy, operation=operation)
 
@@ -2650,7 +2657,7 @@ def batch_generate_questions_route(
             policy=_policy_for_action(FeatureType.generate_questions),
             system_language=system_language,
         )
-        response = _run_request(request, **_artifact_owner_kwargs(current_user))
+        response = _run_request(request, usage_entitlement=entitlement, **_artifact_owner_kwargs(current_user))
         body = response.model_dump(mode="json")
         generated_questions_text = _generated_questions_text_from_response(response)
         if generated_questions_text:
@@ -2688,7 +2695,7 @@ def batch_generate_answers_route(
             policy=_policy_for_action(FeatureType.generate_answers),
             system_language=system_language,
         )
-        return _run_request(request, **_artifact_owner_kwargs(current_user))
+        return _run_request(request, usage_entitlement=entitlement, **_artifact_owner_kwargs(current_user))
 
     return _run_batch_uploads(action=FeatureType.generate_answers, files=files, policy=policy, operation=operation)
 
@@ -2849,7 +2856,7 @@ def batch_transcribe_route(
             policy=_policy_for_action(FeatureType.transcribe),
             system_language=system_language,
         )
-        return _run_request(request, **_artifact_owner_kwargs(current_user))
+        return _run_request(request, usage_entitlement=entitlement, **_artifact_owner_kwargs(current_user))
 
     return _run_batch_uploads(
         action=FeatureType.transcribe,
@@ -2908,7 +2915,7 @@ def convert_route(
     )
 
 
-@router.post("/summarize", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.summarize))])
+@router.post("/summarize", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.summarize, defer_external=True))])
 def summarize_route(
     http_request: Request,
     http_response: Response,
@@ -2927,6 +2934,7 @@ def summarize_route(
     )
     response = _run_request(
         request,
+        usage_http_request=http_request,
         **_artifact_owner_kwargs(
             current_user,
             request=http_request,
@@ -2943,7 +2951,7 @@ def summarize_route(
     )
 
 
-@router.post("/grammar-correct", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.grammar_correct))])
+@router.post("/grammar-correct", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.grammar_correct, defer_external=True))])
 def grammar_correct_route(
     http_request: Request,
     http_response: Response,
@@ -2962,6 +2970,7 @@ def grammar_correct_route(
     )
     response = _run_request(
         request,
+        usage_http_request=http_request,
         **_artifact_owner_kwargs(
             current_user,
             request=http_request,
@@ -2978,7 +2987,7 @@ def grammar_correct_route(
     )
 
 
-@router.post("/translate", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.translate))])
+@router.post("/translate", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.translate, defer_external=True))])
 def translate_route(
     http_request: Request,
     http_response: Response,
@@ -3003,6 +3012,7 @@ def translate_route(
     )
     response = _run_request(
         request,
+        usage_http_request=http_request,
         **_artifact_owner_kwargs(
             current_user,
             request=http_request,
@@ -3019,8 +3029,9 @@ def translate_route(
     )
 
 
-@router.post("/transcribe", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.transcribe))])
+@router.post("/transcribe", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.transcribe, defer_external=True))])
 def transcribe_route(
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile = File(...),
     media_type: MediaType = Form(...),
@@ -3053,7 +3064,7 @@ def transcribe_route(
         system_language=system_language,
     )
     return _ensure_download_url(
-        _run_request(request, **_artifact_owner_kwargs(current_user)),
+        _run_request(request, usage_http_request=http_request, **_artifact_owner_kwargs(current_user)),
         download_filename=_download_filename_for_action(
             FeatureType.transcribe,
             source_filename,
@@ -3065,9 +3076,10 @@ def transcribe_route(
 @router.post(
     "/text-to-speech",
     response_model=AnalyzerResponse,
-    dependencies=[Depends(rate_limit_for_feature(FeatureType.text_to_speech))],
+    dependencies=[Depends(rate_limit_for_feature(FeatureType.text_to_speech, defer_external=True))],
 )
 def text_to_speech_route(
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile | None = File(default=None),
     text: str | None = Form(
@@ -3107,6 +3119,7 @@ def text_to_speech_route(
     )
     response = _run_request(
         request,
+        usage_http_request=http_request,
         **_artifact_owner_kwargs(current_user),
     )
     return _ensure_download_url(
@@ -3115,7 +3128,7 @@ def text_to_speech_route(
     )
 
 
-@router.post("/explain", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.explain))])
+@router.post("/explain", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.explain, defer_external=True))])
 def explain_route(
     http_request: Request,
     http_response: Response,
@@ -3138,6 +3151,7 @@ def explain_route(
     )
     response = _run_request(
         request,
+        usage_http_request=http_request,
         **_artifact_owner_kwargs(
             current_user,
             request=http_request,
@@ -3154,8 +3168,9 @@ def explain_route(
     )
 
 
-@router.post("/generate-questions", dependencies=[Depends(rate_limit_for_feature(FeatureType.generate_questions))])
+@router.post("/generate-questions", dependencies=[Depends(rate_limit_for_feature(FeatureType.generate_questions, defer_external=True))])
 def generate_questions_route(
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile | None = File(default=None),
     text: str | None = Form(default=None, max_length=INLINE_TEXT_POLICY.max_chars),
@@ -3170,7 +3185,7 @@ def generate_questions_route(
         system_language=system_language,
     )
     response = _ensure_download_url(
-        _run_request(request, **_artifact_owner_kwargs(current_user)),
+        _run_request(request, usage_http_request=http_request, **_artifact_owner_kwargs(current_user)),
         download_filename=(
             _download_filename_for_action(
                 FeatureType.generate_questions,
@@ -3187,8 +3202,9 @@ def generate_questions_route(
     return body
 
 
-@router.post("/generate-answers", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.generate_answers))])
+@router.post("/generate-answers", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.generate_answers, defer_external=True))])
 def generate_answers_route(
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile | None = File(default=None),
     text: str | None = Form(default=None, max_length=INLINE_TEXT_POLICY.max_chars),
@@ -3207,7 +3223,7 @@ def generate_answers_route(
         policy=_policy_for_action(FeatureType.generate_answers),
         system_language=system_language,
     )
-    response = _run_request(request, **_artifact_owner_kwargs(current_user))
+    response = _run_request(request, usage_http_request=http_request, **_artifact_owner_kwargs(current_user))
     return _ensure_download_url(
         response,
         download_filename=(
@@ -3506,7 +3522,7 @@ def vault_download_route(
 # -----------------------------------------------------------------------------
 
 
-@router.post("/redact/detect-document-type")
+@router.post("/redact/detect-document-type", dependencies=[Depends(rate_limit_for_feature(FeatureType.redact))])
 def redact_detect_document_type_route(
     _current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile = File(...),
@@ -3514,7 +3530,7 @@ def redact_detect_document_type_route(
     return _detect_privacy_document_type_upload(action=FeatureType.redact, file=file)
 
 
-@router.post("/data-mask/detect-document-type")
+@router.post("/data-mask/detect-document-type", dependencies=[Depends(rate_limit_for_feature(FeatureType.data_mask))])
 def data_mask_detect_document_type_route(
     _current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile = File(...),
@@ -3522,8 +3538,9 @@ def data_mask_detect_document_type_route(
     return _detect_privacy_document_type_upload(action=FeatureType.data_mask, file=file)
 
 
-@router.post("/redact/review", dependencies=[Depends(rate_limit_for_feature(FeatureType.redact))])
+@router.post("/redact/review", dependencies=[Depends(rate_limit_for_feature(FeatureType.redact, defer_external=True))])
 def redact_review_route(
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile = File(...),
     document_type: RedactionMaskingDocumentType | None = Form(default=None),
@@ -3549,6 +3566,7 @@ def redact_review_route(
         cleaned_custom_redactions = _parse_custom_redaction_strings(custom_redactions)
         processed = _run_privacy_request(
             request,
+            usage_http_request=http_request,
             source_path=_privacy_source_path(input_payload),
             custom_redactions=cleaned_custom_redactions,
             **_artifact_owner_kwargs(current_user),
@@ -3576,8 +3594,9 @@ def redact_review_route(
         }
 
 
-@router.post("/data-mask/review", dependencies=[Depends(rate_limit_for_feature(FeatureType.data_mask))])
+@router.post("/data-mask/review", dependencies=[Depends(rate_limit_for_feature(FeatureType.data_mask, defer_external=True))])
 def data_mask_review_route(
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile = File(...),
     document_type: RedactionMaskingDocumentType | None = Form(default=None),
@@ -3603,6 +3622,7 @@ def data_mask_review_route(
         cleaned_custom_redactions = _parse_custom_redaction_strings(custom_redactions)
         processed = _run_privacy_request(
             request,
+            usage_http_request=http_request,
             source_path=_privacy_source_path(input_payload),
             custom_redactions=cleaned_custom_redactions,
             **_artifact_owner_kwargs(current_user),
@@ -3630,8 +3650,9 @@ def data_mask_review_route(
         }
 
 
-@router.post("/redact", dependencies=[Depends(rate_limit_for_feature(FeatureType.redact))])
+@router.post("/redact", dependencies=[Depends(rate_limit_for_feature(FeatureType.redact, defer_external=True))])
 def redact_route(
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile = File(...),
     document_type: RedactionMaskingDocumentType | None = Form(default=None),
@@ -3656,6 +3677,7 @@ def redact_route(
         )
         processed = _run_privacy_request(
             request,
+            usage_http_request=http_request,
             source_path=_privacy_source_path(input_payload),
             custom_redactions=_parse_custom_redaction_strings(custom_redactions),
             **_artifact_owner_kwargs(current_user),
@@ -3670,8 +3692,9 @@ def redact_route(
         }
 
 
-@router.post("/data-mask", dependencies=[Depends(rate_limit_for_feature(FeatureType.data_mask))])
+@router.post("/data-mask", dependencies=[Depends(rate_limit_for_feature(FeatureType.data_mask, defer_external=True))])
 def data_mask_route(
+    http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
     file: UploadFile = File(...),
     document_type: RedactionMaskingDocumentType | None = Form(default=None),
@@ -3696,6 +3719,7 @@ def data_mask_route(
         )
         processed = _run_privacy_request(
             request,
+            usage_http_request=http_request,
             source_path=_privacy_source_path(input_payload),
             custom_redactions=_parse_custom_redaction_strings(custom_redactions),
             **_artifact_owner_kwargs(current_user),
@@ -4660,17 +4684,7 @@ def _esignature_seal_configuration_error(exc: PAdESConfigurationError) -> HTTPEx
     })
 
 
-def _esignature_provider_http_error(exc: PAdESProviderError) -> HTTPException:
-    logger.warning("E-signature remote seal failed: %s", exc.category)
-    return HTTPException(status_code=503, detail={
-        "error": "esignature_provider_unavailable",
-        "message": "Secure document sealing could not be completed. Contact ReDOCX support before retrying.",
-    })
-
-
 def _recipient_http_exception(exc: Exception) -> HTTPException:
-    if isinstance(exc, PAdESProviderError):
-        return _esignature_provider_http_error(exc)
     if isinstance(exc, PAdESConfigurationError):
         return _esignature_seal_configuration_error(exc)
     message = str(exc).lower()
@@ -4793,7 +4807,7 @@ def esignature_layout_route(
         Path(source_path).unlink(missing_ok=True)
 
 
-@router.post("/e-signature", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.e_signature))])
+@router.post("/e-signature", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.e_signature, defer_external=True))])
 def esignature_route(
     http_request: Request,
     current_user: AuthenticatedUser = Depends(get_current_user),
@@ -4962,6 +4976,13 @@ def esignature_route(
                 esignature_service=esignature_service,
                 download_url_builder=_download_url_for_storage_key,
             )
+            if payload.action in {ESignatureAction.send, ESignatureAction.complete_signing}:
+                # Reserve for all signing stages of each source document, so
+                # future token-based signing is covered by the paying sender.
+                signing_stages = max(1, len(payload.recipients) + int(payload.self_signer is not None))
+                charge_request_external_workload(
+                    http_request, FeatureType.e_signature, len(uploads) * signing_stages,
+                )
             response = _run_request(
                 request,
                 workflow_router_override=dispatcher,
@@ -4986,8 +5007,6 @@ def esignature_route(
         raise
     except (ValidationError, TypeError, ValueError) as exc:
         raise _bad_request(f"Invalid e-signature request: {exc}") from exc
-    except PAdESProviderError as exc:
-        raise _esignature_provider_http_error(exc) from None
     except PAdESConfigurationError as exc:
         raise _esignature_seal_configuration_error(exc) from exc
     except RuntimeError as exc:

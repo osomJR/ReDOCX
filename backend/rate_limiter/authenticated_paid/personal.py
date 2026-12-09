@@ -53,7 +53,7 @@ def _validate_feature(feature: FeatureType) -> None:
 def _validate_account_count(account_count: int | None) -> None:
     if account_count is None:
         return
-    if not isinstance(account_count, int) or account_count != 1:
+    if isinstance(account_count, bool) or not isinstance(account_count, int) or account_count != 1:
         raise HTTPException(
             status_code=403,
             detail={
@@ -83,6 +83,7 @@ def rate_limit_authenticated_paid_personal(
         scope_id=scope_id or f"user:{user_id}",
         feature=feature,
         plan=PLAN_KEY,
+        account_count=account_count if account_count is not None else 1,
     )
 
 

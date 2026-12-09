@@ -136,24 +136,25 @@ UPGRADE_TARGETS_BY_CURRENT: dict[BillingPlanName, set[BillingPlanName]] = {
 PLAN_CATALOG: dict[BillingPlanName, dict[str, Any]] = {
     "free": {
         "name": "Free",
-        "summary": "Authenticated free access with daily usage limits.",
+        "summary": "Free access with daily workflow limits and a rolling 30-day provider allowance.",
         "price_label": "$0",
         "billing_period": "forever",
         "account_count_label": "1 user",
         "features": [
             "Authenticated access to supported AI tools",
-            "Free-tier request limits",
-            "Heavy-feature quota applies",
+            "Daily workflow and rolling 30-day provider limits",
+            "Signing drafts available; final signing requires sufficient provider credits",
         ],
     },
     "personal": {
         "name": "Personal",
-        "summary": "Unlimited individual access for one user.",
+        "summary": "Individual document tools and a dedicated provider-processing allowance.",
         "price_label": "Personal plan",
         "billing_period": "per user",
         "account_count_label": "1 user",
         "features": [
-            "Unlimited supported feature use",
+            "Normal document tools without a daily feature quota (safety limits apply)",
+            "Daily and rolling 30-day provider allowance",
             "PDF tools and e-signature access",
             "Best for one professional user",
         ],
@@ -165,7 +166,8 @@ PLAN_CATALOG: dict[BillingPlanName, dict[str, Any]] = {
         "billing_period": "team plan",
         "account_count_label": "1–19 users",
         "features": [
-            "Unlimited supported feature use",
+            "Normal document tools without a daily feature quota (safety limits apply)",
+            "Daily and rolling 30-day provider allowance pooled by paid seat",
             "Team projects and organization workspace",
             "Business team messaging and calls",
         ],
@@ -177,7 +179,8 @@ PLAN_CATALOG: dict[BillingPlanName, dict[str, Any]] = {
         "billing_period": "organization plan",
         "account_count_label": "1+ users",
         "features": [
-            "Unlimited supported feature use",
+            "Normal document tools without a daily feature quota (safety limits apply)",
+            "Daily and rolling 30-day provider allowance pooled by paid seat",
             "Enterprise organization capacity",
             "Designed for larger teams and governed deployments",
         ],

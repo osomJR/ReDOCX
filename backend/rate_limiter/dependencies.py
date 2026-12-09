@@ -35,6 +35,8 @@ from backend.rate_limiter.shared import (
     PDF_TOOL_FEATURES,
     PaidLease,
     get_shared_rate_limiter,
+    external_workload_units,
+    PAID_AI_CREDIT_COST,
 )
 
 
@@ -70,6 +72,54 @@ def _apply_authenticated_free_limit(
         user_id=user_id,
         feature=feature,
     )
+
+
+def _paid_scope_id(entitlement: UserEntitlement, user_id: str) -> str:
+    organization_id = getattr(entitlement, "organization_id", None)
+    return (f"org:{organization_id}"
+            if organization_id and entitlement.plan in {"business", "enterprise"}
+            else f"user:{user_id}")
+
+
+def charge_validated_external_workload(entitlement: UserEntitlement, feature: FeatureType, units: int, *, pending_buckets=()) -> None:
+    """Use the same trusted entitlement and scope as the request's guard."""
+    get_shared_rate_limiter().charge_authenticated_external(
+        user_id=entitlement.user_id,
+        scope_id=_paid_scope_id(entitlement, entitlement.user_id),
+        plan=entitlement.plan if entitlement.is_paid else "free",
+        account_count=entitlement.account_count,
+        feature=feature,
+        units=units,
+        pending_buckets=pending_buckets,
+    )
+
+
+def charge_request_external_workload(http_request: Request, feature: FeatureType, units: int) -> None:
+    """Charge once using the verified request context set by the existing guard."""
+    if not getattr(http_request.state, "redocx_defer_external", False):
+        raise RuntimeError("Provider usage admission requires a deferred feature guard.")
+    entitlement = http_request.state.redocx_usage_entitlement
+    pending = getattr(http_request.state, "redocx_pending_free_buckets", ())
+    if entitlement is not None:
+        charge_validated_external_workload(entitlement, feature, units, pending_buckets=pending)
+    else:
+        get_shared_rate_limiter().charge_anonymous_external(
+            identity=http_request.state.redocx_free_usage_identity,
+            feature=feature, units=units, pending_buckets=pending,
+        )
+
+
+def charge_validated_processing(request, *, http_request: Request | None = None,
+                                entitlement: UserEntitlement | None = None) -> None:
+    if request.action not in PAID_AI_CREDIT_COST:
+        return
+    units = external_workload_units(request.action, request.input, request.payload)
+    if http_request is not None:
+        charge_request_external_workload(http_request, request.action, units)
+    elif entitlement is not None and entitlement.is_paid:
+        charge_validated_external_workload(entitlement, request.action, units)
+    else:
+        raise RuntimeError("Missing verified provider usage context.")
 
 
 def _apply_authenticated_paid_guard(
@@ -109,7 +159,7 @@ def _apply_authenticated_paid_guard(
 
 
 def rate_limit_for_feature(
-    feature: FeatureType, *, paid_batch: bool = False,
+    feature: FeatureType, *, paid_batch: bool = False, defer_external: bool = False,
 ) -> Callable[..., Iterator[UserEntitlement | None]]:
     """Apply feature guards; paid batches also receive the verified entitlement.
 
@@ -146,6 +196,7 @@ def rate_limit_for_feature(
                             "limits": BATCH_UPLOAD_LIMITS_BY_PLAN},
                 ) from exc
 
+        request.state.redocx_defer_external = defer_external or paid_batch
         limiter = get_shared_rate_limiter()
 
         if current_user is None:
@@ -167,12 +218,7 @@ def rate_limit_for_feature(
             if entitlement.is_paid:
                 # Business/Enterprise safety rails are pooled per organization;
                 # Personal remains scoped to the individual user.
-                organization_id = getattr(entitlement, "organization_id", None)
-                scope_id = (
-                    f"org:{organization_id}"
-                    if organization_id and entitlement.plan in {"business", "enterprise"}
-                    else f"user:{current_user.user_id}"
-                )
+                scope_id = _paid_scope_id(entitlement, current_user.user_id)
                 paid_lease = _apply_authenticated_paid_guard(
                     request=request,
                     user_id=current_user.user_id,
@@ -206,6 +252,7 @@ def rate_limit_for_feature(
             from backend.sync_processing_ledger import guard_passed
             plan = ("anonymous" if current_user is None else
                     entitlement.plan if entitlement is not None and entitlement.is_paid else "free")
+            request.state.redocx_usage_entitlement = entitlement
             guard_passed(request, plan)
             yield entitlement if paid_batch else None
         finally:
@@ -215,4 +262,4 @@ def rate_limit_for_feature(
     return dependency
 
 
-__all__ = ["rate_limit_for_feature"]
+__all__ = ["rate_limit_for_feature", "charge_validated_external_workload", "charge_request_external_workload", "charge_validated_processing"]

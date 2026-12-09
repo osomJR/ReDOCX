@@ -109,7 +109,6 @@ class ErrorCode(str, Enum):
     FEATURE_NOT_AVAILABLE = "FEATURE_NOT_AVAILABLE"
     FEATURE_NOT_CONFIGURED = "FEATURE_NOT_CONFIGURED"
     ESIGNATURE_SEAL_NOT_CONFIGURED = "ESIGNATURE_SEAL_NOT_CONFIGURED"
-    ESIGNATURE_PROVIDER_UNAVAILABLE = "ESIGNATURE_PROVIDER_UNAVAILABLE"
 
     # Usage / plans.
     RATE_LIMIT_EXCEEDED = "RATE_LIMIT_EXCEEDED"
@@ -442,13 +441,6 @@ ERRORS: dict[ErrorCode, ErrorDefinition] = {
         503,
         "The E-Signature digital seal is not configured or its signing credentials cannot be loaded.",
         "Secure E-Signature sealing is not configured. Contact ReDOCX support. No new signing operation was completed.",
-        retryable=False,
-    ),
-    ErrorCode.ESIGNATURE_PROVIDER_UNAVAILABLE: ErrorDefinition(
-        ErrorCode.ESIGNATURE_PROVIDER_UNAVAILABLE,
-        503,
-        "The external document sealing service could not complete the operation.",
-        "Secure document sealing could not be completed. Contact ReDOCX support before retrying.",
         retryable=False,
     ),
     ErrorCode.RATE_LIMIT_EXCEEDED: ErrorDefinition(
@@ -1015,6 +1007,7 @@ def _build_raw_error_rules() -> dict[str, _RawErrorRule]:
     )
     add(
         ErrorCode.RATE_LIMIT_UNAVAILABLE,
+        "rate_limit_unavailable",
         "rate_limit_anonymous_device_secret_missing",
         "rate_limit_device_secret_missing",
         retryable=True,
@@ -1436,7 +1429,6 @@ def _build_raw_error_rules() -> dict[str, _RawErrorRule]:
 
     # E-signature recipient links.
     add(ErrorCode.ESIGNATURE_SEAL_NOT_CONFIGURED, "esignature_seal_not_configured")
-    add(ErrorCode.ESIGNATURE_PROVIDER_UNAVAILABLE, "esignature_provider_unavailable")
     add(
         ErrorCode.RESOURCE_GONE,
         "signing_link_expired",
