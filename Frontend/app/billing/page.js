@@ -141,11 +141,33 @@ const BILLING_PRESENTATION_COPY = {
     organizationNameHelp: "Enter the name of your organization, business or company.",
     managementDescription: "Your paid plan is fixed until the current paid period ends. Cancelling stops the next renewal but keeps access through that date.",
     pricePending: "Price shown once billing details are available",
+    perMonth: "per month",
+    singleUser: "1 user",
+    seatsLabel: "Seats",
+    businessHelp: "Maximum of 19 seats",
+    enterpriseHelp: "Unlimited number of seats",
+    total: "Total",
+    freeUpgradeLabels: {
+      personal: "Upgrade to Personal",
+      business: "Upgrade to Business",
+      enterprise: "Upgrade to Enterprise",
+    },
   },
   fr: {
     organizationNameHelp: "Saisissez le nom de votre organisation, de votre entreprise ou de votre société.",
     managementDescription: "Votre forfait payant reste inchangé jusqu’à la fin de la période payée en cours. L’annulation arrête le prochain renouvellement tout en conservant l’accès jusque-là.",
     pricePending: "Prix affiché dès que les données de facturation sont disponibles",
+    perMonth: "par mois",
+    singleUser: "1 utilisateur",
+    seatsLabel: "Sièges",
+    businessHelp: "Maximum de 19 sièges",
+    enterpriseHelp: "Nombre illimité de sièges",
+    total: "Total",
+    freeUpgradeLabels: {
+      personal: "Passer à Personnel",
+      business: "Passer à Business",
+      enterprise: "Passer à Enterprise",
+    },
   },
 };
 
@@ -453,6 +475,7 @@ function PlanCard({
   const buttonLabel = retryLabel ||
     providerCopy.checkoutWith?.replace("{provider}", providerName) || t.upgrade;
   const seatCopy = SEAT_PRICING_COPY[language] || SEAT_PRICING_COPY.en;
+  const presentationCopy = BILLING_PRESENTATION_COPY[language] || BILLING_PRESENTATION_COPY.en;
   const isPaidPlan = ["personal", "business", "enterprise"].includes(plan.key);
   const isSeatPricedPlan = ["business", "enterprise"].includes(plan.key);
   const unitAmountKobo = normalizeUnitAmountKobo(plan.unit_amount_kobo);
@@ -474,12 +497,23 @@ function PlanCard({
     Number.isSafeInteger(selection.seats * unitAmountKobo)
       ? selection.seats * unitAmountKobo
       : null;
-  const displayPriceLabel =
-    plan.key === "personal" && unitAmountKobo !== null
-      ? formatNairaFromKobo(unitAmountKobo)
-      : isSeatPricedPlan && unitAmountKobo !== null
-        ? `${formatNairaFromKobo(unitAmountKobo)} / ${seatCopy.perSeat}`
-        : plan.price_label;
+  const displayPriceLabel = isPaidPlan && unitAmountKobo !== null
+    ? formatNairaFromKobo(unitAmountKobo)
+    : plan.price_label;
+  const displayPriceSuffix = isPaidPlan && unitAmountKobo !== null
+    ? isSeatPricedPlan
+      ? ` / ${seatCopy.perSeat} / ${presentationCopy.perMonth}`
+      : ` / ${presentationCopy.perMonth}`
+    : "";
+  // Only shorten the ordinary Free-to-paid reason. Preserve all billing warnings.
+  const expectedFreeUpgradeReason = {
+    personal: "You can upgrade from Free to Personal.",
+    business: "You can upgrade from Free to Business.",
+    enterprise: "You can upgrade from Free to Enterprise.",
+  }[plan.key];
+  const displayReason = plan.can_upgrade && expectedFreeUpgradeReason && plan.reason === expectedFreeUpgradeReason
+    ? presentationCopy.freeUpgradeLabels[plan.key]
+    : plan.reason;
   const canSubmitUpgrade =
     !preview &&
     plan.can_upgrade &&
@@ -512,7 +546,9 @@ function PlanCard({
             </span>
           ) : null}
         </div>
-        <p className="mt-2 text-sm leading-5 app-text-muted">{plan.summary}</p>
+        {plan.key !== "free" && plan.key !== "personal" && plan.summary ? (
+          <p className="mt-2 text-sm leading-5 app-text-muted">{plan.summary}</p>
+        ) : null}
 
         {plan.key !== "free" ? (
           <div className="mt-4 border-t border-[var(--app-border)] pt-3">
@@ -522,8 +558,15 @@ function PlanCard({
               </p>
             ) : (
               <>
-                <p className="text-2xl font-semibold tracking-tight app-text">{displayPriceLabel}</p>
-                <p className="mt-1 text-xs app-text-soft">{plan.billing_period} · {plan.account_count_label}</p>
+                <p className="text-2xl font-semibold tracking-tight app-text">
+                  {displayPriceLabel}
+                  {displayPriceSuffix ? (
+                    <span className="text-sm font-normal app-text-soft">{displayPriceSuffix}</span>
+                  ) : null}
+                </p>
+                {plan.key === "personal" ? (
+                  <p className="mt-1 text-xs app-text-soft">{presentationCopy.singleUser}</p>
+                ) : null}
               </>
             )}
           </div>
@@ -535,7 +578,7 @@ function PlanCard({
               htmlFor={`seat-count-${plan.key}`}
               className="block text-sm font-semibold app-text"
             >
-              {seatCopy.seatsLabel}
+              {presentationCopy.seatsLabel}
             </label>
             <input
               id={`seat-count-${plan.key}`}
@@ -558,18 +601,21 @@ function PlanCard({
             >
               {seatError ||
                 (plan.key === "business"
-                  ? seatCopy.businessHelp
-                  : seatCopy.enterpriseHelp)}
+                  ? presentationCopy.businessHelp
+                  : presentationCopy.enterpriseHelp)}
             </p>
 
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--app-border)] pt-2">
               <span className="text-xs font-semibold uppercase tracking-[0.1em] app-text-soft">
-                {seatCopy.total}
+                {presentationCopy.total}
               </span>
               <span className="text-xl font-semibold app-text">
-                {recurringTotalKobo === null
-                  ? "—"
-                  : formatNairaFromKobo(recurringTotalKobo)}
+                {recurringTotalKobo === null ? "—" : (
+                  <>
+                    {formatNairaFromKobo(recurringTotalKobo)}
+                    <span className="text-sm font-normal app-text-soft">{` / ${presentationCopy.perMonth}`}</span>
+                  </>
+                )}
               </span>
             </div>
           </div>
@@ -610,7 +656,7 @@ function PlanCard({
               ? managementCopy.periodLocked
               : plan.can_upgrade && !canCheckoutWithSelectedProvider
                 ? providerCopy.unavailableForPlan
-                : plan.reason}
+                : displayReason}
           </p>
         ) : null}
         <ul className="mt-4 space-y-2 border-t border-[var(--app-border)] pt-3 text-sm leading-5 app-text-muted">
