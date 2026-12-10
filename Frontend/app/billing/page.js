@@ -147,7 +147,7 @@ const BILLING_PRESENTATION_COPY = {
     businessHelp: "Maximum of 19 seats",
     enterpriseHelp: "Unlimited number of seats",
     total: "Total",
-    freeUpgradeLabels: {
+    upgradeLabels: {
       personal: "Upgrade to Personal",
       business: "Upgrade to Business",
       enterprise: "Upgrade to Enterprise",
@@ -163,28 +163,13 @@ const BILLING_PRESENTATION_COPY = {
     businessHelp: "Maximum de 19 sièges",
     enterpriseHelp: "Nombre illimité de sièges",
     total: "Total",
-    freeUpgradeLabels: {
+    upgradeLabels: {
       personal: "Passer à Personnel",
       business: "Passer à Business",
       enterprise: "Passer à Enterprise",
     },
   },
 };
-
-// Paystack's stacked-P mark, drawn locally from its published visual identity.
-// No remote images, scripts, or checkout dependencies are introduced.
-function PaystackMark() {
-  return (
-    <span aria-hidden="true" className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-white">
-      <svg viewBox="0 0 28 28" className="h-[17px] w-[17px]" fill="#0BA4DB" focusable="false">
-        <rect x="0" y="0" width="26.6" height="5.6" rx="1.6" />
-        <rect x="0" y="7.3" width="28" height="5.6" rx="1.6" />
-        <rect x="0" y="14.6" width="26.6" height="5.6" rx="1.6" />
-        <rect x="0" y="21.9" width="16.3" height="5.6" rx="1.6" />
-      </svg>
-    </span>
-  );
-}
 
 function planGroupFor(plan) {
   return PLAN_GROUPS.find((group) => group.plans.includes(plan))?.key || "personal";
@@ -465,17 +450,13 @@ function PlanCard({
   const Icon = PLAN_ICON_MAP[plan.key] || CreditCard;
   const isBusy = busyPlan === plan.key;
   const providerKey = "paystack";
-  const providerFallbackCopy = providerFallback("en", providerKey);
-  const providerName =
-    providerCopy[providerKey]?.name || providerFallbackCopy.name || providerKey;
   const canCheckoutWithSelectedProvider = providerConfiguredForPlan(
     plan,
     providerKey,
   );
-  const buttonLabel = retryLabel ||
-    providerCopy.checkoutWith?.replace("{provider}", providerName) || t.upgrade;
   const seatCopy = SEAT_PRICING_COPY[language] || SEAT_PRICING_COPY.en;
   const presentationCopy = BILLING_PRESENTATION_COPY[language] || BILLING_PRESENTATION_COPY.en;
+  const buttonLabel = retryLabel || presentationCopy.upgradeLabels[plan.key] || t.upgrade;
   const isPaidPlan = ["personal", "business", "enterprise"].includes(plan.key);
   const isSeatPricedPlan = ["business", "enterprise"].includes(plan.key);
   const unitAmountKobo = normalizeUnitAmountKobo(plan.unit_amount_kobo);
@@ -505,15 +486,20 @@ function PlanCard({
       ? ` / ${seatCopy.perSeat} / ${presentationCopy.perMonth}`
       : ` / ${presentationCopy.perMonth}`
     : "";
-  // Only shorten the ordinary Free-to-paid reason. Preserve all billing warnings.
+  // Suppress only the redundant Free-to-paid reason. Preserve all billing warnings.
   const expectedFreeUpgradeReason = {
     personal: "You can upgrade from Free to Personal.",
     business: "You can upgrade from Free to Business.",
     enterprise: "You can upgrade from Free to Enterprise.",
   }[plan.key];
   const displayReason = plan.can_upgrade && expectedFreeUpgradeReason && plan.reason === expectedFreeUpgradeReason
-    ? presentationCopy.freeUpgradeLabels[plan.key]
+    ? ""
     : plan.reason;
+  const statusMessage = periodLocked && !plan.is_current
+    ? managementCopy.periodLocked
+    : plan.can_upgrade && !canCheckoutWithSelectedProvider
+      ? providerCopy.unavailableForPlan
+      : displayReason;
   const canSubmitUpgrade =
     !preview &&
     plan.can_upgrade &&
@@ -631,13 +617,12 @@ function PlanCard({
               )
             }
             disabled={actionsUnavailable || Boolean(busyPlan) || checkoutInProgress || !canSubmitUpgrade}
-            className="mt-3 flex min-h-[44px] w-full items-center justify-between gap-2 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-sm font-semibold text-[var(--app-button-text)] transition enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+            className="mt-3 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-sm font-semibold text-[var(--app-button-text)] transition enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
           >
             <span className="flex flex-1 items-center justify-center gap-2 text-center">
               {isBusy ? <Loader2 className="h-4 w-4 shrink-0 animate-spin" /> : null}
               {isBusy ? t.creatingUpgrade : buttonLabel}
             </span>
-            <PaystackMark />
           </button>
         ) : !preview && plan.can_downgrade ? (
           <button
@@ -650,14 +635,8 @@ function PlanCard({
             {isBusy ? managementCopy.downgrading : managementCopy.downgrade}
           </button>
         ) : null}
-        {!preview ? (
-          <p className="mt-2 text-xs leading-5 app-text-soft">
-            {periodLocked && !plan.is_current
-              ? managementCopy.periodLocked
-              : plan.can_upgrade && !canCheckoutWithSelectedProvider
-                ? providerCopy.unavailableForPlan
-                : displayReason}
-          </p>
+        {!preview && statusMessage ? (
+          <p className="mt-2 text-xs leading-5 app-text-soft">{statusMessage}</p>
         ) : null}
         <ul className="mt-4 space-y-2 border-t border-[var(--app-border)] pt-3 text-sm leading-5 app-text-muted">
           {(plan.features || []).map((feature) => (
