@@ -36,13 +36,43 @@ import {
   UsersRound,
   Menu,
   X,
+  Phone,
+  MessageSquare,
+  QrCode,
+  ArrowLeftRight,
+  Map as MapIcon,
+  CloudSun,
+  Search,
+  FileArchive,
+  FilePenLine,
+  FileStack,
+  Lock,
+  EyeOff,
+  EyeClosed,
 } from "lucide-react";
 import { homePageTranslations,
   getPageRuntimeCopy,
   resolveErrorMessage,
+  pdfToolsPageTranslations,
+  pdfToolsLockActionTranslations,
+  sensitiveDataProtectionPageTranslations,
 } from "@/lib/translations";
+import { searchFeatures } from "@/lib/feature_search";
 import { buildAuthSignInUrl, buildAuthSignUpUrl } from "@/lib/auth_urls";
 const actionIcons = {
+  makeCall: Phone,
+  sendSms: MessageSquare,
+  qrCodes: QrCode,
+  xchange: ArrowLeftRight,
+  maps: MapIcon,
+  weather: CloudSun,
+  combinePdf: Files,
+  compressPdf: FileArchive,
+  editPdf: FilePenLine,
+  splitPdf: FileStack,
+  lockPdf: Lock,
+  redact: EyeOff,
+  mask: EyeClosed,
   convert: FileText,
   summarize: Sparkles,
   grammar: PenTool,
@@ -65,6 +95,8 @@ const actionIcons = {
 };
 
 const sidebarActionKeys = [
+  "makeCall",
+  "sendSms",
   "summarize",
   "grammar",
   "translate",
@@ -180,6 +212,10 @@ const dashboardActionKeys = [
   "transcribe",
   "textToSpeech",
   "voiceAgent",
+  "qrCodes",
+  "xchange",
+  "maps",
+  "weather",
 ];
 
 function TeamAccessModal({
@@ -252,6 +288,8 @@ export default function HomePage() {
     sidebarHydrated || typeof window !== "undefined";
   const sidebarOpen = sidebarLayoutResolved ? sidebarOpenState : true;
   const [teamAccessMessage, setTeamAccessMessage] = useState("");
+  const [featureQuery, setFeatureQuery] = useState("");
+  const featureSearchRef = useRef(null);
 
   const sidebarSwipeRef = useRef({
     active: false,
@@ -452,7 +490,7 @@ export default function HomePage() {
     entitlement?.is_paid === true &&
     ["personal", "business", "enterprise"].includes(entitlement?.plan);
 
-  const dashboardActions = useMemo(() => {
+  const featureActions = useMemo(() => {
     const lockedActionKeys = new Set(
       t.lockedActions.map((action) => action.key),
     );
@@ -471,10 +509,13 @@ export default function HomePage() {
       ]),
     );
 
-    return dashboardActionKeys
-      .map((key) => actionsByKey.get(key))
-      .filter(Boolean);
+    return Array.from(actionsByKey.values());
   }, [t]);
+
+  const dashboardActions = useMemo(() => {
+    const byKey = new Map(featureActions.map((action) => [action.key, action]));
+    return dashboardActionKeys.map((key) => byKey.get(key)).filter(Boolean);
+  }, [featureActions]);
 
   const sidebarActions = useMemo(() => {
     const actionsByKey = new Map(
@@ -500,6 +541,31 @@ export default function HomePage() {
         icon: actionIcons[action.key],
       })),
     [t],
+  );
+
+  const searchCatalog = useMemo(() => {
+    const pdfCopy = pdfToolsPageTranslations[language] || pdfToolsPageTranslations.en;
+    const lockAction = pdfToolsLockActionTranslations[language] || pdfToolsLockActionTranslations.en;
+    const privacyCopy = sensitiveDataProtectionPageTranslations[language] || sensitiveDataProtectionPageTranslations.en;
+    const pdfActions = pdfCopy.actions || [];
+    const allPdfActions = pdfActions.some((action) => action.key === lockAction.key)
+      ? pdfActions
+      : [...pdfActions, lockAction];
+    const nestedActions = [
+      ...allPdfActions.map((action) => ({ ...action, requiresAuth: false, description: pdfCopy.badge })),
+      ...(privacyCopy.actions || []).map((action) => ({ ...action, requiresAuth: true, description: privacyCopy.title })),
+    ].map((action) => ({ ...action, icon: actionIcons[action.key] }));
+    const searchableManageActions = manageActions
+      .filter((action) => action.key === "projectsTeam" || action.key === "billing")
+      .map((action) => ({ ...action, isManageAction: true }));
+    return [...featureActions, ...nestedActions, ...searchableManageActions]
+      .filter((action) => action.icon && (action.route || action.comingSoon));
+  }, [featureActions, language, manageActions]);
+
+  const isSearching = Boolean(featureQuery.trim());
+  const visibleActions = useMemo(
+    () => isSearching ? searchFeatures(searchCatalog, featureQuery) : dashboardActions,
+    [isSearching, searchCatalog, featureQuery, dashboardActions],
   );
 
   const accountName =
@@ -533,6 +599,10 @@ export default function HomePage() {
   }, [authChecked, hasTeamAccess, isSignedIn, router]);
 
   function handleSidebarActionClick(action) {
+    if (action.comingSoon || !action.route) {
+      return;
+    }
+
     if (action.requiresAuth && !isSignedIn) {
       return;
     }
@@ -590,20 +660,25 @@ export default function HomePage() {
         {sidebarActions.map((action) => {
           const Icon = action.icon;
           const requiresSignIn = action.requiresAuth && !isSignedIn;
-          const isActive = isSidebarRouteActive(pathname, action.route);
+          const isUnavailable = Boolean(action.comingSoon || !action.route);
+          const isDisabled = isUnavailable || requiresSignIn;
+          const statusLabel = isUnavailable ? t.soon : requiresSignInLabel;
+          const isActive = !isUnavailable && isSidebarRouteActive(pathname, action.route);
 
           return (
             <button
-              key={`${language}-sidebar-${action.route}`}
+              key={`${language}-sidebar-${action.key}`}
               type="button"
               onClick={() => handleSidebarActionClick(action)}
-              aria-disabled={requiresSignIn}
+              disabled={isUnavailable}
+              aria-disabled={isDisabled}
+              aria-label={isDisabled ? `${action.name} - ${statusLabel}` : action.name}
               aria-current={isActive ? "page" : undefined}
               title={
                 sidebarOpen
                   ? undefined
-                  : requiresSignIn
-                    ? `${action.name} - ${requiresSignInLabel}`
+                  : isDisabled
+                    ? `${action.name} - ${statusLabel}`
                     : action.name
               }
               className={`group flex rounded-xl text-sm transition ${
@@ -611,7 +686,7 @@ export default function HomePage() {
                   ? "w-full items-center gap-2 px-3 py-1 text-left"
                   : "h-8 w-8 items-center justify-center"
               } ${
-                requiresSignIn
+                isDisabled
                   ? "cursor-not-allowed opacity-60"
                   : isActive
                     ? sidebarActiveClass
@@ -630,9 +705,9 @@ export default function HomePage() {
                   <span className="block truncate font-medium app-text">
                     {action.name}
                   </span>
-                  {requiresSignIn ? (
+                  {isDisabled ? (
                     <span className="block truncate text-[11px] app-text-soft">
-                      {requiresSignInLabel}
+                      {statusLabel}
                     </span>
                   ) : null}
                 </span>
@@ -936,8 +1011,58 @@ export default function HomePage() {
               {t.dashboardGreeting}
             </h1>
 
-            <div className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
-              {dashboardActions.map((action) => {
+            <div className="mx-auto w-full max-w-2xl">
+              <label htmlFor="redocx-feature-search" className="sr-only">
+                {t.featureSearch.label}
+              </label>
+              <div className="flex min-h-14 items-center gap-3 rounded-2xl border app-surface-strong px-4 shadow-sm focus-within:ring-2 focus-within:ring-[var(--app-text)] sm:px-5">
+                <Search aria-hidden="true" className="h-5 w-5 shrink-0 app-text-muted" />
+                <input
+                  ref={featureSearchRef}
+                  id="redocx-feature-search"
+                  type="search"
+                  value={featureQuery}
+                  onChange={(event) => setFeatureQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && featureQuery) {
+                      event.preventDefault();
+                      setFeatureQuery("");
+                    }
+                  }}
+                  placeholder={t.featureSearch.placeholder}
+                  autoComplete="off"
+                  maxLength={200}
+                  aria-controls="redocx-feature-results"
+                  className="min-w-0 flex-1 bg-transparent py-4 text-base app-text outline-none placeholder:text-[var(--app-text-soft)] [&::-webkit-search-cancel-button]:hidden"
+                />
+                {featureQuery ? (
+                  <button
+                    type="button"
+                    aria-label={t.featureSearch.clear}
+                    title={t.featureSearch.clear}
+                    onClick={() => {
+                      setFeatureQuery("");
+                      featureSearchRef.current?.focus();
+                    }}
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl app-text-muted transition hover:bg-neutral-100 hover:text-[var(--app-text)] dark:hover:bg-[#2d2d33]"
+                  >
+                    <X aria-hidden="true" className="h-4 w-4" />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <div role="status" aria-live="polite" aria-atomic="true" className={isSearching ? "text-sm app-text-muted" : "sr-only"}>
+              {isSearching ? `${t.featureSearch.results}: ${visibleActions.length}` : ""}
+            </div>
+            {isSearching && visibleActions.length === 0 ? (
+              <div className="rounded-3xl border app-surface p-8 text-center text-sm app-text-muted">
+                {t.featureSearch.noResults}
+              </div>
+            ) : null}
+
+            <div id="redocx-feature-results" className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
+              {visibleActions.map((action) => {
                 const requiresSignIn = action.requiresAuth && !isSignedIn;
                 const requiresUpgrade = action.requiresPaid && !hasPaidAccess;
                 const isUnavailable = action.comingSoon || !action.route;
@@ -951,7 +1076,9 @@ export default function HomePage() {
                     locked={isLocked}
                     lockedLabel={requiresUpgrade ? t.upgradeToUse : undefined}
                     onClick={
-                      isLocked ? undefined : () => router.push(action.route)
+                      isLocked ? undefined : () => action.isManageAction
+                        ? handleManageActionClick(action)
+                        : router.push(action.route)
                     }
                   />
                 );

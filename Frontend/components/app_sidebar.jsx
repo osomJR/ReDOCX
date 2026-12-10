@@ -29,11 +29,15 @@ import {
   Sparkles,
   UsersRound,
   X,
+  Phone,
+  MessageSquare,
 } from "lucide-react";
 import { homePageTranslations } from "@/lib/translations";
 import { buildAuthSignInUrl, buildAuthSignUpUrl } from "@/lib/auth_urls";
 
 const actionIcons = {
+  makeCall: Phone,
+  sendSms: MessageSquare,
   summarize: Sparkles,
   grammar: PenTool,
   translate: Languages,
@@ -51,6 +55,8 @@ const actionIcons = {
 };
 
 const sidebarActionKeys = [
+  "makeCall",
+  "sendSms",
   "summarize",
   "grammar",
   "translate",
@@ -481,6 +487,10 @@ export default function AppSidebarLayout({ children }) {
     "app-text hover:bg-neutral-100 hover:text-[var(--app-text)] hover:shadow-sm dark:hover:bg-[#2d2d33]";
 
   function handleSidebarActionClick(action) {
+    if (action.comingSoon || !action.route) {
+      return;
+    }
+
     if (action.requiresAuth && !isSignedIn) {
       return;
     }
@@ -539,20 +549,25 @@ export default function AppSidebarLayout({ children }) {
           const Icon = action.icon;
           const requiresSignIn =
             action.requiresAuth && (!authReady || !isSignedIn);
-          const isActive = isSidebarRouteActive(pathname, action.route);
+          const isUnavailable = Boolean(action.comingSoon || !action.route);
+          const isDisabled = isUnavailable || requiresSignIn;
+          const statusLabel = isUnavailable ? t.soon : requiresSignInLabel;
+          const isActive = !isUnavailable && isSidebarRouteActive(pathname, action.route);
 
           return (
             <button
-              key={`${language}-sidebar-${action.route}`}
+              key={`${language}-sidebar-${action.key}`}
               type="button"
               onClick={() => handleSidebarActionClick(action)}
-              aria-disabled={requiresSignIn}
+              disabled={isUnavailable}
+              aria-disabled={isDisabled}
+              aria-label={isDisabled ? `${action.name} - ${statusLabel}` : action.name}
               aria-current={isActive ? "page" : undefined}
               title={
                 sidebarOpen
                   ? undefined
-                  : requiresSignIn
-                    ? `${action.name} - ${requiresSignInLabel}`
+                  : isDisabled
+                    ? `${action.name} - ${statusLabel}`
                     : action.name
               }
               className={`group flex rounded-xl text-sm transition ${
@@ -560,7 +575,7 @@ export default function AppSidebarLayout({ children }) {
                   ? "w-full items-center gap-2 px-3 py-1 text-left"
                   : "h-8 w-8 items-center justify-center"
               } ${
-                requiresSignIn
+                isDisabled
                   ? "cursor-not-allowed opacity-60"
                   : isActive
                     ? sidebarActiveClass
@@ -579,9 +594,9 @@ export default function AppSidebarLayout({ children }) {
                   <span className="block truncate font-medium app-text">
                     {action.name}
                   </span>
-                  {requiresSignIn ? (
+                  {isDisabled ? (
                     <span className="block truncate text-[11px] app-text-soft">
-                      {requiresSignInLabel}
+                      {statusLabel}
                     </span>
                   ) : null}
                 </span>
