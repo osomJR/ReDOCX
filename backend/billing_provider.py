@@ -95,6 +95,10 @@ class BillingProviderError(RuntimeError):
     """Raised when the billing provider cannot complete a requested action."""
 
 
+class PaystackCheckoutCorrelationError(BillingProviderError):
+    """Verified charge with no uniquely attributable recurring subscription."""
+
+
 class PaystackTransactionNotFoundError(BillingProviderError):
     """Paystack cannot find a historical transaction on the current integration."""
 
@@ -291,6 +295,19 @@ _REDOCX_PAYSTACK_REFERENCE_RE = re.compile(
 
 def is_redocx_paystack_transaction_reference(value: Any) -> bool:
     return bool(_REDOCX_PAYSTACK_REFERENCE_RE.fullmatch(str(value or "").strip()))
+
+
+def isolated_checkout_plan_name(reference: str, plan: str, quantity: int) -> str:
+    # No email address or Auth0 subject in provider-facing plan names.
+    fingerprint = hashlib.sha256(reference.encode("utf-8")).hexdigest()[:24]
+    return f"ReDOCX {plan.title()} {quantity} seats [{fingerprint}]"
+
+
+def is_isolated_checkout_plan(plan: Mapping[str, Any], reference: str | None) -> bool:
+    if not reference:
+        return False
+    fingerprint = hashlib.sha256(reference.encode("utf-8")).hexdigest()[:24]
+    return str(plan.get("name") or "").startswith("ReDOCX ") and str(plan.get("name") or "").endswith(f" [{fingerprint}]")
 
 
 def paystack_checkout_reference(plan: str, seed: str) -> str:
@@ -1807,13 +1824,20 @@ class PaystackBillingProvider(BaseBillingProvider):
                 f"plan priced at {expected_unit_amount} kobo per seat with no finite invoice_limit."
             )
 
-        if quantity == 1:
+        # A Paystack customer can be shared by independent Auth0 identities. A
+        # plan dedicated to a single immutable purchase avoids customer+plan
+        # collisions without altering native renewal schedules or seat pricing.
+        # The ownership-handoff path has no checkout reference and retains its
+        # existing plan resolution contract.
+        isolated = bool(request.provider_reference)
+        if quantity == 1 and not isolated:
             return str(base_plan.get("plan_code") or base_plan_code)
 
         total_amount = expected_checkout_amount_kobo(request.target_plan, quantity)
         plan_name = (
-            f"ReDOCX {request.target_plan.title()} - {quantity} "
-            f"seat{'s' if quantity != 1 else ''}"
+            isolated_checkout_plan_name(request.provider_reference, request.target_plan, quantity)
+            if isolated else
+            f"ReDOCX {request.target_plan.title()} - {quantity} seat{'s' if quantity != 1 else ''}"
         )
 
         try:
@@ -1880,8 +1904,14 @@ class PaystackBillingProvider(BaseBillingProvider):
         plan_code = data.get("plan_code") if isinstance(data, dict) else None
         if not plan_code:
             raise BillingProviderError("Paystack did not return a recurring plan code.")
+        # Fetch the authoritative plan rather than relying on omitted create
+        # response fields. Never initialize a charge on a mismatched amount.
+        data = self._fetch_plan(secret_key, str(plan_code))
         if (
-            str(data.get("interval") or interval).strip().lower() != "monthly"
+            str(data.get("name") or "") != plan_name
+            or parse_int(data.get("amount")) != total_amount
+            or str(data.get("currency") or "").upper() != currency
+            or str(data.get("interval") or "").strip().lower() != "monthly"
             or (parse_int(data.get("invoice_limit")) or 0) > 0
         ):
             raise BillingProviderError(
@@ -2322,8 +2352,14 @@ class PaystackBillingProvider(BaseBillingProvider):
             subscriptions.extend(item for item in data if isinstance(item, dict))
             meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
             page_count = parse_int(meta.get("pageCount"))
-            if page_count is None or page >= page_count or not data:
+            if page_count is None:
+                if len(data) >= 100:
+                    raise BillingProviderError("Paystack subscription inventory is incomplete.")
                 break
+            if page >= page_count:
+                break
+            if not data or page == 10:
+                raise BillingProviderError("Paystack subscription inventory is incomplete.")
             page += 1
         return subscriptions
 
@@ -2822,11 +2858,9 @@ class PaystackBillingProvider(BaseBillingProvider):
             else {}
         )
         plan_value = data.get("plan")
-        metadata = merged_metadata_from(
-            data.get("metadata"),
-            customer.get("metadata"),
-            subscription.get("metadata"),
-        )
+        # Customer/subscription metadata may belong to a different account
+        # using the same email. Only transaction-specific metadata is trusted.
+        metadata = metadata_from(data.get("metadata"))
         provider_subscription_id = first_non_empty(
             subscription.get("subscription_code"),
             data.get("subscription_code"),
@@ -2882,6 +2916,8 @@ class PaystackBillingProvider(BaseBillingProvider):
 
         if payment.provider_subscription_id:
             state = self.retrieve_subscription(payment.provider_subscription_id)
+            if state.provider_subscription_id != payment.provider_subscription_id:
+                raise BillingProviderError("Paystack returned a different subscription.")
         else:
             customer = data.get("customer") or {}
             customer_id = parse_int(customer.get("id"))
@@ -2890,16 +2926,19 @@ class PaystackBillingProvider(BaseBillingProvider):
             if customer_id is None or payment.current_period_start is None:
                 raise BillingProviderError("Paystack has not returned the recurring subscription.")
 
-            matches = []
+            # The isolated plan is dedicated to this reference. Its exact
+            # identity is stronger than a two-minute timestamp heuristic.
+            plan_info = self._fetch_plan(os.environ["PAYSTACK_SECRET_KEY"].strip(), plan_code)
+            isolated = is_isolated_checkout_plan(plan_info, payment.provider_reference)
+            matches = set()
             for item in self._list_customer_subscriptions(customer_id):
                 created = parse_timestamp(item.get("createdAt") or item.get("created_at"))
-                if (paystack_plan_code(item) == plan_code and created
-                        and abs(created - payment.current_period_start) <= timedelta(minutes=2)
-                        and item.get("subscription_code")):
-                    matches.append(item["subscription_code"])
+                if (paystack_plan_code(item) == plan_code and item.get("subscription_code")
+                        and (isolated or (created and abs(created - payment.current_period_start) <= timedelta(minutes=2)))):
+                    matches.add(item["subscription_code"])
             if len(matches) != 1:
-                raise BillingProviderError("Paystack has not confirmed a unique recurring subscription.")
-            state = self.retrieve_subscription(matches[0])
+                raise PaystackCheckoutCorrelationError("Paystack has not confirmed a unique recurring subscription.")
+            state = self.retrieve_subscription(next(iter(matches)))
 
         recurring_plan = state.raw.get("plan") or {}
         if (paystack_plan_code(state.raw) != plan_code
@@ -2909,48 +2948,69 @@ class PaystackBillingProvider(BaseBillingProvider):
             raise BillingProviderError("The Paystack subscription does not match this checkout.")
         return state
 
+    def transaction_refunds(self, payment: BillingWebhookEvent) -> list[dict[str, Any]]:
+        """Read all refunds for the exact verified transaction; fail closed on gaps."""
+        txid = str((payment.raw.get("data") or {}).get("id") or "")
+        if not txid.isdecimal():
+            raise BillingProviderError("Refund lookup requires a verified transaction ID.")
+        key = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
+        if not key:
+            raise BillingProviderError("Paystack is not configured.")
+        rows = []
+        for page in range(1, 11):
+            try:
+                response = requests.get("https://api.paystack.co/refund",
+                    headers={"Authorization": f"Bearer {key}"},
+                    params={"transaction": txid, "perPage": 100, "page": page}, timeout=DEFAULT_TIMEOUT_SECONDS)
+                payload = provider_response_json(response)
+            except requests.RequestException as exc:
+                raise BillingProviderError("Refund verification unavailable.") from exc
+            data = payload.get("data")
+            if not response.ok or payload.get("status") is not True or not isinstance(data, list):
+                raise BillingProviderError("Refund verification unavailable.")
+            for item in data:
+                if not isinstance(item, dict):
+                    raise BillingProviderError("Invalid refund evidence.")
+                tx = item.get("transaction")
+                if isinstance(tx, dict):
+                    tx = tx.get("id")
+                if str(tx or "") != txid:
+                    raise BillingProviderError("Refund transaction ownership is ambiguous.")
+                rows.append(item)
+            meta = payload.get("meta") or {}
+            pages = parse_int(meta.get("pageCount"))
+            if pages is not None and page >= pages or pages is None and len(data) < 100:
+                return rows
+        raise BillingProviderError("Refund inventory is incomplete.")
+
+    def full_refund_confirmed(self, payment: BillingWebhookEvent) -> bool:
+        if type(payment.amount) is not int or payment.amount <= 0:
+            return False
+        refunds = self.transaction_refunds(payment)
+        seen = set()
+        total = 0
+        for row in refunds:
+            if row.get("status") != "processed":
+                return False
+            rid = row.get("id")
+            amount = parse_int(row.get("amount"))
+            if not rid or rid in seen or amount is None or amount <= 0 or str(row.get("currency") or "").upper() != payment.currency:
+                raise BillingProviderError("Invalid or duplicate refund evidence.")
+            seen.add(rid)
+            total += amount
+        return total == payment.amount
+
     def refund_unfulfilled_checkout(self, payment: BillingWebhookEvent) -> None:
-        """Reconcile an automatic full refund with an immutable provider reference."""
-        outcome = paystack_payment_outcome(payment.status)
-        if outcome == "reversed":
+        """Never automatically issue a second refund after an uncertain response.
+
+        Paystack's refund API has no guaranteed merchant-idempotency contract.
+        Use the dashboard to issue compensation once and let subsequent retries
+        verify the final result. No automatic refund POST is performed here.
+        """
+        if paystack_payment_outcome(payment.status) == "reversed":
             return
-        if not payment.provider_reference or outcome != "success" or type(payment.amount) is not int:
-            raise BillingProviderError("The charge could not be verified for refund.")
-        refund_reference = paystack_compensating_refund_reference(payment.provider_reference)
-        secret_key = os.getenv("PAYSTACK_SECRET_KEY", "").strip()
-        headers = {"Authorization": f"Bearer {secret_key}"}
-        url = "https://api.paystack.co/refund"
-        try:
-            transaction_id = (payment.raw.get("data") or {}).get("id")
-            if not transaction_id:
-                raise BillingProviderError("The Paystack transaction ID is required for refund.")
-            response = requests.get(url, headers=headers, params={"reference": refund_reference, "transaction": transaction_id},
-                                    timeout=DEFAULT_TIMEOUT_SECONDS)
-            payload = provider_response_json(response)
-            refunds = payload.get("data")
-            if not response.ok or payload.get("status") is not True or not isinstance(refunds, list):
-                raise BillingProviderError("Could not verify the Paystack refund status.")
-            if refunds:
-                if (len(refunds) == 1 and refunds[0].get("status") == "processed"
-                        and parse_int(refunds[0].get("amount")) == payment.amount
-                        and str(refunds[0].get("currency") or "").upper() == payment.currency):
-                    return
-                raise BillingProviderError("An existing Paystack refund needs confirmation.")
-            response = requests.post(
-                url, headers=headers,
-                json={"transaction": payment.provider_reference, "reference": refund_reference,
-                      "amount": payment.amount, "currency": payment.currency},
-                timeout=DEFAULT_TIMEOUT_SECONDS,
-            )
-            payload = provider_response_json(response)
-        except requests.RequestException as exc:
-            raise BillingProviderError("Paystack refund confirmation is pending.") from exc
-        if not response.ok or payload.get("status") is not True:
-            raise BillingProviderError("Could not confirm the Paystack refund request.")
-        refund = payload.get("data") or {}
-        if (refund.get("status") != "processed" or parse_int(refund.get("amount")) != payment.amount
-                or str(refund.get("currency") or "").upper() != payment.currency):
-            raise BillingProviderError("Paystack refund confirmation is pending.")
+        if not self.full_refund_confirmed(payment):
+            raise BillingProviderError("Full refund needs operator confirmation in Paystack.")
 
     def stop_and_refund_checkout(self, payment: BillingWebhookEvent, plan_code: str | None) -> None:
         state = self.checkout_subscription(payment, plan_code)

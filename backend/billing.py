@@ -576,6 +576,10 @@ def purchase_seats(payload: SeatChangeRequest, request: Request,
     try:
         with account_operation(current_user.user_id) as lock_conn:
             require_active_account(lock_conn, current_user.user_id)
+            from backend.billing_integrity import require_billing_identity, env_flag
+            if not env_flag("BILLING_NEW_CHECKOUTS_ENABLED", False):
+                raise HTTPException(503, detail="New payments are temporarily paused.")
+            require_billing_identity(current_user.user_id)
             return create_seat_job(payload.organization_id, current_user.user_id, payload.seat_count,
                                    _require_idempotency_key(request), payload.expected_amount, account_locked=True)
     except BillingProviderError as exc:
@@ -633,6 +637,10 @@ def retry_collection(payload: CollectionRetryRequest, current_user: Authenticate
                 )
                 if not subscription:
                     raise HTTPException(409, detail="There is no unpaid renewal to pay.")
+                from backend.billing_integrity import require_billing_identity, env_flag
+                if not env_flag("BILLING_NEW_CHECKOUTS_ENABLED", False):
+                    raise HTTPException(503, detail="New payments are temporarily paused.")
+                require_billing_identity(current_user.user_id)
                 return start_renewal_checkout(subscription, current_user.user_id)
         if payload.job_id is None or payload.job_id < 1:
             raise HTTPException(422, detail="A valid payment operation ID is required.")
@@ -642,6 +650,10 @@ def retry_collection(payload: CollectionRetryRequest, current_user: Authenticate
             return public_job(payload.job_id, current_user.user_id)
         with account_operation(current_user.user_id) as lock_conn:
             require_active_account(lock_conn, current_user.user_id)
+            from backend.billing_integrity import require_billing_identity, env_flag
+            if not env_flag("BILLING_NEW_CHECKOUTS_ENABLED", False):
+                raise HTTPException(503, detail="New payments are temporarily paused.")
+            require_billing_identity(current_user.user_id)
             if payload.mode == "checkout":
                 return checkout_declined_renewal(payload.job_id, current_user.user_id, account_locked=True)
             return retry_after_method_update(payload.job_id, current_user.user_id, account_locked=True)
@@ -650,6 +662,9 @@ def retry_collection(payload: CollectionRetryRequest, current_user: Authenticate
 
 
 def _current_user_email(current_user: AuthenticatedUser) -> str | None:
+    # All supported sign-in providers must supply an explicitly verified email.
+    if current_user.claims.get("email_verified") is not True:
+        return None
     email = current_user.claims.get("email")
     if isinstance(email, str) and email.strip():
         return email.strip().lower()
@@ -1149,7 +1164,7 @@ def _paystack_checkout_view(checkout: dict[str, Any]) -> dict[str, Any]:
     url = checkout["checkout_url"] if can_resume else None
     status = "checkout_pending"
     if observed_status == "success":
-        status = "payment_pending"
+        status = "review" if checkout.get("recovery_attempts", 0) >= 3 else "payment_pending"
     elif declined:
         status = "checkout_declined"
     elif not checkout["provider_reference"] or (
@@ -1173,7 +1188,7 @@ def _paystack_open_checkouts(user_id: str) -> list[dict[str, Any]]:
             """
             SELECT id, request_fingerprint, provider_reference, checkout_url,
                    paystack_submitted_at, paystack_timeout_seconds, paystack_settled_at,
-                   status, target_plan, idempotency_key, raw_response->'paystack_recovery' AS recovery
+                   status, target_plan, idempotency_key, recovery_attempts, raw_response->'paystack_recovery' AS recovery
             FROM billing_checkout_sessions
             WHERE user_id = %s AND provider = 'paystack' AND operation = 'checkout'
               AND paystack_settled_at IS NULL
@@ -1398,7 +1413,7 @@ def _paystack_checkout_for_user(
             """
             SELECT id, target_plan, status, provider_reference, checkout_url,
                    paystack_submitted_at, paystack_timeout_seconds, paystack_settled_at,
-                   raw_response->'paystack_recovery' AS recovery
+                   recovery_attempts, raw_response->'paystack_recovery' AS recovery
             FROM billing_checkout_sessions
             WHERE provider = 'paystack' AND provider_reference = %s
               AND user_id = %s AND operation = 'checkout'
@@ -1448,6 +1463,9 @@ def _confirm_paystack_checkout(
             checkout = _paystack_checkout_for_user(
                 user_id=current_user.user_id, reference=payload.reference,
             )
+            if checkout["status"] == "cancelled":
+                return {"confirmed": False, "status": "payment_refunded", "reference": payload.reference,
+                        "paystack_checkout": _paystack_checkout_summary(current_user.user_id)}
             payment = _refresh_paystack_checkout(checkout)
             outcome = paystack_payment_outcome(payment.status if payment else None)
             if outcome != "success":
@@ -1468,6 +1486,9 @@ def _confirm_paystack_checkout(
                     "reference": payload.reference,
                     "paystack_checkout": outstanding,
                 }
+            from backend.billing_integrity import record_initial_receipt, require_billing_identity
+            record_initial_receipt(payment, checkout["id"])
+            require_billing_identity(current_user.user_id)
             with get_db() as conn:
                 settlement = settle_paystack_checkout(conn, payment, checkout["id"])
         if not settlement.get("confirmed"):
@@ -1622,6 +1643,12 @@ def create_upgrade_intent(
 ) -> dict[str, Any]:
     with account_operation(current_user.user_id) as lock_conn:
         require_active_account(lock_conn, current_user.user_id)
+        from backend.billing_integrity import require_billing_identity, env_flag
+        if not env_flag("BILLING_NEW_CHECKOUTS_ENABLED", False):
+            raise HTTPException(503, detail={"error":"billing_checkout_paused","message":"New payments are temporarily paused."})
+        require_billing_identity(current_user.user_id)
+        if not _current_user_email(current_user):
+            raise HTTPException(422, detail={"error":"verified_billing_email_required","message":"A verified billing email is required."})
         return _create_upgrade_intent(payload, request, current_user)
 
 
@@ -2125,6 +2152,11 @@ def manage_subscription(
 ) -> dict[str, Any]:
     with account_operation(current_user.user_id) as lock_conn:
         require_active_account(lock_conn, current_user.user_id)
+        if payload.action != "cancel":
+            from backend.billing_integrity import require_billing_identity, env_flag
+            if not env_flag("BILLING_NEW_CHECKOUTS_ENABLED", False):
+                raise HTTPException(503, detail="New billing operations are temporarily paused.")
+            require_billing_identity(current_user.user_id)
         return _manage_subscription(payload, request, current_user)
 
 

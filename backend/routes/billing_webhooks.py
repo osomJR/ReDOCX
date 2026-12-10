@@ -78,7 +78,14 @@ class BillingWebhookProcessingError(RuntimeError):
 
 def _json_safe_event_payload(event: BillingWebhookEvent) -> dict[str, Any]:
     if event.provider == "paystack":
-        return {"amount": event.amount, "currency": event.currency, "seats": event.max_accounts}
+        data = event.raw.get("data") or {}
+        transaction = data.get("transaction") or {}
+        if not isinstance(transaction, dict):
+            transaction = {}
+        refs = (data.get("transaction_reference"), transaction.get("reference"), data.get("reference"))
+        exact = event.provider_reference if event.provider_reference in refs else None
+        return {"amount": event.amount, "currency": event.currency, "seats": event.max_accounts,
+                "correlation_reference": exact}
     payload = asdict(event)
     for key in ("current_period_start", "current_period_end"):
         if payload[key] is not None:
@@ -147,7 +154,8 @@ def _checkout_identity_predicate(event: BillingWebhookEvent) -> tuple[str, tuple
         params.extend((event.provider_reference, event.provider_reference))
 
     if (
-        not event.provider_subscription_id
+        event.provider != "paystack"
+        and not event.provider_subscription_id
         and not event.provider_reference
         and event.provider_customer_id
     ):
@@ -166,6 +174,8 @@ def _subscription_identity_predicate(
     """Build the mutually-exclusive identity predicate for status mutations."""
     if event.provider_subscription_id:
         return "provider_subscription_id = %s", (event.provider_subscription_id,)
+    if event.provider == "paystack":
+        return "FALSE", ()
     if event.provider_customer_id:
         return "provider_customer_id = %s", (event.provider_customer_id,)
     if owner_value is not None:
@@ -482,7 +492,7 @@ def _hydrate_event_identity(conn, event: BillingWebhookEvent) -> BillingWebhookE
                 max_accounts=event.max_accounts or int(handoff_row[4]),
             )
 
-    if row is None and event.email:
+    if row is None and event.email and event.provider != "paystack":
         filters = [
             "provider = %s",
             "LOWER(email) = LOWER(%s)",
@@ -539,6 +549,10 @@ def _hydrate_event_identity(conn, event: BillingWebhookEvent) -> BillingWebhookE
 
 
 def _mark_checkout_completed(conn, event: BillingWebhookEvent) -> None:
+    # Initial Paystack settlement writes its checkout directly. A renewal
+    # must never overwrite the original transaction reference.
+    if event.provider == "paystack":
+        return
     identity_sql, identity_params = _checkout_identity_predicate(event)
     if not identity_sql:
         return
@@ -1100,6 +1114,8 @@ def _provider_subscription_ids_for_revocation(
     direct = str(event.provider_subscription_id or "").strip()
     if direct:
         return [direct]
+    if event.provider == "paystack":
+        return []
 
     conditions: list[str] = []
     params: list[Any] = [event.provider]
@@ -1273,8 +1289,24 @@ def settle_paystack_checkout(conn, payment: BillingWebhookEvent, checkout_id: in
     if status == "cancelled":
         return {"ignored": True, "reason": "payment_refunded"}
 
+    from backend.billing_integrity import claim_initial_subscription
     paystack = PaystackBillingProvider()
+    # A signed subscription.create event may provide exact checkout correlation,
+    # even when the verified transaction lacks its subscription code. Require
+    # a unique matching reference, identity and customer and re-fetch the SUB.
+    if not payment.provider_subscription_id:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT DISTINCT provider_subscription_id FROM billing_provider_events
+                WHERE provider='paystack' AND event_type IN ('subscription.create','subscription.created')
+                  AND provider_reference=%s AND user_id=%s AND provider_customer_id=%s
+                  AND payload->>'correlation_reference'=provider_reference
+                  AND provider_subscription_id IS NOT NULL LIMIT 2""",
+                (reference,user_id,payment.provider_customer_id))
+            evidence=cur.fetchall()
+        if len(evidence)==1:
+            payment=replace(payment,provider_subscription_id=evidence[0][0])
     subscription = paystack.checkout_subscription(payment, plan_code)
+    claim_initial_subscription(conn, checkout_id, subscription.provider_subscription_id, user_id, organization_id)
     event = replace(
         payment, user_id=user_id, plan=plan, email=email, organization_id=organization_id,
         organization_name=name, max_accounts=seats if plan in ORGANIZATION_PLANS else None,
@@ -1304,6 +1336,7 @@ def settle_paystack_checkout(conn, payment: BillingWebhookEvent, checkout_id: in
             """
             UPDATE billing_checkout_sessions SET status='completed',
                 paystack_settled_at=NOW(), checkout_url=NULL, updated_at=NOW(),
+                recovery_next_at=NULL, recovery_error=NULL,
                 provider_subscription_id=%s, provider_customer_id=%s,
                 organization_id=COALESCE(%s, organization_id)
             WHERE id=%s
@@ -1320,7 +1353,7 @@ def _different_live_paystack_binding(conn, event: BillingWebhookEvent) -> str | 
             """
             SELECT provider_subscription_id
             FROM billing_checkout_sessions
-            WHERE provider='paystack' AND operation='checkout' AND user_id=%s
+            WHERE provider='paystack' AND operation='checkout'
               AND provider_reference <> %s AND provider_subscription_id=%s
               AND paystack_settled_at IS NOT NULL
             UNION ALL
@@ -1334,7 +1367,7 @@ def _different_live_paystack_binding(conn, event: BillingWebhookEvent) -> str | 
               AND NOT s.cancel_at_period_end
             LIMIT 1
             """,
-            (event.user_id, event.provider_reference, event.provider_subscription_id,
+            (event.provider_reference, event.provider_subscription_id,
              event.user_id, event.provider_subscription_id, event.user_id, event.provider_subscription_id),
         )
         row = cur.fetchone()
@@ -1353,7 +1386,6 @@ def _paystack_event_is_purged(conn, event: BillingWebhookEvent) -> bool:
     identifiers = (
         ("reference", event.provider_reference),
         ("subscription", event.provider_subscription_id),
-        ("customer", event.provider_customer_id if not event.user_id else None),
     )
     with conn.cursor() as cur:
         for kind, value in identifiers:
@@ -1424,6 +1456,9 @@ def _bind_paystack_renewal(conn, event: BillingWebhookEvent) -> BillingWebhookEv
     user_id, plan, organization_id, seats, start, cancelled, revoked_at, end, customer_id, _ = row
     if cancelled or revoked_at or _deletion_lifecycle_blocking_activation(conn, event):
         return None
+    from backend.billing_integrity import current_identity
+    if not current_identity(user_id):
+        raise BillingProviderError("Renewal payer identity requires review.")
     invoice = event.raw.get("data") or {}
     transaction = invoice.get("transaction")
     transaction = transaction if isinstance(transaction, dict) else {}
@@ -1842,22 +1877,20 @@ def _process_paystack_event(event: BillingWebhookEvent) -> dict[str, Any]:
         raw_event = event
         initial = _paystack_initial_checkout_id(conn, event)
         if initial:
-            event = replace(event, user_id=initial[1])
-        elif event.provider_subscription_id:
-            event = _hydrate_event_identity(conn, event)
-        elif event.provider_customer_id and not event.user_id:
-            if _paystack_event_is_purged(conn, event):
-                return {"success": True, "ignored": True}
             with conn.cursor() as cur:
-                cur.execute("""
-                    SELECT user_id FROM user_subscriptions WHERE provider='paystack' AND provider_customer_id=%s
-                    UNION
-                    SELECT o.owner_user_id FROM organization_subscriptions s JOIN organizations o ON o.id=s.organization_id
-                    WHERE s.provider='paystack' AND s.provider_customer_id=%s
-                    """, (event.provider_customer_id, event.provider_customer_id))
-                payer_rows = cur.fetchall()
-            if len(payer_rows) == 1:
-                event = replace(event, user_id=payer_rows[0][0])
+                cur.execute("SELECT organization_id,target_plan FROM billing_checkout_sessions WHERE id=%s", (initial[0],))
+                org,plan = cur.fetchone()
+            event = replace(event, user_id=initial[1], organization_id=org, plan=plan)
+        elif event.provider_subscription_id:
+            binding = _native_renewal_binding(conn,event)
+            if binding:
+                event = replace(event,user_id=binding[0],plan=binding[1],organization_id=binding[2],max_accounts=binding[3])
+            else:
+                handoff = _handoff_identity_row(conn,event)
+                if handoff:
+                    event = replace(event,user_id=handoff[2],organization_id=handoff[1],plan=handoff[3])
+                else:
+                    event = _hydrate_event_identity(conn,event)
         if _paystack_event_is_purged(conn, event):
             return {"success": True, "ignored": True}
         for owner in sorted(_activation_owner_user_ids(conn, event)):
@@ -1886,6 +1919,12 @@ def _process_paystack_event(event: BillingWebhookEvent) -> dict[str, Any]:
             if paystack_payment_outcome(payment.status) == "reversed":
                 result = {"ignored": True, "reason": "Paystack reports that this payment was reversed."}
             else:
+                from backend.billing_integrity import record_initial_receipt, current_identity
+                record_initial_receipt(payment, initial[0])
+                if not current_identity(initial[1]):
+                    # Return an error so Paystack retries. The verified receipt
+                    # is already durable and will be visible to maintenance.
+                    raise BillingProviderError("Historical billing identity requires review.")
                 result = settle_paystack_checkout(conn, payment, initial[0])
             if result.get("confirmed"):
                 event = replace(event, provider_subscription_id=result.get("provider_subscription_id"),

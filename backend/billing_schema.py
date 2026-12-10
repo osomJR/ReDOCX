@@ -62,6 +62,8 @@ _REQUIRED_COLUMNS: dict[str, set[str]] = {
         "paystack_amount_kobo",
         "paystack_timeout_seconds",
         "paystack_settled_at",
+        "verified_transaction_id", "verified_paid_at", "verified_customer_id",
+        "recovery_attempts", "recovery_next_at", "recovery_error",
         "created_at",
         "updated_at",
     },
@@ -86,6 +88,8 @@ _REQUIRED_COLUMNS: dict[str, set[str]] = {
         "updated_at",
     },
     "billing_purged_paystack_keys": {"kind", "digest"},
+    "billing_identity_guard": {"user_id", "auth0_created_at", "blocked_at", "reason", "checked_at"},
+    "billing_initial_subscription_claims": {"subscription_digest", "checkout_id", "claimed_at"},
     "billing_collection_accounts": {"renewal_basis"},
     "billing_collection_attempts": {"paystack_timeout_seconds", "paystack_resolved_at", "provider_paid_at"},
     "organizations": {

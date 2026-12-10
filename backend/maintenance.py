@@ -360,54 +360,10 @@ def _prepare_paystack_reconciliation_row(
     if row.get("provider") != "paystack" or not is_redocx_paystack_transaction_reference(stored_id):
         return "unchanged", row
 
-    context = _paystack_legacy_reference_context(row)
-    try:
-        resolution = resolve_paystack_subscription_reference(
-            provider_subscription_id=stored_id,
-            provider_customer_id=context.get("provider_customer_id"),
-            provider_reference=context.get("provider_reference"),
-            expected_plan=context.get("target_plan"),
-        )
-    except PaystackLegacyBindingUnresolvableError:
-        if _deleted_owner_terminal_legacy_binding_can_be_retired(row):
-            # This account is already permanently purged and the local billing
-            # record is terminal with no remaining paid period. Keeping an
-            # inaccessible provider reference in the recurring poll queue cannot
-            # protect the deleted user; it only creates an infinite failure loop.
-            # Retire the local binding once. Active/future-period users never take
-            # this branch and remain fail-closed.
-            _retire_deleted_owner_subscription(row)
-            return "retired_unverifiable", None
-        raise
-
-    if resolution.outcome == "not_recurring":
-        if row.get("owner_deleted"):
-            _retire_deleted_owner_subscription(row)
-            return "retired", None
-        _mark_verified_non_recurring_paystack(row)
-        return "non_recurring", None
-
-    state = resolution.state
-    if state is None:
-        raise BillingProviderError(
-            "Paystack reconciliation resolved no usable subscription state."
-        )
-
-    repaired = _repair_subscription_reference(
-        row,
-        provider_subscription_id=state.provider_subscription_id,
-        provider_customer_id=state.provider_customer_id or resolution.provider_customer_id,
+    raise PaystackLegacyBindingUnresolvableError(
+        "Historical transaction reference requires exact subscription ownership review; no customer-level cancellation was attempted."
     )
 
-    if row.get("owner_deleted"):
-        # A deleted owner must never retain a live provider renewal. The provider
-        # operation is idempotent: already non-renewing/terminal subscriptions
-        # are treated as successfully converged by the Paystack adapter.
-        cancel_provider_subscription("paystack", state.provider_subscription_id)
-        _retire_deleted_owner_subscription(repaired)
-        return "retired", None
-
-    return "repaired", repaired
 
 def _reconciliation_identity(
     row: dict[str, Any],
@@ -428,10 +384,11 @@ def _reconciliation_identity(
         if isinstance(state.raw.get("metadata"), dict)
         else {}
     )
-    identity["user_id"] = raw_metadata.get("user_id") or identity["user_id"]
+    if state.provider != "paystack":
+        identity["user_id"] = raw_metadata.get("user_id") or identity["user_id"]
     identity["organization_name"] = raw_metadata.get("organization_name")
     raw_organization_id = raw_metadata.get("organization_id")
-    if raw_organization_id not in (None, ""):
+    if state.provider != "paystack" and raw_organization_id not in (None, ""):
         try:
             identity["organization_id"] = int(raw_organization_id)
         except (TypeError, ValueError):
@@ -490,6 +447,10 @@ def _reconcile_plan_scope(
     state: BillingSubscriptionState,
 ) -> None:
     provider_plan = state.plan
+    # Paystack plan definitions (including isolated plans) cannot move an
+    # entitlement between identities/scopes. Only a verified purchase can.
+    if state.provider == "paystack":
+        return
     if row.get("access_revoked_at") is not None:
         return
     if provider_plan not in {"personal", "business", "enterprise"}:
@@ -631,6 +592,11 @@ def reconcile_subscriptions() -> dict[str, int]:
                 if lock_conn and not row.get("owner_deleted"):
                     lifecycle = get_account_lifecycle(lock_conn, row["payer_user_id"])
                     if lifecycle and lifecycle["status"] != "active":
+                        continue
+                if not row.get("owner_deleted") and row["provider"] == "paystack":
+                    from backend.billing_integrity import current_identity
+                    if not current_identity(row["payer_user_id"]):
+                        summary["quarantined"] += 1
                         continue
                 preparation, prepared_row = _prepare_paystack_reconciliation_row(row)
                 if preparation == "repaired":
@@ -798,8 +764,11 @@ def run_maintenance() -> dict[str, Any]:
                 }
 
         try:
+            from backend.billing_integrity import audit_billable_identities, recover_initial_checkouts
             legacy_purge_repair = repair_legacy_purged_accounts()
             account_deactivation = complete_pending_deactivations()
+            identity_audit = audit_billable_identities()
+            initial_recovery = recover_initial_checkouts()
             from backend.billing_collection import run_collection
             collection = run_collection()
             reconciliation = reconcile_subscriptions()
@@ -818,12 +787,16 @@ def run_maintenance() -> dict[str, Any]:
         + reconciliation["failed"]
         + account_purge["failed"]
         + collection["failed"]
+        + identity_audit["failed"]
+        + initial_recovery["failed"]
     )
     degraded = (
         account_deactivation.get("deferred", 0) > 0
         or reconciliation.get("quarantined", 0) > 0
         or reconciliation.get("retired_unverifiable", 0) > 0
         or collection.get("review", 0) > 0
+        or identity_audit.get("review", 0) > 0
+        or initial_recovery.get("review", 0) > 0
     )
     return {
         "success": failed == 0,
@@ -835,6 +808,8 @@ def run_maintenance() -> dict[str, Any]:
         "account_deactivation": account_deactivation,
         "reconciliation": reconciliation,
         "collection": collection,
+        "identity_audit": identity_audit,
+        "initial_recovery": initial_recovery,
         "expiration": expiration,
         "account_purge": account_purge,
     }

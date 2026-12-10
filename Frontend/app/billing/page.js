@@ -665,6 +665,19 @@ export default function BillingPage() {
   const billingRequestRef = useRef(0);
   const checkoutUpdateRef = useRef(null);
   const billingAccountKey = JSON.stringify([user?.id || null, entitlement]);
+  const previousBillingUser = useRef(null);
+  useEffect(() => {
+    if (!authChecked) return;
+    if (previousBillingUser.current && previousBillingUser.current !== user?.id) {
+      setCheckoutReturn(null);
+      setCheckoutStatus("");
+      checkoutUpdateRef.current = null;
+      const url = new URL(window.location.href);
+      for (const key of ["reference", "trxref", "checkout", "provider"]) url.searchParams.delete(key);
+      window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+    }
+    previousBillingUser.current = user?.id || null;
+  }, [authChecked,user?.id]);
 
   useEffect(() => {
     const returnTo = getBillingReturnPath(window.location.href, window.location.origin) || pathname;
@@ -676,8 +689,8 @@ export default function BillingPage() {
     });
   }, [pathname]);
 
-  const openCheckout = billingState?.paystack_checkout;
-  const checkoutReference = checkoutReturn?.reference || openCheckout?.reference || "";
+  const openCheckout = loadedBillingUserRef.current === user?.id ? billingState?.paystack_checkout : null;
+  const checkoutReference = openCheckout?.reference || checkoutReturn?.reference || "";
   const checkoutOutcome = checkoutReturn?.outcome || "";
   const openCheckoutPlan = billingState?.plans?.find(plan => plan.key === openCheckout?.target_plan);
   const retryAtMs = Date.parse(openCheckout?.retry_at);
@@ -783,6 +796,16 @@ export default function BillingPage() {
           if (controller.signal.aborted || caught?.name === "AbortError") return;
           const code = caught?.rawCode || caught?.code;
           if (caught?.status === 401) { setCheckoutStatus("sign_in_again"); return; }
+          if (caught?.status === 404) {
+            // An old return URL must not lock another signed-in account.
+            const url = new URL(window.location.href);
+            for (const key of ["reference", "trxref", "checkout", "provider"]) url.searchParams.delete(key);
+            window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+            setCheckoutReturn(null);
+            setCheckoutStatus("");
+            setBillingLoadAttempt(value => value + 1);
+            return;
+          }
           if (code === "account_deactivated" || code === "account_lifecycle_restricted") {
             setCheckoutStatus("account_deactivation_pending"); return;
           }
@@ -880,6 +903,33 @@ export default function BillingPage() {
     t.loadFailed,
     t.billingApiMissing,
   ]);
+
+  const lastOpenReference = useRef(null);
+  useEffect(() => {
+    if (!authChecked || !user?.id || loadedBillingUserRef.current !== user.id || !billingState) return;
+    const previous = lastOpenReference.current;
+    lastOpenReference.current = {userId: user.id, reference: openCheckout?.reference || null};
+    if (previous?.userId === user.id && previous.reference && !openCheckout?.reference) {
+      setCheckoutReturn(null);
+      setCheckoutStatus(current => current === "verified" || current === "payment_refunded" ? current : "");
+      const url = new URL(window.location.href);
+      for (const key of ["reference", "trxref", "checkout", "provider"]) url.searchParams.delete(key);
+      window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+    }
+  }, [authChecked, user?.id, billingState, openCheckout?.reference]);
+
+  useEffect(() => {
+    if (!authChecked || !user?.id || !openCheckout?.reference) return undefined;
+    // The Cron scheduler owns durable recovery; visible pages refresh the
+    // server state even if the customer never presses Check payment again.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && !mutationInProgress.current) {
+        setBillingLoadAttempt(value => value + 1);
+        void reloadAccount?.({ background: true, forceRefresh: true });
+      }
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [authChecked,user?.id,openCheckout?.reference,reloadAccount]);
 
   useEffect(() => {
     if (!openCheckout?.reference || !retryScheduled || CHECKOUT_CHECK_UNAVAILABLE.has(checkoutStatus)) {

@@ -6,7 +6,7 @@ Scheduled account deletion jobs.
 Run this from your production scheduler after applying
 009_create_account_lifecycle.sql, 019_billing_reliability_hardening.sql,
 022_account_deletion_privacy_hardening.sql, and
-029_paystack_account_consistency.sql, for example once per hour. It
+030_paystack_account_consistency.sql, for example once per hour. It
 repairs privacy state for legacy purged accounts, resumes interrupted
 deactivation sagas, and permanently deletes accounts whose recovery window has
 elapsed. Durable database leases prevent overlapping purge workers from deleting

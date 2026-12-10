@@ -621,56 +621,10 @@ def cancel_external_subscription_for_account_deletion(
         or is_redocx_paystack_transaction_reference(provider_subscription_id)
         or subscription.get("provider_subscription_requires_resolution")
     ):
-        try:
-            resolution = resolve_paystack_subscription_reference(
-                provider_subscription_id=provider_subscription_id or None,
-                provider_customer_id=provider_customer_id or None,
-                provider_reference=(
-                    subscription.get("provider_reference")
-                    or (
-                        provider_subscription_id
-                        if is_redocx_paystack_transaction_reference(provider_subscription_id)
-                        else None
-                    )
-                ),
-                expected_plan=subscription.get("plan"),
-            )
-        except BillingProviderError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail={
-                    "error": "account_deactivation_pending_retry",
-                    "message": (
-                        "Your account deletion request was recorded, but ReDOCX "
-                        "could not safely resolve the legacy Paystack billing state. "
-                        "ReDOCX will retry automatically."
-                    ),
-                },
-            ) from exc
-
-        if resolution.outcome == "not_recurring":
-            return {
-                "provider": "paystack",
-                "provider_subscription_id": None,
-                "status": "not_required_verified_non_recurring",
-                "current_period_end": stored_period_end,
-                "clear_provider_subscription_id": True,
-            }
-
-        if resolution.state is None:
-            raise HTTPException(
-                status_code=502,
-                detail={
-                    "error": "account_deactivation_pending_retry",
-                    "message": (
-                        "Your account deletion request was recorded, but ReDOCX "
-                        "could not resolve the Paystack subscription safely. "
-                        "ReDOCX will retry automatically."
-                    ),
-                },
-            )
-        provider_subscription_id = resolution.state.provider_subscription_id
-        stored_period_end = resolution.state.current_period_end or stored_period_end
+        # A shared customer code or historical reference alone is not proof
+        # of ownership of a native recurring schedule. Do not cancel by guess.
+        raise HTTPException(502, detail={"error": "account_deactivation_pending_retry",
+            "message": "A legacy billing agreement requires exact subscription ownership verification before deletion."})
 
     if not provider or not provider_subscription_id:
         raise HTTPException(
@@ -1045,7 +999,15 @@ def _reconcile_paystack_deactivation_checkouts(conn, user_id: str) -> None:
             payment = None
         if payment and paystack_payment_outcome(payment.status) == "success":
             try:
-                paystack.stop_and_refund_checkout(payment, plan_code)
+                from backend.billing_integrity import record_initial_receipt, claim_initial_subscription
+                from dataclasses import replace
+                record_initial_receipt(payment, checkout_id)
+                state = paystack.checkout_subscription(payment, plan_code)
+                with conn.cursor() as cur:
+                    cur.execute("SELECT organization_id FROM billing_checkout_sessions WHERE id=%s", (checkout_id,))
+                    org = cur.fetchone()[0]
+                claim_initial_subscription(conn, checkout_id, state.provider_subscription_id, user_id, org)
+                paystack.stop_and_refund_checkout(replace(payment, provider_subscription_id=state.provider_subscription_id), plan_code)
             except BillingProviderError:
                 unresolved = True
                 continue
@@ -1417,6 +1379,8 @@ def delete_local_account_data(
     counts: dict[str, int] = {}
 
     _remember_purged_paystack_keys(conn, normalized_user_id)
+    counts["billing_identity_guard"] = execute_if_relation_exists(conn, "billing_identity_guard",
+        "DELETE FROM billing_identity_guard WHERE user_id = %s", (normalized_user_id,))
 
     counts["billing_collection_jobs"] = execute_if_relation_exists(
         conn, "billing_collection_jobs",
@@ -1563,6 +1527,10 @@ def delete_local_account_data(
             replaced_provider_subscription_id = NULL,
             idempotency_key = NULL,
             request_fingerprint = NULL,
+            verified_transaction_id = NULL,
+            verified_customer_id = NULL,
+            recovery_next_at = NULL,
+            recovery_error = NULL,
             metadata = '{}'::jsonb,
             raw_response = '{}'::jsonb,
             updated_at = NOW()
@@ -1585,17 +1553,12 @@ def delete_local_account_data(
             updated_at = NOW()
         WHERE user_id = %s
            OR POSITION(TO_JSONB(%s::text)::text IN payload::text) > 0
-           OR (
-                %s::text IS NOT NULL
-                AND POSITION(TO_JSONB(%s::text)::text IN payload::text) > 0
-           )
+
         """,
         (
             deleted_marker,
             normalized_user_id,
             normalized_user_id,
-            normalized_email,
-            normalized_email,
         ),
     )
 

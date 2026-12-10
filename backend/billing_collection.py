@@ -379,7 +379,10 @@ def prepare_account(organization_id: int, *, handoff: dict | None = None):
 def _active_payer(user_id: str) -> bool:
     with get_db() as conn:
         lifecycle = get_account_lifecycle(conn, user_id)
-    return lifecycle is None or lifecycle["status"] == ACTIVE_STATUS
+    if lifecycle is not None and lifecycle["status"] != ACTIVE_STATUS:
+        return False
+    from backend.billing_integrity import current_identity
+    return current_identity(user_id)
 
 
 def _allowed(job: dict) -> bool:
@@ -852,6 +855,13 @@ def _process_job(job_id: int, *, verify_only: bool = False):
                     ),
                     "Collection stopped: cancellation, account state, or collection deadline.",
                 )
+                return
+            from backend.billing_integrity import env_flag
+            # A pause is not a cancellation. Preserve the job and continue to
+            # verify already-submitted attempts on later runs.
+            if not env_flag("BILLING_AUTOMATIC_DEBITS_ENABLED", False):
+                _query("UPDATE billing_collection_jobs SET next_attempt_at=%s,updated_at=NOW() WHERE id=%s",
+                       (now()+timedelta(minutes=5),job_id))
                 return
             identity = payment_identity(job["provider"], job["provider_subscription_id"])
             if job["purpose"] == "recovery":
