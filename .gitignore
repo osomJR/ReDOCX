@@ -51,3 +51,9 @@ tests/
 
 #Docs
 docs/product_contract.md
+
+# Private billing administration files
+/operations/
+/approved-subjects.json
+/billing-reset-preview.txt
+/historical-payment-verification.json
