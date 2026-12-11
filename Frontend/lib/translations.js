@@ -3434,14 +3434,41 @@ export const billingPageTranslations = {
       "This upgrade is allowed, but checkout is not configured yet.",
     organizationName: "Organization name",
     organizationNameHelp:
-      "Choose the name your members will see in your Business or Enterprise workspace. You can change it later in Team Settings.",
+      "Enter the name of your organization, business or company. You can change it later in settings.",
     organizationNamePlaceholder: "For example, ReDOCX",
-    // Optional display-only upgrade reasons, shared by preview and live plans.
+    // Display-only plan benefits, shared by preview and live plans.
     upgradeReasons: {
-      free: [],
-      personal: [],
-      business: [],
-      enterprise: [],
+      free: [
+        "For basic and minimal usage",
+        "Batch processing not supported",
+        "Late access to new features and tools",
+        "Ads supported",
+      ],
+      personal: [
+        "Advanced plan for complex and technical workflows",
+        "For one professional user",
+        "Batch processing of up to 20 files",
+        "Early access to new features and tools",
+        "No Ads",
+      ],
+      business: [
+        "Advanced plan for complex and technical workflows",
+        "For growing teams",
+        "Up to 19 number of seats",
+        "Team messaging and calls",
+        "Batch processing of up to 50 files per team member",
+        "Early access to new features and tools",
+        "No Ads",
+      ],
+      enterprise: [
+        "Our most capable frontier plan",
+        "For large teams",
+        "Unlimited number of seats",
+        "Team messaging and calls",
+        "Batch processing of up to 100 files per team member",
+        "Early access to new features and tools",
+        "No Ads",
+      ],
     },
     organizationNameRequired:
       "Enter an organization name before choosing a Business or Enterprise plan.",
@@ -3470,14 +3497,41 @@ export const billingPageTranslations = {
       "Cette mise à niveau est autorisée, mais le paiement n’est pas encore configuré.",
     organizationName: "Nom de l’organisation",
     organizationNameHelp:
-      "Choisissez le nom visible par les membres de votre espace Business ou Enterprise. Vous pourrez le modifier plus tard dans les paramètres de l’équipe.",
+      "Saisissez le nom de votre organisation, de votre entreprise ou de votre société. Vous pourrez le modifier ultérieurement dans les paramètres.",
     organizationNamePlaceholder: "Par exemple, ReDOCX",
-    // Optional display-only upgrade reasons, shared by preview and live plans.
+    // Display-only plan benefits, shared by preview and live plans.
     upgradeReasons: {
-      free: [],
-      personal: [],
-      business: [],
-      enterprise: [],
+      free: [
+        "Pour une utilisation basique et minimale",
+        "Traitement par lots non pris en charge",
+        "Accès tardif aux nouvelles fonctionnalités et aux nouveaux outils",
+        "Avec publicités",
+      ],
+      personal: [
+        "Forfait avancé pour les flux de travail complexes et techniques",
+        "Pour un utilisateur professionnel",
+        "Traitement par lots de 20 fichiers maximum",
+        "Accès anticipé aux nouvelles fonctionnalités et aux nouveaux outils",
+        "Sans publicité",
+      ],
+      business: [
+        "Forfait avancé pour les flux de travail complexes et techniques",
+        "Pour les équipes en croissance",
+        "Jusqu’à 19 sièges",
+        "Messagerie et appels d’équipe",
+        "Traitement par lots de 50 fichiers maximum par membre de l’équipe",
+        "Accès anticipé aux nouvelles fonctionnalités et aux nouveaux outils",
+        "Sans publicité",
+      ],
+      enterprise: [
+        "Notre forfait de pointe le plus performant",
+        "Pour les grandes équipes",
+        "Nombre illimité de sièges",
+        "Messagerie et appels d’équipe",
+        "Traitement par lots de 100 fichiers maximum par membre de l’équipe",
+        "Accès anticipé aux nouvelles fonctionnalités et aux nouveaux outils",
+        "Sans publicité",
+      ],
     },
     organizationNameRequired:
       "Saisissez un nom d’organisation avant de choisir un forfait Business ou Enterprise.",

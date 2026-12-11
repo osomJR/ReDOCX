@@ -138,7 +138,6 @@ const PLAN_PREVIEW = {
 };
 const BILLING_PRESENTATION_COPY = {
   en: {
-    organizationNameHelp: "Enter the name of your organization, business or company.",
     managementDescription: "Your paid plan is fixed until the current paid period ends. Cancelling stops the next renewal but keeps access through that date.",
     pricePending: "Price shown once billing details are available",
     perMonth: "per month",
@@ -154,7 +153,6 @@ const BILLING_PRESENTATION_COPY = {
     },
   },
   fr: {
-    organizationNameHelp: "Saisissez le nom de votre organisation, de votre entreprise ou de votre société.",
     managementDescription: "Votre forfait payant reste inchangé jusqu’à la fin de la période payée en cours. L’annulation arrête le prochain renouvellement tout en conservant l’accès jusque-là.",
     pricePending: "Prix affiché dès que les données de facturation sont disponibles",
     perMonth: "par mois",
@@ -459,11 +457,8 @@ function PlanCard({
   const buttonLabel = retryLabel || presentationCopy.upgradeLabels[plan.key] || t.upgrade;
   const isPaidPlan = ["personal", "business", "enterprise"].includes(plan.key);
   const isSeatPricedPlan = ["business", "enterprise"].includes(plan.key);
-  const checklistItems = [...new Set([
-    ...(isSeatPricedPlan && plan.summary ? [plan.summary] : []),
-    ...(t.upgradeReasons?.[plan.key] || []),
-    ...(plan.features || []),
-  ].filter(Boolean))];
+  // Display copy is independent of API entitlement and pricing data.
+  const checklistItems = t.upgradeReasons?.[plan.key] || [];
   const unitAmountKobo = normalizeUnitAmountKobo(plan.unit_amount_kobo);
   const safeInitialSeatCount =
     Number.isSafeInteger(Number(initialSeatCount)) && Number(initialSeatCount) >= 1
@@ -1410,7 +1405,7 @@ export default function BillingPage() {
                         {t.organizationName}
                       </label>
                       <p className="mt-1 text-sm app-text-muted">
-                        {presentationCopy.organizationNameHelp}
+                        {t.organizationNameHelp}
                       </p>
                       <input
                         id="organization-name"
