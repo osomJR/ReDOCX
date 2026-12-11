@@ -3435,7 +3435,14 @@ export const billingPageTranslations = {
     organizationName: "Organization name",
     organizationNameHelp:
       "Choose the name your members will see in your Business or Enterprise workspace. You can change it later in Team Settings.",
-    organizationNamePlaceholder: "For example, ReDOCX Software",
+    organizationNamePlaceholder: "For example, ReDOCX",
+    // Optional display-only upgrade reasons, shared by preview and live plans.
+    upgradeReasons: {
+      free: [],
+      personal: [],
+      business: [],
+      enterprise: [],
+    },
     organizationNameRequired:
       "Enter an organization name before choosing a Business or Enterprise plan.",
     organizationNameTooShort:
@@ -3464,7 +3471,14 @@ export const billingPageTranslations = {
     organizationName: "Nom de l’organisation",
     organizationNameHelp:
       "Choisissez le nom visible par les membres de votre espace Business ou Enterprise. Vous pourrez le modifier plus tard dans les paramètres de l’équipe.",
-    organizationNamePlaceholder: "Par exemple, ReDOCX Software",
+    organizationNamePlaceholder: "Par exemple, ReDOCX",
+    // Optional display-only upgrade reasons, shared by preview and live plans.
+    upgradeReasons: {
+      free: [],
+      personal: [],
+      business: [],
+      enterprise: [],
+    },
     organizationNameRequired:
       "Saisissez un nom d’organisation avant de choisir un forfait Business ou Enterprise.",
     organizationNameTooShort:

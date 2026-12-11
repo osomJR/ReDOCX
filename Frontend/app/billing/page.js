@@ -459,6 +459,11 @@ function PlanCard({
   const buttonLabel = retryLabel || presentationCopy.upgradeLabels[plan.key] || t.upgrade;
   const isPaidPlan = ["personal", "business", "enterprise"].includes(plan.key);
   const isSeatPricedPlan = ["business", "enterprise"].includes(plan.key);
+  const checklistItems = [...new Set([
+    ...(isSeatPricedPlan && plan.summary ? [plan.summary] : []),
+    ...(t.upgradeReasons?.[plan.key] || []),
+    ...(plan.features || []),
+  ].filter(Boolean))];
   const unitAmountKobo = normalizeUnitAmountKobo(plan.unit_amount_kobo);
   const safeInitialSeatCount =
     Number.isSafeInteger(Number(initialSeatCount)) && Number(initialSeatCount) >= 1
@@ -509,7 +514,7 @@ function PlanCard({
 
   return (
     <article
-      className={`relative overflow-hidden rounded-2xl border p-4 shadow-sm transition sm:p-5 ${
+      className={`relative overflow-hidden rounded-2xl border p-3 shadow-sm transition sm:p-4 ${
         plan.is_current
           ? "border-[var(--app-border-strong)] app-surface-strong"
           : "border-[var(--app-border)] app-surface"
@@ -523,7 +528,7 @@ function PlanCard({
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border app-surface-strong">
               <Icon className="h-4 w-4 app-text-muted" />
             </div>
-            <h2 className="text-xl font-semibold tracking-tight app-text">{plan.name}</h2>
+            <h2 className="text-lg font-semibold tracking-tight app-text">{plan.name}</h2>
           </div>
           {plan.is_current ? (
             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-1 text-xs font-semibold text-emerald-300">
@@ -532,22 +537,19 @@ function PlanCard({
             </span>
           ) : null}
         </div>
-        {plan.key !== "free" && plan.key !== "personal" && plan.summary ? (
-          <p className="mt-2 text-sm leading-5 app-text-muted">{plan.summary}</p>
-        ) : null}
 
         {plan.key !== "free" ? (
-          <div className="mt-4 border-t border-[var(--app-border)] pt-3">
+          <div className="mt-3 border-t border-[var(--app-border)] pt-2.5">
             {preview ? (
               <p className="text-sm font-medium app-text-soft">
                 {BILLING_PRESENTATION_COPY[language]?.pricePending || BILLING_PRESENTATION_COPY.en.pricePending}
               </p>
             ) : (
               <>
-                <p className="text-2xl font-semibold tracking-tight app-text">
+                <p className="text-xl font-semibold tracking-tight app-text">
                   {displayPriceLabel}
                   {displayPriceSuffix ? (
-                    <span className="text-sm font-normal app-text-soft">{displayPriceSuffix}</span>
+                    <span className="text-xs font-normal app-text-soft">{displayPriceSuffix}</span>
                   ) : null}
                 </p>
                 {plan.key === "personal" ? (
@@ -559,10 +561,10 @@ function PlanCard({
         ) : null}
 
         {!preview && isSeatPricedPlan && plan.can_upgrade ? (
-          <div className="mt-3 rounded-xl border border-[var(--app-border)] app-surface p-3">
+          <div className="mt-2.5 rounded-xl border border-[var(--app-border)] app-surface p-2.5">
             <label
               htmlFor={`seat-count-${plan.key}`}
-              className="block text-sm font-semibold app-text"
+              className="block text-[13px] font-semibold app-text"
             >
               {presentationCopy.seatsLabel}
             </label>
@@ -577,11 +579,11 @@ function PlanCard({
               onChange={(event) => setSeatInput(event.target.value)}
               aria-invalid={Boolean(seatError)}
               aria-describedby={`seat-count-${plan.key}-help`}
-              className="mt-1.5 w-full rounded-lg border border-[var(--app-border)] bg-transparent px-3 py-2 text-base font-semibold app-text outline-none transition focus:border-[var(--app-border-strong)]"
+              className="mt-1 w-full min-h-[44px] rounded-lg border border-[var(--app-border)] bg-transparent px-3 py-1.5 text-base font-semibold app-text outline-none transition focus:border-[var(--app-border-strong)]"
             />
             <p
               id={`seat-count-${plan.key}-help`}
-              className={`mt-1.5 text-xs leading-5 ${
+              className={`mt-1 text-xs leading-4 ${
                 seatError ? "text-red-300" : "app-text-soft"
               }`}
             >
@@ -595,11 +597,11 @@ function PlanCard({
               <span className="text-xs font-semibold uppercase tracking-[0.1em] app-text-soft">
                 {presentationCopy.total}
               </span>
-              <span className="text-xl font-semibold app-text">
+              <span className="text-lg font-semibold app-text">
                 {recurringTotalKobo === null ? "—" : (
                   <>
                     {formatNairaFromKobo(recurringTotalKobo)}
-                    <span className="text-sm font-normal app-text-soft">{` / ${presentationCopy.perMonth}`}</span>
+                    <span className="text-xs font-normal app-text-soft">{` / ${presentationCopy.perMonth}`}</span>
                   </>
                 )}
               </span>
@@ -638,14 +640,16 @@ function PlanCard({
         {!preview && statusMessage ? (
           <p className="mt-2 text-xs leading-5 app-text-soft">{statusMessage}</p>
         ) : null}
-        <ul className="mt-4 space-y-2 border-t border-[var(--app-border)] pt-3 text-sm leading-5 app-text-muted">
-          {(plan.features || []).map((feature) => (
-            <li key={feature} className="flex gap-2">
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-              <span>{feature}</span>
-            </li>
-          ))}
-        </ul>
+        {checklistItems.length > 0 ? (
+          <ul className="mt-3 space-y-1.5 border-t border-[var(--app-border)] pt-2.5 text-[13px] leading-[18px] app-text-muted">
+            {checklistItems.map((item) => (
+              <li key={item} className="flex items-start gap-2">
+                <CheckCircle2 aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span className="min-w-0 break-words">{item}</span>
+              </li>
+            ))}
+          </ul>
+        ) : null}
 
       </div>
     </article>
