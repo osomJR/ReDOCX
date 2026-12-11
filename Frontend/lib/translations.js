@@ -3436,6 +3436,24 @@ export const billingPageTranslations = {
     organizationNameHelp:
       "Enter the name of your organization, business or company. You can change it later in settings.",
     organizationNamePlaceholder: "For example, ReDOCX",
+    planNames: {
+      free: "Free",
+      personal: "Personal",
+      business: "Business",
+      enterprise: "Enterprise",
+    },
+    planReasons: {
+      current: "This is your current plan.",
+      upgrade: "You can upgrade from {from} to {plan}.",
+      downgrade: "You can choose {plan} after the current paid period ends.",
+      comparison: "This plan is visible for comparison, but no upgrade action is available from your current plan.",
+      suspended: "Billing access is suspended while a refund, dispute, or chargeback review is active.",
+      ownerOnly: "Only the organization owner can change this subscription.",
+      locked: "Your subscribed plan is locked until the current paid period ends. Cancellation only stops the next renewal; it does not change the current plan.",
+      renew: "Renew this subscription in Billing to restore paid access.",
+      unknown: "Check the current billing status before starting another payment.",
+      unavailablePrice: "Pricing unavailable",
+    },
     // Display-only plan benefits, shared by preview and live plans.
     upgradeReasons: {
       free: [
@@ -3499,6 +3517,24 @@ export const billingPageTranslations = {
     organizationNameHelp:
       "Saisissez le nom de votre organisation, de votre entreprise ou de votre société. Vous pourrez le modifier ultérieurement dans les paramètres.",
     organizationNamePlaceholder: "Par exemple, ReDOCX",
+    planNames: {
+      free: "Gratuit",
+      personal: "Personnel",
+      business: "Entreprise",
+      enterprise: "Grande entreprise",
+    },
+    planReasons: {
+      current: "Vous bénéficiez actuellement de ce forfait.",
+      upgrade: "Vous pouvez passer du forfait {from} au forfait {plan}.",
+      downgrade: "Vous pourrez choisir le forfait {plan} à la fin de la période payée en cours.",
+      comparison: "Ce forfait est affiché à titre de comparaison ; aucune mise à niveau n’est disponible depuis votre forfait actuel.",
+      suspended: "L’accès à la facturation est suspendu pendant l’examen d’un remboursement, d’un litige ou d’une rétrofacturation.",
+      ownerOnly: "Seul le propriétaire de l’organisation peut modifier cet abonnement.",
+      locked: "Votre forfait est verrouillé jusqu’à la fin de la période payée en cours. L’annulation arrête uniquement le prochain renouvellement ; elle ne modifie pas le forfait actuel.",
+      renew: "Renouvelez cet abonnement dans la rubrique Facturation pour rétablir l’accès payant.",
+      unknown: "Vérifiez l’état actuel de la facturation avant de lancer un autre paiement.",
+      unavailablePrice: "Tarif indisponible",
+    },
     // Display-only plan benefits, shared by preview and live plans.
     upgradeReasons: {
       free: [
@@ -3534,7 +3570,7 @@ export const billingPageTranslations = {
       ],
     },
     organizationNameRequired:
-      "Saisissez un nom d’organisation avant de choisir un forfait Business ou Enterprise.",
+      "Saisissez un nom d’organisation avant de choisir un forfait Entreprise ou Grande entreprise.",
     organizationNameTooShort:
       "Le nom de l’organisation doit comporter au moins 2 caractères.",
     organizationNameTooLong:
@@ -3641,6 +3677,65 @@ export const processedOutputActionTranslations = {
   },
 };
 
+// Exact provider-independent billing messages. Never display unknown raw provider
+// errors in French; keep a conservative instruction to check before paying again.
+const billingCollectionMessagesFr = {
+  "A billing operation is already in progress. Check its status shortly.": "Une opération de facturation est déjà en cours. Vérifiez son état dans quelques instants.",
+  "This payment cannot be retried. Check its current state or start a new subscription after expiry.": "Ce paiement ne peut pas être relancé. Vérifiez son état ou souscrivez un nouvel abonnement après expiration.",
+  "Update the payment method before retrying this declined payment.": "Mettez à jour le moyen de paiement avant de relancer ce paiement refusé.",
+  "The failed native invoice could not be confirmed.": "Impossible de confirmer l’échec de la facture du fournisseur.",
+  "The previous payment is not definitively closed. Do not submit a second charge.": "Le paiement précédent n’est pas définitivement clôturé. Ne lancez pas un second prélèvement.",
+  "The previous payment outcome needs verification before retrying.": "Le résultat du paiement précédent doit être vérifié avant toute nouvelle tentative.",
+  "This renewal cannot start another payment. Check its status before proceeding.": "Ce renouvellement ne peut pas lancer un autre paiement. Vérifiez son état avant de continuer.",
+  "The previous payment is still being verified. Check its status before paying again.": "Le paiement précédent est toujours en cours de vérification. Vérifiez son état avant de payer à nouveau.",
+  "There is no unpaid renewal available for this subscription.": "Aucun renouvellement impayé n’est disponible pour cet abonnement.",
+  "Check the existing recovery payment before starting another checkout.": "Vérifiez le paiement de régularisation en cours avant de lancer un autre paiement.",
+  "This renewal is unavailable for the current payer.": "Ce renouvellement n’est pas disponible pour le payeur actuel.",
+  "The renewal is being updated. Reload Billing to see its current status.": "Le renouvellement est en cours de mise à jour. Actualisez la page Facturation pour consulter son état.",
+  "Only the owner can purchase organization seats.": "Seul le propriétaire peut acheter des sièges pour l’organisation.",
+  "The current monthly billing period needs reconciliation before seats can be priced.": "La période de facturation mensuelle en cours doit être vérifiée avant de calculer le prix des sièges.",
+  "Seat purchases require an active verified period with at least one hour remaining.": "L’achat de sièges exige une période payée vérifiée et active, avec au moins une heure restante.",
+  "Choose more seats than your current paid capacity. Removals reduce the next renewal automatically.": "Choisissez un nombre de sièges supérieur à votre capacité payée actuelle. Les suppressions réduisent automatiquement le prochain renouvellement.",
+  "Complete the payer handoff before purchasing additional seats.": "Terminez le transfert du payeur avant d’acheter des sièges supplémentaires.",
+  "This prorated purchase is below the payment provider's supported minimum. Choose more seats or purchase at renewal; no payment has been taken.": "Cet achat au prorata est inférieur au minimum accepté par le fournisseur de paiement. Choisissez davantage de sièges ou achetez-les au renouvellement ; aucun paiement n’a été prélevé.",
+  "A bounded Idempotency-Key is required.": "Une clé d’idempotence valide est requise.",
+  "The idempotency key belongs to a different operation.": "La clé d’idempotence correspond à une autre opération.",
+  "The quote changed. Review a fresh quote before paying.": "Le devis a changé. Consultez un nouveau devis avant de payer.",
+  "A payment is still pending. Check its result before starting another purchase.": "Un paiement est toujours en attente. Vérifiez son résultat avant de lancer un nouvel achat.",
+  "Payment operation not found.": "Opération de paiement introuvable.",
+  "Finish the pending payment before transferring its payer.": "Terminez le paiement en attente avant de transférer le payeur.",
+  "Payment completed after deactivation. Refund confirmation is pending.": "Paiement effectué après la désactivation. La confirmation du remboursement est en attente.",
+  "The previous checkout expired. Start a new payment only if it is still available.": "La session de paiement précédente a expiré. Lancez un nouveau paiement uniquement si cette option reste disponible.",
+  "Check or complete the existing Paystack checkout.": "Vérifiez ou terminez le paiement Paystack en cours.",
+  "Collection stopped: cancellation, account state, or collection deadline.": "Prélèvement arrêté : annulation, état du compte ou échéance de recouvrement atteinte.",
+  "Native invoice was paid or replaced; no further recovery debit.": "La facture du fournisseur a été payée ou remplacée ; aucun autre prélèvement de régularisation.",
+  "Update the payment method; automatic retries are paused.": "Mettez à jour le moyen de paiement ; les nouvelles tentatives automatiques sont suspendues.",
+  "Temporary payment failure; next retry is scheduled.": "Échec temporaire du paiement ; la prochaine tentative est planifiée.",
+  "Automatic retry limit or collection deadline reached.": "Limite des tentatives automatiques ou échéance de recouvrement atteinte.",
+  "Verify the previous payment before continuing.": "Vérifiez le paiement précédent avant de continuer.",
+  "Payment confirmation is pending.": "La confirmation du paiement est en attente.",
+  "Complete the existing secure checkout.": "Terminez le paiement sécurisé en cours.",
+  "Verifying the original Paystack payment reference.": "Vérification de la référence du paiement Paystack initial.",
+  "Retry limit reached.": "Limite de tentatives atteinte.",
+  "The payment requires your attention. Check the current payment before continuing.": "Le paiement nécessite votre attention. Vérifiez le paiement en cours avant de continuer.",
+  "Awaiting verified payment.": "En attente de la vérification du paiement.",
+  "Provider confirmation is pending; the same payment reference will be verified.": "La confirmation du fournisseur est en attente ; la même référence de paiement sera vérifiée.",
+  "The updated payment method will be used for the next attempt.": "Le moyen de paiement mis à jour sera utilisé lors de la prochaine tentative.",
+  "Verified payment does not match the immutable amount, currency, customer and reference.": "Le paiement vérifié ne correspond pas au montant, à la devise, au client et à la référence enregistrés.",
+  "Waiting for the verified renewal payment timestamp.": "En attente de la date vérifiée du paiement de renouvellement.",
+  "Provider returned an ambiguous or reversed payment; review required.": "Le fournisseur a signalé un paiement incertain ou annulé ; une vérification est nécessaire.",
+  "Native renewal is active again; collection paused to prevent duplicate billing.": "Le renouvellement du fournisseur est de nouveau actif ; le prélèvement est suspendu pour éviter une double facturation.",
+  "Stripe response missing beyond the safe idempotency window; do not create another payment.": "La réponse de Stripe est absente au-delà du délai de sécurité de la clé d’idempotence ; ne lancez pas un autre paiement."
+};
+
+export function localizeBillingCollectionMessage(message, language, fallback) {
+  if (typeof message !== "string" || !message.trim()) return fallback;
+  if (language !== "fr") return message;
+  return Object.prototype.hasOwnProperty.call(billingCollectionMessagesFr, message.trim())
+    ? billingCollectionMessagesFr[message.trim()]
+    : "Impossible de confirmer l’état de cette opération. Vérifiez le paiement en cours ou contactez l’assistance avant de payer à nouveau.";
+}
+
 export const billingSeatPricingTranslations = {
   en: {
     perSeat: "per seat",
@@ -3657,7 +3752,7 @@ export const billingSeatPricingTranslations = {
     businessHelp: "Choisissez entre 1 et 19 sièges. Vous comptez comme un siège.",
     enterpriseHelp: "Choisissez le nombre de sièges nécessaires. Vous comptez comme un siège.",
     invalidSeats: "Saisissez un nombre entier de sièges supérieur ou égal à 1.",
-    businessLimit: "Business prend en charge un maximum de 19 sièges.",
+    businessLimit: "Le forfait Entreprise est limité à 19 sièges.",
     total: "Total récurrent",
   },
 };

@@ -2,6 +2,8 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { getSeatChange, purchaseBillingSeats, getPaymentMethodUpdateUrl, retryBillingCollection, startBillingRenewal } from "@/lib/api_client";
 
+import { localizeBillingCollectionMessage } from "@/lib/translations";
+
 const COPY = {
   en: { title: "Organization seats", active: "Active seats", capacity: "Paid capacity this period", next: "Renewal charges use active members, including the owner. Pending invitations are not billed. Unused capacity expires at renewal.", add: "New total seat capacity", preview: "Review price", confirm: "Continue to secure payment", due: "Due now for the remaining paid period", per: "Per active seat at renewal", pending: "Payment confirmation is pending. Your current seats remain available.", paid: "Payment verified. Seat capacity has been updated.", resume: "Continue payment", method: "Update payment method", check: "Check payment", error: "Could not complete this request. Please retry.", review: "This payment needs support review. Please do not pay again.", retry: "Next automatic retry", help: "Added seats become available after verified payment. Remove members to reduce the next renewal; your plan stays the same." },
   fr: { title: "Places de l’organisation", active: "Places actives", capacity: "Capacité payée pour cette période", next: "Le renouvellement facture les membres actifs, propriétaire compris. Les invitations en attente ne sont pas facturées. La capacité inutilisée expire au renouvellement.", add: "Nouvelle capacité totale", preview: "Vérifier le prix", confirm: "Continuer vers le paiement sécurisé", due: "À payer pour le reste de la période", per: "Par place active au renouvellement", pending: "Confirmation du paiement en attente. Vos places actuelles restent disponibles.", paid: "Paiement vérifié. La capacité a été mise à jour.", resume: "Continuer le paiement", method: "Mettre à jour le moyen de paiement", check: "Vérifier le paiement", error: "Impossible de terminer cette demande. Réessayez.", review: "Ce paiement nécessite une vérification du support. Ne payez pas à nouveau.", retry: "Prochaine tentative automatique", help: "Les places sont disponibles après vérification du paiement. Retirez des membres pour réduire le prochain renouvellement ; votre offre reste inchangée." },
@@ -11,6 +13,7 @@ const money = value => new Intl.NumberFormat("en-NG", { style: "currency", curre
 
 export default function BillingSeats({ billingState, language, onPaid, scope = "current" }) {
   const t = COPY[language] || COPY.en;
+  const localizeMessage = (message, fallback = t.error) => localizeBillingCollectionMessage(message, language, fallback);
   const collection = billingState?.collection;
   const orgId = collection?.organization_id || billingState?.entitlement?.organization_id;
   const [input, setInput] = useState("");
@@ -99,7 +102,7 @@ export default function BillingSeats({ billingState, language, onPaid, scope = "
       const data = await getSeatChange({ organizationId: orgId, seatCount: seats });
       keyRef.current = crypto.randomUUID();
       setQuote(data);
-    } catch (caught) { setError(caught?.payload?.detail?.message || (typeof caught?.payload?.detail === "string" ? caught.payload.detail : t.error)); }
+    } catch (caught) { setError(localizeMessage(caught?.payload?.detail?.message || (typeof caught?.payload?.detail === "string" ? caught.payload.detail : null))); }
     finally { setBusy(false); }
   }
 
@@ -109,7 +112,7 @@ export default function BillingSeats({ billingState, language, onPaid, scope = "
       const data = await purchaseBillingSeats(quote, keyRef.current);
       setJob(data);
       if (data.checkout_url) window.location.assign(data.checkout_url);
-    } catch (caught) { setError(caught?.payload?.detail?.message || t.error); }
+    } catch (caught) { setError(localizeMessage(caught?.payload?.detail?.message || (typeof caught?.payload?.detail === "string" ? caught.payload.detail : null))); }
     finally { setBusy(false); }
   }
 
@@ -129,7 +132,7 @@ export default function BillingSeats({ billingState, language, onPaid, scope = "
       else if (data.id) setJob(data);
     } catch (caught) {
       const detail = caught?.payload?.detail;
-      setError(detail?.message || (typeof detail === "string" ? detail : t.error));
+      setError(localizeMessage(detail?.message || (typeof detail === "string" ? detail : null)));
     } finally {
       setBusy(false);
     }
@@ -144,7 +147,7 @@ export default function BillingSeats({ billingState, language, onPaid, scope = "
     finally { setBusy(false); }
   }
 
-  return <section className="mt-6 rounded-3xl border app-surface-strong p-6" aria-labelledby={titleId}>
+  return <section className="mt-3 rounded-2xl border app-surface-strong p-3" aria-labelledby={titleId}>
     <h2 id={titleId} className="text-lg font-semibold">{orgId ? t.title : (language === "fr" ? "Paiement du renouvellement" : "Renewal payment")}</h2>
     {orgId ? <>
       <p className="mt-2 text-sm">{t.active}: {collection?.active_seats ?? "—"} · {t.capacity}: {collection?.paid_seats ?? "—"}</p>
@@ -154,7 +157,7 @@ export default function BillingSeats({ billingState, language, onPaid, scope = "
     {error ? <p role="alert" className="mt-3 text-red-300">{error}</p> : null}
     {returnJobId && !shownJob ? <button className={button} type="button" disabled={busy} onClick={checkPayment}>{t.check}</button> : null}
     {shownJob ? <div role="status" className="mt-4 text-sm">
-      <p>{shownJob.status === "paid" ? (shownJob.purpose === "seats" ? t.paid : (language === "fr" ? "Renouvellement payé et vérifié." : "Renewal payment verified.")) : shownJob.status === "review" ? t.review : shownJob.message || t.pending}</p>
+      <p>{shownJob.status === "paid" ? (shownJob.purpose === "seats" ? t.paid : (language === "fr" ? "Renouvellement payé et vérifié." : "Renewal payment verified.")) : shownJob.status === "review" ? t.review : localizeMessage(shownJob.message, t.pending)}</p>
       {shownJob.status === "paid" && shownJob.message ? <p className="mt-2 app-text-muted">{language === "fr" ? "Un autre moyen de paiement pourra être nécessaire au prochain renouvellement." : "A different payment method may be needed for your next renewal."}</p> : null}
       {shownJob.purpose === "renewal" ? <p className="mt-2">
         {money(shownJob.amount)}{orgId ? ` · ${shownJob.quantity} ${language === "fr" ? "places" : "seats"}` : ""}
@@ -185,7 +188,7 @@ export default function BillingSeats({ billingState, language, onPaid, scope = "
     {shownJob?.status === "requires_action" && !collection?.managed ? <button className={`ml-2 mt-4 ${button}`} disabled={busy} onClick={async () => {
       setBusy(true);
       try { setJob(await retryBillingCollection(shownJob.id)); }
-      catch (caught) { setError(caught?.payload?.detail?.message || t.error); }
+      catch (caught) { setError(localizeMessage(caught?.payload?.detail?.message || (typeof caught?.payload?.detail === "string" ? caught.payload.detail : null))); }
       finally { setBusy(false); }
     }}>{language === "fr" ? "Réessayer après la mise à jour" : "Retry after updating"}</button> : null}
     {canRenew ? <button className={`mt-4 ${button}`} type="button" disabled={busy || Boolean(returnJobId)}
@@ -198,7 +201,7 @@ export default function BillingSeats({ billingState, language, onPaid, scope = "
           const data = await retryBillingCollection(shownJob.id, "checkout");
           setJob(data);
           if (data.checkout_url) window.location.assign(data.checkout_url);
-        } catch (caught) { setError(caught?.payload?.detail?.message || (typeof caught?.payload?.detail === "string" ? caught.payload.detail : t.error)); }
+        } catch (caught) { setError(localizeMessage(caught?.payload?.detail?.message || (typeof caught?.payload?.detail === "string" ? caught.payload.detail : null))); }
         finally { setBusy(false); }
       }}>{t.confirm} · {money(shownJob.amount)}</button>
     </div> : null}

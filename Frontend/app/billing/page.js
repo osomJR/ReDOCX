@@ -162,9 +162,9 @@ const BILLING_PRESENTATION_COPY = {
     enterpriseHelp: "Nombre illimité de sièges",
     total: "Total",
     upgradeLabels: {
-      personal: "Passer à Personnel",
-      business: "Passer à Business",
-      enterprise: "Passer à Enterprise",
+      personal: "Passer au forfait Personnel",
+      business: "Passer au forfait Entreprise",
+      enterprise: "Passer au forfait Grande entreprise",
     },
   },
 };
@@ -429,6 +429,38 @@ function providerConfiguredForPlan(plan, providerKey) {
   return Boolean(plan.checkout_configured);
 }
 
+// The API returns English catalogue labels and reasons, even for French sessions.
+// Translate presentation only; never derive eligibility from translated text.
+function localizedPlanName(planKey, language) {
+  const copy = billingPageTranslations[language] || billingPageTranslations.en;
+  return copy.planNames[planKey] || "";
+}
+
+function localizedPlanReason(reason, language) {
+  if (!reason || language !== "fr") return reason;
+  const source = billingPageTranslations.en;
+  const target = billingPageTranslations.fr;
+  for (const key of ["current", "comparison", "suspended", "ownerOnly", "locked", "renew"]) {
+    if (reason === source.planReasons[key]) return target.planReasons[key];
+  }
+  for (const plan of PLAN_ORDER) {
+    if (reason === source.planReasons.downgrade.replace("{plan}", source.planNames[plan])) {
+      return target.planReasons.downgrade.replace("{plan}", target.planNames[plan]);
+    }
+    for (const from of PLAN_ORDER) {
+      if (reason === source.planReasons.upgrade.replace("{from}", source.planNames[from]).replace("{plan}", source.planNames[plan])) {
+        return target.planReasons.upgrade.replace("{from}", target.planNames[from]).replace("{plan}", target.planNames[plan]);
+      }
+    }
+  }
+  for (const key of ["currentPlanReason", "checkoutComingSoon"]) {
+    if (reason === FALLBACK_PLAN_COPY.en[key] || reason === FALLBACK_PLAN_COPY.fr[key]) {
+      return FALLBACK_PLAN_COPY.fr[key];
+    }
+  }
+  return target.planReasons.unknown;
+}
+
 function PlanCard({
   plan,
   t,
@@ -480,7 +512,9 @@ function PlanCard({
       : null;
   const displayPriceLabel = isPaidPlan && unitAmountKobo !== null
     ? formatNairaFromKobo(unitAmountKobo)
-    : plan.price_label;
+    : language === "fr" && isPaidPlan
+      ? t.planReasons.unavailablePrice
+      : plan.price_label;
   const displayPriceSuffix = isPaidPlan && unitAmountKobo !== null
     ? isSeatPricedPlan
       ? ` / ${seatCopy.perSeat} / ${presentationCopy.perMonth}`
@@ -494,7 +528,7 @@ function PlanCard({
   }[plan.key];
   const displayReason = plan.can_upgrade && expectedFreeUpgradeReason && plan.reason === expectedFreeUpgradeReason
     ? ""
-    : plan.reason;
+    : localizedPlanReason(plan.reason, language);
   const statusMessage = periodLocked && !plan.is_current
     ? managementCopy.periodLocked
     : plan.can_upgrade && !canCheckoutWithSelectedProvider
@@ -509,7 +543,7 @@ function PlanCard({
 
   return (
     <article
-      className={`relative overflow-hidden rounded-2xl border p-3 shadow-sm transition sm:p-4 ${
+      className={`relative overflow-hidden rounded-2xl border p-3 shadow-sm transition ${
         plan.is_current
           ? "border-[var(--app-border-strong)] app-surface-strong"
           : "border-[var(--app-border)] app-surface"
@@ -520,10 +554,10 @@ function PlanCard({
       <div className="relative flex h-full flex-col">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border app-surface-strong">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border app-surface-strong">
               <Icon className="h-4 w-4 app-text-muted" />
             </div>
-            <h2 className="text-lg font-semibold tracking-tight app-text">{plan.name}</h2>
+            <h2 className="text-lg font-semibold tracking-tight app-text">{localizedPlanName(plan.key, language) || plan.name}</h2>
           </div>
           {plan.is_current ? (
             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-1 text-xs font-semibold text-emerald-300">
@@ -534,7 +568,7 @@ function PlanCard({
         </div>
 
         {plan.key !== "free" ? (
-          <div className="mt-3 border-t border-[var(--app-border)] pt-2.5">
+          <div className="mt-2 border-t border-[var(--app-border)] pt-2">
             {preview ? (
               <p className="text-sm font-medium app-text-soft">
                 {BILLING_PRESENTATION_COPY[language]?.pricePending || BILLING_PRESENTATION_COPY.en.pricePending}
@@ -556,7 +590,8 @@ function PlanCard({
         ) : null}
 
         {!preview && isSeatPricedPlan && plan.can_upgrade ? (
-          <div className="mt-2.5 rounded-xl border border-[var(--app-border)] app-surface p-2.5">
+          <div className="mt-2 rounded-xl border border-[var(--app-border)] app-surface p-2">
+            <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2">
             <label
               htmlFor={`seat-count-${plan.key}`}
               className="block text-[13px] font-semibold app-text"
@@ -574,8 +609,9 @@ function PlanCard({
               onChange={(event) => setSeatInput(event.target.value)}
               aria-invalid={Boolean(seatError)}
               aria-describedby={`seat-count-${plan.key}-help`}
-              className="mt-1 w-full min-h-[44px] rounded-lg border border-[var(--app-border)] bg-transparent px-3 py-1.5 text-base font-semibold app-text outline-none transition focus:border-[var(--app-border-strong)]"
+              className="w-full min-w-0 min-h-[44px] rounded-lg border border-[var(--app-border)] bg-transparent px-3 py-1.5 text-base font-semibold app-text outline-none transition focus:border-[var(--app-border-strong)]"
             />
+            </div>
             <p
               id={`seat-count-${plan.key}-help`}
               className={`mt-1 text-xs leading-4 ${
@@ -614,7 +650,7 @@ function PlanCard({
               )
             }
             disabled={actionsUnavailable || Boolean(busyPlan) || checkoutInProgress || !canSubmitUpgrade}
-            className="mt-3 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-sm font-semibold text-[var(--app-button-text)] transition enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+            className="mt-2 flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-sm font-semibold text-[var(--app-button-text)] transition enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
           >
             <span className="flex flex-1 items-center justify-center gap-2 text-center">
               {isBusy ? <Loader2 className="h-4 w-4 shrink-0 animate-spin" /> : null}
@@ -626,7 +662,7 @@ function PlanCard({
             type="button"
             onClick={() => onDowngrade(plan.key)}
             disabled={actionsUnavailable || Boolean(busyPlan)}
-            className="mt-3 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--app-border)] px-3 py-2 text-sm font-semibold app-text transition enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+            className="mt-2 inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--app-border)] px-3 py-2 text-sm font-semibold app-text transition enabled:hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
             {isBusy ? managementCopy.downgrading : managementCopy.downgrade}
@@ -636,10 +672,10 @@ function PlanCard({
           <p className="mt-2 text-xs leading-5 app-text-soft">{statusMessage}</p>
         ) : null}
         {checklistItems.length > 0 ? (
-          <ul className="mt-3 space-y-1.5 border-t border-[var(--app-border)] pt-2.5 text-[13px] leading-[18px] app-text-muted">
+          <ul className="mt-2 space-y-0.5 border-t border-[var(--app-border)] pt-2 text-sm font-medium leading-5 app-text">
             {checklistItems.map((item) => (
               <li key={item} className="flex items-start gap-2">
-                <CheckCircle2 aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <CheckCircle2 aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
                 <span className="min-w-0 break-words">{item}</span>
               </li>
             ))}
@@ -737,7 +773,7 @@ export default function BillingPage() {
   }
   if (!checkoutMessage) {
     checkoutMessage = openCheckoutPlan
-      ? returnMessage.openForPlan.replace("{plan}", openCheckoutPlan.name)
+      ? returnMessage.openForPlan.replace("{plan}", localizedPlanName(openCheckoutPlan.key, language) || openCheckoutPlan.name)
       : returnMessage.open;
   }
   const canCheckPayment = Boolean(openCheckout?.reference || (
@@ -1106,7 +1142,7 @@ export default function BillingPage() {
   const accessEnded = billingState?.management?.access_expired ||
     (Number.isFinite(graceDeadline) && !graceIsActive);
   const effectivePlan = normalizePlanKey(entitlement?.plan || billingState?.entitlement?.plan);
-  const effectivePlanName = (FALLBACK_PLAN_COPY[language] || FALLBACK_PLAN_COPY.en).plans[effectivePlan].name;
+  const effectivePlanName = localizedPlanName(effectivePlan, language);
   // A pending checkout or the server's persisted plan determines the initial view.
   // Manual tab selections survive billing refreshes, but never transfer to another user.
   const activePlanGroup = planGroupSelection && planGroupSelection.userId === user?.id
@@ -1150,11 +1186,11 @@ export default function BillingPage() {
 
   return (
     <AppSidebarLayout>
-      <div className="relative isolate min-h-screen overflow-hidden bg-[var(--app-bg)] text-[var(--app-text)]">
+      <div className="relative isolate min-h-full overflow-hidden bg-[var(--app-bg)] text-[var(--app-text)]">
         <div className="absolute inset-0 app-hero-overlay" />
 
-        <div className="relative mx-auto max-w-5xl px-4 py-4 sm:px-6 md:px-8 md:py-5">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="relative mx-auto max-w-6xl px-3 py-3 sm:px-4 lg:px-6">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               onClick={() => router.push("/")}
@@ -1310,11 +1346,11 @@ export default function BillingPage() {
 
                   {billingState?.management?.can_cancel ||
                   billingState?.management?.can_resume ? (
-                    <section className="mt-4 rounded-2xl border app-surface-strong p-4 shadow-sm">
+                    <section className="mt-2 rounded-2xl border app-surface-strong p-3 shadow-sm">
                       <h2 className="text-lg font-semibold app-text">
                         {managementCopy.title}
                       </h2>
-                      <p className="mt-2 max-w-3xl text-sm leading-6 app-text-muted">
+                      <p className="mt-1 max-w-3xl text-sm leading-5 app-text-muted">
                         {presentationCopy.managementDescription}
                       </p>
                       {billingState.management.period_locked &&
@@ -1369,7 +1405,7 @@ export default function BillingPage() {
                   ) : null}
 
                   {personal && (personal.can_cancel || personal.can_resume || personal.collection?.job || personal.collection?.can_pay_renewal) ? (
-                    <section className="mt-6 rounded-2xl border app-surface p-5">
+                    <section className="mt-3 rounded-2xl border app-surface p-3">
                       <h2 className="text-lg font-semibold">{returnMessage.personal}</h2>
                       {personal.current_period_end ? <p>{managementCopy.periodEnds} {new Date(personal.current_period_end).toLocaleDateString(language)}</p> : null}
                       {personal.can_cancel || personal.can_resume ? (
@@ -1397,16 +1433,18 @@ export default function BillingPage() {
                   hidden={activePlanGroup !== group.key}
                 >
                   {group.key === "teams" && accountBillingVisible && showsOrganizationUpgrade && !existingOrganizationId ? (
-                    <section className="mt-4 rounded-2xl border app-surface-strong p-3 sm:p-4">
+                    <section className="mt-2 grid items-center gap-2 rounded-2xl border app-surface-strong p-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+                      <div>
                       <label
                         htmlFor="organization-name"
                         className="text-sm font-semibold app-text"
                       >
                         {t.organizationName}
                       </label>
-                      <p className="mt-1 text-sm app-text-muted">
+                      <p id="organization-name-help" className="mt-0.5 text-sm leading-5 app-text-muted">
                         {t.organizationNameHelp}
                       </p>
+                      </div>
                       <input
                         id="organization-name"
                         type="text"
@@ -1417,12 +1455,13 @@ export default function BillingPage() {
                         maxLength={100}
                         autoComplete="organization"
                         placeholder={t.organizationNamePlaceholder}
-                        className="mt-2 w-full rounded-xl border px-3 py-2.5 text-sm app-text outline-none transition focus:border-[var(--app-text-soft)] md:max-w-xl"
+                        aria-describedby="organization-name-help"
+                        className="w-full min-h-[44px] rounded-xl border px-3 py-2 text-sm app-text outline-none transition focus:border-[var(--app-text-soft)]"
                       />
                     </section>
                   ) : null}
 
-                  <section className="mt-4 grid gap-3 md:grid-cols-2">
+                  <section className="mt-2 grid gap-3 md:grid-cols-2">
                     {displayedPlans.filter((plan) => group.plans.includes(plan.key)).map((plan) => (
                       <PlanCard
                         key={`${user?.id || "preview"}:${preview ? "preview" : "live"}:${plan.key}`}
