@@ -50,6 +50,7 @@ from backend.vault_upload_policy import (
     VaultUploadPolicy,
     validate_vault_uploads,
 )
+from backend.pdf_edit_sessions import EditSessionExpired, remember as remember_edit_source, resolve as resolve_edit_source
 from backend.upload_retention import (
     mark_upload_paths_processed,
     upload_processing_session,
@@ -4237,23 +4238,56 @@ def split_pdf_route(
     )
 
 
+
+def _edit_source_owner(user, request, response=None):
+    if user is not None:
+        return ("user:" + str(user.user_id), _user_organization_id(user))
+    try:
+        return (_anonymous_artifact_owner_id(request, response), None)
+    except HTTPException:
+        raise EditSessionExpired() from None
+
+
+def _edit_session_expired():
+    return JSONResponse({"detail": {"error": "SOURCE_SESSION_EXPIRED", "message": "The temporary editing source expired. Upload the original again to continue."}},
+                        status_code=409, headers={"Cache-Control": "private, no-store"})
+
+
 @router.post("/pdf/edit/inspect")
 def inspect_edit_pdf_route(
     http_request: Request,
     current_user: AuthenticatedUser | None = Depends(get_current_user_optional),
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None),
     page_number: int = Form(1, ge=1),
+    edit_session_id: str | None = Form(None, max_length=64),
+    reuse_source: bool = Form(False),
 ) -> JSONResponse:
-    """Read source typography without consuming a PDF processing request."""
+    """Read typography; optionally reuse the already scanned source."""
+    if (file is None) == (edit_session_id is None):
+        raise _bad_request("Provide exactly one PDF or editing session reference.")
     saved_path: Path | None = None
+    keep_source = bool(edit_session_id)
     peer = str(getattr(http_request.client, "host", "unknown"))
     identity = f"user:{current_user.user_id}" if current_user is not None else f"peer:{peer}"
     try:
         with source_profile_lease(identity):
-            saved_path = _save_upload_to_disk(file, subdir="edit_inspection", default_name="document.pdf")
+            if edit_session_id:
+                saved_path = resolve_edit_source(_edit_source_owner(current_user, http_request), edit_session_id)
+            else:
+                saved_path = _save_upload_to_disk(file, subdir="edit_inspection", default_name="document.pdf")
             with upload_processing_session({"source": str(saved_path)}):
                 profile = inspect_source_page(saved_path, page_number)
-            return JSONResponse(profile, headers={"Cache-Control": "private, no-store", "Pragma": "no-cache"})
+            result = JSONResponse(profile, headers={"Cache-Control": "private, no-store", "Pragma": "no-cache"})
+            if reuse_source and not edit_session_id:
+                reference = remember_edit_source(_edit_source_owner(current_user, http_request, result), saved_path)
+                if reference:
+                    keep_source = True
+                    # Preserve any guest cookie set above while updating JSON.
+                    result.body = result.render({**profile, **reference})
+                    result.headers["content-length"] = str(len(result.body))
+            return result
+    except EditSessionExpired:
+        return _edit_session_expired()
     except SourceTextError as exc:
         return JSONResponse(
             {"detail": {"error": exc.code, "message": str(exc)}},
@@ -4261,9 +4295,8 @@ def inspect_edit_pdf_route(
             headers={"Cache-Control": "private, no-store", **({"Retry-After": "5"} if exc.code == "SOURCE_INSPECTION_BUSY" else {})},
         )
     finally:
-        if saved_path is not None:
-            # Inspection returns no downloadable artifact. Remove its temporary
-            # source as soon as its typography/background have been read.
+        if saved_path is not None and not keep_source:
+            # Legacy callers and unsuccessful initial inspections retain no source.
             saved_path.unlink(missing_ok=True)
 
 
@@ -4272,17 +4305,29 @@ def edit_pdf_route(
     http_request: Request,
     http_response: Response,
     current_user: AuthenticatedUser | None = Depends(get_current_user_optional),
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(None),
     edit_assets: list[UploadFile] = File(default=[]),
     operations_json: str = Form(...),
+    edit_session_id: str | None = Form(None, max_length=64),
     output_filename: str = Form("edited-document.pdf"),
     generate_preview: bool = Form(True),
     system_language: SystemLanguage = Form(SystemLanguage.english),
 ) -> AnalyzerResponse:
-    input_payload = _build_single_pdf_input(FeatureType.edit_pdf, file)
+    if (file is None) == (edit_session_id is None):
+        raise _bad_request("Provide exactly one PDF or editing session reference.")
     asset_paths: dict[str, str] = {}
     operation_succeeded = False
+    session_path: Path | None = None
+    # Retain the existing processing dependency, quota, and validation path.
     try:
+        if edit_session_id:
+            session_path = resolve_edit_source(_edit_source_owner(current_user, http_request), edit_session_id)
+            input_payload = build_pdf_input_artifact_for_action(
+                action=FeatureType.edit_pdf, file_path=session_path,
+                storage_key=str(session_path), mime_type="application/pdf",
+            )
+        else:
+            input_payload = _build_single_pdf_input(FeatureType.edit_pdf, file)
         asset_paths = _save_pdf_edit_assets(edit_assets)
         payload = EditPdfRequest(
             feature=FeatureType.edit_pdf,
@@ -4322,6 +4367,8 @@ def edit_pdf_route(
             )
         operation_succeeded = True
         return response
+    except EditSessionExpired:
+        return _edit_session_expired()
     except SourceTextError as exc:
         return JSONResponse(
             {"detail": {"error": exc.code, "message": str(exc)}},
@@ -4334,7 +4381,7 @@ def edit_pdf_route(
         raise _bad_request(f"Invalid PDF edit request: {exc}") from exc
     finally:
         mark_upload_paths_processed(
-            asset_paths.values(),
+            [*asset_paths.values(), *([session_path] if session_path is not None else [])],
             success=operation_succeeded,
         )
 

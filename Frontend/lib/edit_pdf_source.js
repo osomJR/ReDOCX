@@ -3,6 +3,7 @@ export const SOURCE_TEXT_KINDS = new Set(["source_text", "source_insert"]);
 
 const COPY = {
   en: {
+    formatting: "Paragraph formatting", fontScale: "Font size", lineScale: "Line spacing", boxWidth: "Text box width", boxHeight: "Text box height", textColor: "Text color", originalStyle: "Reset formatting", formattingHelp: "Changes are relative to the original layout. The generated PDF checks for overflow and overlapping content.", retryReview: "Retry preview",
     editText: "Edit document text", instruction: "Click a paragraph and type directly on the page. Click empty space to insert text in the document’s style.",
     sourceStyle: "Document style", automatic: "Detected automatically", matchingFont: "Source font", size: "Size", spacing: "Line spacing",
     preserve: "Existing formatting is retained where available. Review font substitutions and recognized scan text in the generated PDF.",
@@ -12,6 +13,7 @@ const COPY = {
     fontFallback: "A matching font will be used for new characters when the original font has no glyph.",
     reviewEditedPages: "Review edited pages", reviewProgress: "Edited pages reviewed",
     SOURCE_OCR_UNAVAILABLE: "Scanned text recognition is unavailable. Retry, or use Add text and Whiteout.",
+    SOURCE_OCR_LOW_CONFIDENCE: "The scan is not clear enough for reliable direct editing. Use a clearer copy or add a separate text box.",
     preparing: "Reading the document’s fonts and layout…", retry: "Retry document analysis", readonly: "This paragraph is protected",
     preview: "Preview changes", previewHelp: "Review the generated PDF before downloading. Its rendering is authoritative.",
     previewTitle: "Review edited document", returnToEdit: "Continue editing", approve: "Download reviewed PDF",
@@ -19,6 +21,7 @@ const COPY = {
     editedText: "Edited paragraph", insertedText: "Inserted text", restored: "Restore original", directText: "Document text",
     insertPlaceholder: "Type here", noSourceText: "This page has no safely editable text. Images and other document tools remain available.",
     liveDraft: "Editing draft", pendingPreview: "Generate a preview to verify the final layout.",
+    SOURCE_SESSION_EXPIRED: "The temporary source expired. Your changes are still here. Select Preview changes again to upload the original securely.",
     SOURCE_INSPECTION_BUSY: "Document analysis is busy. Wait a few seconds and retry.",
     SOURCE_RESOURCE_LIMIT: "This page exceeds the safe limits for direct text editing.",
     SOURCE_COMPLEX_LAYOUT: "This paragraph uses a font or layout that cannot be rewritten faithfully. Its original content has been preserved.",
@@ -32,6 +35,7 @@ const COPY = {
     SOURCE_UNSAFE_TEXT: "This text contains an unsupported control character.",
   },
   fr: {
+    formatting: "Mise en forme du paragraphe", fontScale: "Taille du texte", lineScale: "Interligne", boxWidth: "Largeur du bloc", boxHeight: "Hauteur du bloc", textColor: "Couleur du texte", originalStyle: "Rétablir la mise en forme", formattingHelp: "Les réglages sont relatifs à la mise en page d’origine. Le PDF généré vérifie les débordements et les chevauchements.", retryReview: "Réessayer l’aperçu",
     editText: "Modifier le texte du document", instruction: "Cliquez sur un paragraphe et écrivez directement sur la page. Cliquez dans un espace vide pour insérer du texte dans le style du document.",
     sourceStyle: "Style du document", automatic: "Détecté automatiquement", matchingFont: "Police d’origine", size: "Taille", spacing: "Interligne",
     preserve: "La mise en forme existante est conservée si possible. Vérifiez les polices de remplacement et le texte reconnu dans le PDF généré.",
@@ -41,6 +45,7 @@ const COPY = {
     fontFallback: "Une police adaptée sera utilisée si la police d’origine ne contient pas les nouveaux caractères.",
     reviewEditedPages: "Vérifier les pages modifiées", reviewProgress: "Pages modifiées vérifiées",
     SOURCE_OCR_UNAVAILABLE: "La reconnaissance du texte numérisé est indisponible. Réessayez ou utilisez Ajouter du texte et Effacement.",
+    SOURCE_OCR_LOW_CONFIDENCE: "Le texte numérisé n’est pas assez lisible pour une modification fiable. Utilisez une copie plus nette ou un bloc de texte distinct.",
     preparing: "Analyse des polices et de la mise en page…", retry: "Réessayer l’analyse", readonly: "Ce paragraphe est protégé",
     preview: "Prévisualiser les modifications", previewHelp: "Vérifiez le PDF généré avant de le télécharger. Son rendu fait référence.",
     previewTitle: "Vérifier le document modifié", returnToEdit: "Continuer la modification", approve: "Télécharger le PDF vérifié",
@@ -48,6 +53,7 @@ const COPY = {
     editedText: "Paragraphe modifié", insertedText: "Texte inséré", restored: "Rétablir l’original", directText: "Texte du document",
     insertPlaceholder: "Écrivez ici", noSourceText: "Cette page ne contient pas de texte modifiable en toute sécurité. Les images et les autres outils restent disponibles.",
     liveDraft: "Brouillon en cours", pendingPreview: "Générez un aperçu pour vérifier la mise en page finale.",
+    SOURCE_SESSION_EXPIRED: "Le document temporaire a expiré. Vos modifications sont conservées. Relancez la prévisualisation pour envoyer à nouveau le PDF original de manière sécurisée.",
     SOURCE_INSPECTION_BUSY: "L’analyse du document est occupée. Patientez quelques secondes puis réessayez.",
     SOURCE_RESOURCE_LIMIT: "Cette page dépasse les limites de sécurité pour la modification directe du texte.",
     SOURCE_COMPLEX_LAYOUT: "Ce paragraphe utilise une police ou une mise en page qui ne peut pas être reproduite fidèlement. Son contenu original est conservé.",
@@ -129,6 +135,7 @@ export function sourceTextOperation(item) {
     source_checksum_sha256: item.sourceChecksum,
     original_text_sha256: item.sourceBlock.text_sha256,
     text: item.text,
+    ...(item.sourceFormat && Object.keys(item.sourceFormat).length ? { source_format: item.sourceFormat } : {}),
   };
 }
 

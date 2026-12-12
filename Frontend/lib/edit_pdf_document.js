@@ -104,3 +104,13 @@ export function createEditPdfDocumentSession(data, { onWorkerError } = {}) {
 
   return { promise, destroy };
 }
+
+// Limit backing-store memory while retaining the logical CSS viewport used for
+// normalized edit coordinates. No global PDF.js configuration is changed.
+export function editPdfCanvasScale(width, height, deviceScale = 1) {
+  if (![width, height].every((value) => Number.isFinite(value) && value > 0)) {
+    throw new Error("Invalid PDF page dimensions.");
+  }
+  const density = Number.isFinite(deviceScale) && deviceScale > 0 ? deviceScale : 1;
+  return Math.min(density, 2, Math.sqrt(8_000_000 / width / height), 8192 / width, 8192 / height);
+}

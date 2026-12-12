@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import sys
 from pathlib import Path
 
 from backend.src.storage.vault_paths import is_vault_storage_path
@@ -70,6 +71,16 @@ def _artifact_storages() -> list[LocalArtifactStorage]:
 
 
 def run_retention_sweep() -> dict[str, int]:
+    # Edit PDF in-memory cleanup shares the existing janitor cadence. Avoid
+    # loading PDF/OCR dependencies into roles that have not imported them.
+    for name in ("backend.pdf_edit_sessions", "backend.src.processing.pdf_tools.scan_text"):
+        module = sys.modules.get(name)
+        prune = getattr(module, "prune_expired", None)
+        if callable(prune):
+            try:
+                prune()
+            except Exception:
+                logger.warning("Edit PDF memory retention sweep failed")
     uploads = cleanup_due_uploads()
     artifacts = sum(storage.cleanup_expired() for storage in _artifact_storages())
     # In the optional compatibility split, API owns shared team cleanup.

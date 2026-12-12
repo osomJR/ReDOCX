@@ -2,7 +2,37 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { normalizeAnalyzerArtifactUrl, buildAnalyzerArtifactUrl } from "@/lib/api_client";
-import { createEditPdfDocumentSession } from "@/lib/edit_pdf_document";
+import { createEditPdfDocumentSession, editPdfCanvasScale } from "@/lib/edit_pdf_document";
+import { fetchReDOCXDownload } from "@/lib/direct_download_client";
+
+const MAX_REVIEW_BYTES = 250 * 1024 * 1024;
+async function readReviewBytes(response) {
+  const declared = Number(response.headers.get("content-length"));
+  if (declared > MAX_REVIEW_BYTES) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error("PDF review exceeds the supported size.");
+  }
+  if (!response.body) throw new Error("PDF review body is unavailable.");
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_REVIEW_BYTES) throw new Error("PDF review exceeds the supported size.");
+      chunks.push(value);
+    }
+    const result = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { result.set(chunk, offset); offset += chunk.byteLength; }
+    return result.buffer;
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally { reader.releaseLock(); }
+}
 
 export default function EditPdfReview({ open, result, copy, onClose, onDownload }) {
   const dialogRef = useRef(null);
@@ -13,6 +43,7 @@ export default function EditPdfReview({ open, result, copy, onClose, onDownload 
   const [pageNumber, setPageNumber] = useState(1);
   const [renderedPage, setRenderedPage] = useState(0);
   const [error, setError] = useState("");
+  const [reviewAttempt, setReviewAttempt] = useState(0);
   const [visitedPages, setVisitedPages] = useState(() => new Set());
   const requiredPages = useMemo(() => {
     const pages = (result?.operation_results || []).flatMap((entry) => [entry.page_number, entry.source_page_number])
@@ -40,10 +71,10 @@ export default function EditPdfReview({ open, result, copy, onClose, onDownload 
         const artifact = result.preview || result;
         const artifactUrl = normalizeAnalyzerArtifactUrl(artifact.download_url) || buildAnalyzerArtifactUrl(artifact.storage_key);
         if (!artifactUrl) throw new Error("preview unavailable");
-        const response = await fetch(artifactUrl, { credentials: "include", cache: "no-store", signal: controller.signal });
+        const response = await fetchReDOCXDownload(artifactUrl, { credentials: "include", cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error("preview unavailable");
-        const bytes = await response.arrayBuffer();
-        if (!bytes.byteLength || bytes.byteLength > 250 * 1024 * 1024 ||
+        const bytes = await readReviewBytes(response);
+        if (!bytes.byteLength || bytes.byteLength > MAX_REVIEW_BYTES ||
           new TextDecoder().decode(bytes.slice(0, 5)) !== "%PDF-") throw new Error("invalid PDF preview");
         const digest = await crypto.subtle.digest("SHA-256", bytes);
         const hash = Array.from(new Uint8Array(digest)).map((value) => value.toString(16).padStart(2, "0")).join("");
@@ -67,7 +98,7 @@ export default function EditPdfReview({ open, result, copy, onClose, onDownload 
     }
     void load();
     return () => { controller.abort(); void session?.destroy(); };
-  }, [open, result, copy.renderFailed, requiredPages]);
+  }, [open, result, copy.renderFailed, requiredPages, reviewAttempt]);
 
   useEffect(() => {
     if (!open || !documentProxy || verifiedResult !== result || !canvasRef.current) return undefined;
@@ -81,10 +112,10 @@ export default function EditPdfReview({ open, result, copy, onClose, onDownload 
         const unit = page.getViewport({ scale: 1 });
         const scale = Math.min(1.5, 1100 / unit.width, 1600 / unit.height);
         const viewport = page.getViewport({ scale });
-        const pixels = Math.min(2, window.devicePixelRatio || 1);
+        const pixels = editPdfCanvasScale(viewport.width, viewport.height, window.devicePixelRatio || 1);
         const buffer = document.createElement("canvas");
-        buffer.width = Math.ceil(viewport.width * pixels);
-        buffer.height = Math.ceil(viewport.height * pixels);
+        buffer.width = Math.max(1, Math.floor(viewport.width * pixels));
+        buffer.height = Math.max(1, Math.floor(viewport.height * pixels));
         renderTask = page.render({ canvasContext:buffer.getContext("2d", { alpha:false }), viewport,
           transform:pixels === 1 ? null : [pixels,0,0,pixels,0,0] });
         await renderTask.promise;
@@ -119,7 +150,9 @@ export default function EditPdfReview({ open, result, copy, onClose, onDownload 
       {result?.operation_results?.some((entry) => entry.source_kind === "ocr") ?
         <p role="status" className="border-b border-amber-400/30 px-4 py-2 text-sm">{copy.ocrNotice}</p> : null}
       <div className="min-h-0 flex-1 overflow-auto bg-slate-900/20 p-4" aria-busy={!ready && !error}>
-        {error ? <p role="alert" className="m-5 rounded-xl border border-red-400/40 p-4 text-red-300">{error}</p> : null}
+        {error ? <div role="alert" className="m-5 rounded-xl border border-red-400/40 p-4 text-red-300">
+          <p>{error}</p><button type="button" onClick={() => setReviewAttempt((attempt) => attempt+1)} className="mt-3 rounded-lg border px-3 py-2 text-sm">{copy.retryReview}</button>
+        </div> : null}
         {!ready && !error ? <p role="status" className="p-6 text-sm app-text-muted">{copy.loadingPdf}</p> : null}
         <canvas ref={canvasRef} role="img" aria-label={`${copy.previewTitle} · ${copy.reviewPage} ${pageNumber}`}
           className="mx-auto block bg-white" style={{ maxWidth:"100%", height:"auto", display:ready ? "block" : "none" }} />

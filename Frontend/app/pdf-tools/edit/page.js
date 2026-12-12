@@ -45,7 +45,7 @@ import {
   forwardConversationMessage,
 } from "@/lib/api_client";
 import { buildAnalyzerArtifactUrl } from "@/lib/api_client";
-import { createEditPdfDocumentSession } from "@/lib/edit_pdf_document";
+import { createEditPdfDocumentSession, editPdfCanvasScale } from "@/lib/edit_pdf_document";
 import SourceTextBlock, { SourceTextInspector } from "@/components/edit_pdf_source_text";
 import EditPdfReview from "@/components/edit_pdf_review";
 import {
@@ -1114,6 +1114,7 @@ function ProductionOutputActions({
   title = "",
   language: languageOverride = "",
   account: accountOverride = null,
+  verifiedFile = null,
 }) {
   const { language: contextLanguage } = useLanguage();
   const accountContext = useAccount();
@@ -1196,6 +1197,11 @@ function ProductionOutputActions({
     const cached = fileCacheRef.current.get(artifact.key);
     if (cached) return cached;
 
+    if (verifiedFile instanceof File) {
+      if (artifact.key !== directArtifact?.key) throw new Error("Verified output is unavailable for this artifact.");
+      fileCacheRef.current.set(artifact.key, verifiedFile);
+      return verifiedFile;
+    }
     let pending = filePromiseCacheRef.current.get(artifact.key);
     if (!pending) {
       pending = fetchArtifactAsFile(artifact).then((file) => {
@@ -3072,6 +3078,8 @@ export default function EditPdfPage() {
   const pageRenderRevisionRef = useRef(0);
   const renderedPageRef = useRef(null);
   const sourceCacheRef = useRef(new Map());
+  const editSourceRef = useRef(null);
+  const sourceOwnerKey = String(user?.id || user?.sub || user?.user_id || (user ? "authenticated" : "guest"));
 
   const [file, setFile] = useState(null);
   const [pdfDocument, setPdfDocument] = useState(null);
@@ -3090,6 +3098,7 @@ export default function EditPdfPage() {
   const [sourceError, setSourceError] = useState("");
   const [sourceRetry, setSourceRetry] = useState(0);
   const [activeSourceId, setActiveSourceId] = useState(null);
+  const [focusedSourceId, setFocusedSourceId] = useState(null);
   const [items, setItems] = useState([]);
   const itemsRef = useRef([]);
   const [past, setPast] = useState([]);
@@ -3107,6 +3116,7 @@ export default function EditPdfPage() {
   const [response, setResponse] = useState(null);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [reviewed, setReviewed] = useState(false);
+  const [reviewedFile, setReviewedFile] = useState(null);
 
   const isRenderedPageReady = useCallback(() => {
     return (
@@ -3169,11 +3179,13 @@ export default function EditPdfPage() {
 
   useEffect(() => {
     sourceCacheRef.current.clear();
+    editSourceRef.current = null;
     setActiveSourceId(null);
-  }, [file]);
+  }, [file, sourceOwnerKey]);
 
   useEffect(() => {
     setReviewed(false);
+    setReviewedFile(null);
     if (!response) setPreviewOpen(false);
   }, [response]);
 
@@ -3181,7 +3193,7 @@ export default function EditPdfPage() {
     const controller = new AbortController();
     let cancelled = false;
     let removeFonts = () => {};
-    setSourceProfile(null); setSourceError(""); setActiveSourceId(null);
+    setSourceProfile(null); setSourceError(""); setActiveSourceId(null); setFocusedSourceId(null);
     if (!file || !pdfDocument || loadedDocumentRef.current?.file !== file) {
       setSourceLoading(false);
       return () => controller.abort();
@@ -3191,13 +3203,35 @@ export default function EditPdfPage() {
       try {
         let profile = sourceCacheRef.current.get(currentPage);
         if (!profile) {
-          const form = new FormData();
-          form.append("file", file);
-          form.append("page_number", String(currentPage));
-          profile = await postAnalyzerFeature("pdf/edit/inspect", form, Boolean(user), { signal: controller.signal });
+          const ref = editSourceRef.current;
+          const token = ref?.file === file && ref.owner === sourceOwnerKey && ref.expires > Date.now() ? ref.id : null;
+          const inspect = (id) => {
+            const form = new FormData();
+            if (id) form.append("edit_session_id", id);
+            else { form.append("file", file); form.append("reuse_source", "true"); }
+            form.append("page_number", String(currentPage));
+            return postAnalyzerFeature("pdf/edit/inspect", form, Boolean(user), { signal: controller.signal });
+          };
+          try { profile = await inspect(token); }
+          catch (caught) {
+            if (!token || controller.signal.aborted || String(caught?.rawCode || caught?.code).toUpperCase() !== "SOURCE_SESSION_EXPIRED") throw caught;
+            editSourceRef.current = null;
+            profile = await inspect(null); // Safe: inspection consumes no processing credit.
+          }
+          if (cancelled || controller.signal.aborted) return;
           if (profile.page_number !== currentPage || profile.page_count !== pdfDocument.numPages ||
             !/^[a-f0-9]{64}$/.test(profile.source_checksum_sha256) || !Array.isArray(profile.blocks)) {
             throw Object.assign(new Error("SOURCE_DOCUMENT_CHANGED"), { code: "SOURCE_DOCUMENT_CHANGED" });
+          }
+          if (ref?.file === file && ref.owner === sourceOwnerKey && ref.checksum && ref.checksum !== profile.source_checksum_sha256) {
+            sourceCacheRef.current.clear();
+            editSourceRef.current = null;
+            throw Object.assign(new Error("SOURCE_DOCUMENT_CHANGED"), { code: "SOURCE_DOCUMENT_CHANGED" });
+          }
+          if (/^[A-Za-z0-9_-]{43}$/.test(profile.edit_session_id || "") && Number.isFinite(profile.edit_session_ttl_seconds)) {
+            editSourceRef.current = { file, owner: sourceOwnerKey, id: profile.edit_session_id,
+              checksum: profile.source_checksum_sha256,
+              expires: Date.now() + Math.max(0, profile.edit_session_ttl_seconds - 10) * 1000 };
           }
           sourceCacheRef.current.set(currentPage, profile);
           // Cache only a small number of pages; fonts and backing images can be large.
@@ -3217,7 +3251,7 @@ export default function EditPdfPage() {
     }
     void readSource();
     return () => { cancelled = true; controller.abort(); removeFonts(); };
-  }, [file, pdfDocument, currentPage, sourceRetry, language]);
+  }, [file, pdfDocument, currentPage, sourceRetry, language, sourceOwnerKey]);
 
   useEffect(() => {
     function warnBeforeUnload(event) {
@@ -3335,6 +3369,7 @@ export default function EditPdfPage() {
     if (!canEditRenderedPage() || sourceLoading || !block.editable) return;
     inlineEditSnapshotRef.current = itemsRef.current;
     setActiveSourceId(item?.kind === "source_insert" ? item.id : block.id);
+    setFocusedSourceId(block.id);
     setSelectedId(item?.id || itemsRef.current.find((candidate) => candidate.sourceBlock?.id === block.id && candidate.kind === "source_text")?.id || null);
   }
 
@@ -3342,7 +3377,7 @@ export default function EditPdfPage() {
     if (!canEditRenderedPage() || !sourceProfile || submitControllerRef.current) return;
     const isInserted = insertedItem?.kind === "source_insert";
     const existing = isInserted ? insertedItem : itemsRef.current.find((candidate) => candidate.kind === "source_text" && candidate.sourceBlock?.id === block.id);
-    if (!isInserted && text === block.text) {
+    if (!isInserted && text === block.text && !Object.keys(existing?.sourceFormat || {}).length) {
       if (existing) setItemsWithoutHistory((current) => current.filter((candidate) => candidate.id !== existing.id));
       setSelectedId(null);
       return;
@@ -3352,6 +3387,30 @@ export default function EditPdfPage() {
       rectangle: existing?.rectangle || block.rectangle, sourceBlock:block,
       sourceChecksum:sourceProfile.source_checksum_sha256, text };
     setItemsWithoutHistory((current) => existing ? current.map((candidate) => candidate.id === existing.id ? next : candidate) : [...current,next]);
+    setSelectedId(next.id);
+  }
+
+  function updateSourceFormat(patch) {
+    if (!canEditRenderedPage() || !sourceProfile || sourceProfile.rotation) return;
+    const targetId = selectedItem?.kind === "source_text" && selectedItem.page_number === currentPage ? selectedItem.sourceBlock.id : focusedSourceId;
+    const block = sourceProfile.blocks.find((candidate) => candidate.id === targetId);
+    if (!block?.editable || block.source_kind !== "native" || Math.abs(Number(block.angle) || 0) > 0.1) return;
+    const existing = itemsRef.current.find((candidate) => candidate.kind === "source_text" && candidate.sourceBlock.id === block.id);
+    const format = patch === null ? {} : { ...(existing?.sourceFormat || {}), ...patch };
+    for (const key of ["font_scale", "line_spacing_scale", "width_scale", "height_scale"]) {
+      if (format[key] === 1) delete format[key];
+    }
+    if (format.color_hex?.toLowerCase() === String(block.color).toLowerCase() && (block.spans || []).every((span) => span.color === block.color)) delete format.color_hex;
+    const text = existing?.text ?? block.text;
+    if (!Object.keys(format).length && text === block.text) {
+      if (existing) commitItems((current) => current.filter((candidate) => candidate.id !== existing.id));
+      setSelectedId(null);
+      return;
+    }
+    const next = { ...(existing || {}), id: existing?.id || uid("source"), kind: "source_text",
+      page_number: currentPage, rectangle: block.rectangle, sourceBlock: block,
+      sourceChecksum: sourceProfile.source_checksum_sha256, text, sourceFormat: format };
+    commitItems((current) => existing ? current.map((candidate) => candidate.id === existing.id ? next : candidate) : [...current, next]);
     setSelectedId(next.id);
   }
 
@@ -3556,10 +3615,11 @@ export default function EditPdfPage() {
         // Paint offscreen, then commit only the latest complete page. An old
         // render must never overwrite the visible canvas after page navigation.
         const bufferCanvas = document.createElement("canvas");
+        const outputScale = editPdfCanvasScale(viewport.width, viewport.height, window.devicePixelRatio || 1);
+        bufferCanvas.width = Math.max(1, Math.floor(viewport.width * outputScale));
+        bufferCanvas.height = Math.max(1, Math.floor(viewport.height * outputScale));
         const context = bufferCanvas.getContext("2d", { alpha: false });
-        const outputScale = window.devicePixelRatio || 1;
-        bufferCanvas.width = Math.floor(viewport.width * outputScale);
-        bufferCanvas.height = Math.floor(viewport.height * outputScale);
+        if (!context) throw new Error("PDF canvas is unavailable.");
         const renderTask = page.render({
           canvasContext: context,
           viewport,
@@ -3686,6 +3746,7 @@ export default function EditPdfPage() {
     setError("");
     setSelectedId(null);
     setInlineEditingId(null);
+    setFocusedSourceId(null);
     if (nextTool !== "add_image") pendingImageRef.current = null;
     if (nextTool === "add_image") {
       imageInputRef.current?.click();
@@ -4022,7 +4083,13 @@ export default function EditPdfPage() {
       const operations = await serializeItems(submittedItems, vt);
       if (!operations.length) throw Object.assign(new Error("SOURCE_TEXT_UNCHANGED"), { code:"SOURCE_TEXT_UNCHANGED" });
       const formData = new FormData();
-      formData.append("file", file);
+      const source = editSourceRef.current;
+      const reuseSource = source?.file === file && source.owner === sourceOwnerKey && source.expires > Date.now();
+      if (reuseSource) {
+        formData.append("edit_session_id", source.id);
+      } else {
+        formData.append("file", file);
+      }
       formData.append(
         "operations_json",
         JSON.stringify(
@@ -4055,13 +4122,17 @@ export default function EditPdfPage() {
       );
       if (controller.signal.aborted || editRevisionRef.current !== submittedRevision) return;
       if (
+        (reuseSource && nextResponse?.result?.source_checksum_sha256 !== source.checksum) ||
         nextResponse?.result?.operations_applied !== operations.length ||
         nextResponse?.result?.operation_results?.length !== operations.length ||
         nextResponse.result.operation_results.some((entry, index) =>
           entry.status !== "applied" || entry.targets_changed < 1 ||
           entry.operation_id !== operations[index].operation_id ||
           entry.operation !== operations[index].operation ||
-          entry.page_number !== operations[index].page_number
+          entry.page_number !== operations[index].page_number ||
+          (entry.source_page_number ?? null) !== (operations[index].source_page_number ?? null) ||
+          (operations[index].operation === "edit_source_text" || operations[index].operation === "insert_source_text") &&
+            (!["native", "ocr"].includes(entry.source_kind) || typeof entry.font_substituted !== "boolean")
         )
       ) {
         throw new Error(vt.incompleteResult);
@@ -4070,6 +4141,10 @@ export default function EditPdfPage() {
       setReviewed(false);
       setPreviewOpen(true);
     } catch (caught) {
+      if (String(caught?.rawCode || caught?.code).toUpperCase() === "SOURCE_SESSION_EXPIRED") {
+        // Never silently repeat a quota-bearing final edit request.
+        editSourceRef.current = null;
+      }
       setError(
         caught?.name === "AbortError"
           ? vt.processingCancelled
@@ -4099,12 +4174,13 @@ export default function EditPdfPage() {
     link.href = url; link.download = verifiedFile.name;
     document.body.appendChild(link); link.click(); link.remove();
     window.setTimeout(() => URL.revokeObjectURL(url),60_000);
+    setReviewedFile(verifiedFile);
     setReviewed(true); setPreviewOpen(false);
   }
 
   const selectedSourceBlock = SOURCE_TEXT_KINDS.has(selectedItem?.kind)
     ? selectedItem.sourceBlock
-    : sourceProfile?.blocks.find((block) => block.id === activeSourceId);
+    : sourceProfile?.blocks.find((block) => block.id === focusedSourceId);
 
   function navigateBack() {
     if (busy) return;
@@ -4484,6 +4560,9 @@ export default function EditPdfPage() {
                 <aside className="space-y-4 p-4 lg:max-h-[720px] lg:overflow-y-auto">
                   <fieldset disabled={!pageReady} className="min-w-0 border-0 p-0">
                     {tool === "edit_text" || selectedSourceBlock ? <SourceTextInspector block={selectedSourceBlock} copy={vt}
+                      format={selectedItem?.sourceFormat || {}}
+                      canFormat={Boolean(tool === "edit_text" && selectedSourceBlock?.editable && selectedSourceBlock.source_kind === "native" && !sourceProfile?.rotation && Math.abs(Number(selectedSourceBlock.angle) || 0) <= 0.1 && selectedItem?.kind !== "source_insert")}
+                      onFormat={updateSourceFormat}
                       changed={SOURCE_TEXT_KINDS.has(selectedItem?.kind)} onRestore={deleteSelected} /> : <EditInspector
                       fontOptions={Array.from(new Set([...FONT_OPTIONS.map((option) => option.value), ...(sourceProfile?.font_families || []), ...(sourceProfile?.fonts || []).map((font) => font.name)])).map((value) => ({value, label:FONT_OPTIONS.find((option) => option.value === value)?.label || value}))}
                       item={selectedItem}
@@ -4651,7 +4730,9 @@ export default function EditPdfPage() {
                   <button type="button" onClick={() => setPreviewOpen(true)}
                     className="rounded-xl bg-[var(--app-button-bg)] px-4 py-2 text-sm font-semibold text-[var(--app-button-text)]">{vt.previewTitle}</button>
                 </div>
-                {reviewed ? <ProductionOutputActions
+                {reviewed && reviewedFile ? <ProductionOutputActions
+                  key={result.output_checksum_sha256}
+                  verifiedFile={reviewedFile}
                   result={result}
                   artifactUrl={outputUrl}
                   filename={result.filename || outputFilename}

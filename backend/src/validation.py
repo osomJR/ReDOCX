@@ -1614,8 +1614,13 @@ def validate_edit_pdf_response(response: AnalyzerResponse, request: Optional[Ana
         for outcome, operation in zip(response.result.operation_results, request.payload.operations):
             if (outcome.operation_id != operation.operation_id
                     or outcome.operation != operation.operation
-                    or outcome.page_number != operation.page_number):
+                    or outcome.page_number != operation.page_number
+                    or outcome.source_page_number != getattr(operation, "source_page_number", None)):
                 raise ValueError("Edit PDF operation evidence must match the submitted operations in order.")
+            if operation.operation.value in {"edit_source_text", "insert_source_text"} and (
+                outcome.source_kind is None or outcome.font_substituted is None
+            ):
+                raise ValueError("Direct source text evidence must disclose OCR and font substitution status.")
         if request.payload.generate_preview and response.result.preview is None:
             raise ValueError("EditPdfResult.preview is required when request.generate_preview=True.")
 

@@ -497,10 +497,18 @@ def _ocr_blocks(page: fitz.Page, checksum: str, lines: list[dict]) -> list[Sourc
         protected = any(widget.rect.intersects(rectangle) for widget in page.widgets() or [])
         protected |= any(annotation.rect.intersects(rectangle) for annotation in page.annots() or [])
         protected |= any(fitz.Rect(link["from"]).intersects(rectangle) for link in page.get_links())
+        reason = "SOURCE_PROTECTED_OBJECT" if protected else ("SOURCE_OCR_LOW_CONFIDENCE" if any(word["confidence"] < 65 for word in line["words"]) else "")
+        resolved_styles = []
+        for character in text:
+            try:
+                resolved_styles.append(_character_style(style, character))
+            except SourceTextError as exc:
+                reason = reason or exc.code
+                resolved_styles.append(style)
         result.append(SourceBlock(
-            identifier, text, [_character_style(style, character) for character in text], [],
+            identifier, text, resolved_styles, [],
             rectangle, origin, (1, 0), size * 1.2, 1, ink.width, rectangle.height,
-            not protected, "SOURCE_PROTECTED_OBJECT" if protected else "",
+            not reason, reason,
             rectangle * page.rotation_matrix, origin * page.rotation_matrix,
             degrees(atan2(direction.y, direction.x)), [rectangle], [0.0],
             source_kind="ocr", ocr_confidence=line["confidence"], scan_words=words,
@@ -672,15 +680,40 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
         if not block.editable:
             raise SourceTextError(block.reason, "This paragraph cannot be rewritten while preserving its source objects and font.")
         text = _safe_text(str(getattr(operation, "text", "")))
+        formatting = getattr(operation, "source_format", None)
+        has_format = formatting is not None and (
+            any(float(getattr(formatting, name, 1)) != 1 for name in ("font_scale", "line_spacing_scale", "width_scale", "height_scale"))
+            or getattr(formatting, "color_hex", None) is not None
+        )
+        layout_block = block
+        if has_format and (kind != "edit_source_text" or block.source_kind != "native" or pdf[number].rotation
+                           or abs(block.direction[1]) > 0.001 or block.direction[0] < 0.999 or _complex_text(text)):
+            raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "Custom source formatting is available for horizontal native text only. Preserve the original style for this paragraph.")
         if kind == "edit_source_text":
             key = (number, block.id)
             if key in edited:
                 raise SourceTextError("SOURCE_DOCUMENT_CHANGED", "A source paragraph may only be edited once per request.")
             edited.add(key)
-            if text == block.text:
+            if text == block.text and not has_format:
                 raise SourceTextError("SOURCE_TEXT_UNCHANGED", "This paragraph has no changes.")
             styles = _styled_text(block, text)
             origin, width, height = block.layout_origin or block.origin, block.width, block.max_height
+            if has_format:
+                font_scale = float(formatting.font_scale)
+                line_scale = font_scale * float(formatting.line_spacing_scale)
+                color = getattr(formatting, "color_hex", None)
+                styles = [replace(style, size=style.size * font_scale,
+                                  baseline_shift=style.baseline_shift * font_scale,
+                                  color=int(color[1:], 16) if color else style.color,
+                                  native_color=None if color else style.native_color) for style in styles]
+                if any(not 0.5 <= style.size <= 512 for style in styles):
+                    raise SourceTextError("SOURCE_RESOURCE_LIMIT", "The adjusted font size exceeds the safe editing range.")
+                width = min(width * float(formatting.width_scale), pdf[number].cropbox.width - origin.x)
+                height = min(height * float(formatting.height_scale), pdf[number].cropbox.height - block.rect.y0)
+                if width <= 0 or height <= 0:
+                    raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The adjusted paragraph has no usable space on this page.")
+                layout_block = replace(block, line_step=block.line_step * line_scale,
+                                       line_offsets=[offset * line_scale for offset in block.line_offsets])
         else:
             if not text.strip():
                 raise SourceTextError("SOURCE_TEXT_UNCHANGED", "Enter text on the document before inserting it.")
@@ -696,10 +729,10 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
             styles = [style] * len(text)
         shaped_pdf = None
         if _complex_text(text):
-            shaped_pdf, bounds = _shaped_text(block, text, styles, origin, width, height, pdf[number])
+            shaped_pdf, bounds = _shaped_text(layout_block, text, styles, origin, width, height, pdf[number])
             runs = [PlacedRun(text, styles[0], origin, width)] if text else []
         else:
-            runs, bounds = _layout(block, text, styles, origin, width, height)
+            runs, bounds = _layout(layout_block, text, styles, origin, width, height)
         page_bounds = fitz.Rect(0,0,pdf[number].cropbox.width,pdf[number].cropbox.height)
         if runs and not page_bounds.contains(bounds):
             raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The edited text would leave the source page margins.")
@@ -707,9 +740,20 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
                        for char in other.characters]
         if runs and any(bounds.intersects(fitz.Rect(char[1])) for char in other_chars):
             raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The edited text would overlap existing document content.")
-        for widget in pdf[number].widgets() or []:
-            if bounds.intersects(widget.rect):
-                raise SourceTextError("SOURCE_PROTECTED_OBJECT", "The edited text would overlap a form field.")
+        if runs and any(bounds.intersects(other.rect) for other in pages[number].values()
+                        if other.source_kind == "ocr" and (other is not block or kind == "insert_source_text")):
+            raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The edited text would overlap recognized scanned content.")
+        if runs:
+            for widget in pdf[number].widgets() or []:
+                if bounds.intersects(widget.rect):
+                    raise SourceTextError("SOURCE_PROTECTED_OBJECT", "The edited text would overlap a form field.")
+            for annotation in pdf[number].annots() or []:
+                if bounds.intersects(annotation.rect):
+                    raise SourceTextError("SOURCE_PROTECTED_OBJECT", "The edited text would overlap an annotation.")
+            owned_links = {link.get("xref") for link in block.links} if kind == "edit_source_text" else set()
+            for link in pdf[number].get_links():
+                if link.get("xref") not in owned_links and bounds.intersects(fitz.Rect(link["from"])):
+                    raise SourceTextError("SOURCE_PROTECTED_OBJECT", "The edited text would overlap a link.")
         plans[index] = SourcePlan(operation, block, text, runs, bounds, shaped_pdf=shaped_pdf)
     # Preflight all edits together before mutating any source content.
     for index, plan in plans.items():
@@ -717,11 +761,13 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
             if other_index > index and plan.operation.page_number == other.operation.page_number and plan.runs and other.runs and plan.bounds.intersects(other.bounds):
                 raise SourceTextError("SOURCE_TEXT_OVERFLOW", "Two edited paragraphs would overlap. Shorten one before previewing.")
         for operation in operations:
-            if _value(operation) in SOURCE_OPERATIONS or operation.page_number != plan.operation.page_number:
+            kind = _value(operation)
+            if kind not in {"replace_text", "remove_text", "remove_image", "whiteout", "remove_signature"}:
                 continue
-            if _value(operation) in {"replace_text","remove_text","remove_image","whiteout","remove_signature"}:
-                rectangle = getattr(operation, "source_rectangle", operation.rectangle)
-                page = pdf[int(operation.page_number)-1]
+            source_page = int(operation.source_page_number) if kind == "replace_text" else int(operation.page_number)
+            if source_page == int(plan.operation.page_number):
+                rectangle = operation.source_rectangle if kind == "replace_text" else operation.rectangle
+                page = pdf[source_page - 1]
                 target = fitz.Rect(rectangle.x*page.rect.width,rectangle.y*page.rect.height,
                                    (rectangle.x+rectangle.width)*page.rect.width,(rectangle.y+rectangle.height)*page.rect.height)*page.derotation_matrix
                 if target.intersects(plan.block.rect) or target.intersects(plan.bounds):
@@ -827,7 +873,25 @@ def remove_source_text(page: fitz.Page, plan: SourcePlan, guard: Any) -> int:
     return max(1, plan.removed)
 
 
+def _meaningful_characters(characters):
+    """Ignore extraction-inferred spaces, but never ignore missing letters/marks."""
+    return Counter(ch for char in characters for ch in unicodedata.normalize("NFD", char)
+                   if not ch.isspace() and ch not in {"\u200c", "\u200d"})
+
+
+def _verify_inserted_characters(before, after, expected):
+    # Geometry-keyed counters detect collateral changes to existing glyphs.
+    # Spaces may be inferred by PDF readers from the new adjacent positions.
+    old = Counter({key: count for key, count in before.items() if not key[0].isspace()})
+    new = Counter({key: count for key, count in after.items() if not key[0].isspace()})
+    if old - new or _meaningful_characters(char for char, _ in (new - old).elements()) != _meaningful_characters(expected):
+        raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "The edited text could not be verified without changing nearby characters. The original was preserved.")
+
+
 def insert_source_text(page: fitz.Page, plan: SourcePlan) -> dict[str, Any]:
+    from .edit import _text_glyphs
+    before = _characters(page)
+    before_glyphs = Counter(_text_glyphs(page))
     if plan.shaped_pdf:
         with fitz.open(stream=plan.shaped_pdf, filetype="pdf") as rendered:
             page.show_pdf_page(page.rect, rendered, 0, keep_proportion=False, overlay=True)
@@ -861,6 +925,11 @@ def insert_source_text(page: fitz.Page, plan: SourcePlan) -> dict[str, Any]:
         page.insert_text(run.point, run.text, fontname=font_name, fontsize=run.style.size,
                          color=color, fill_opacity=run.style.opacity,
                          morph=(run.point,matrix), overlay=True)
+    _verify_inserted_characters(before, _characters(page), plan.text)
+    new_glyphs = Counter(_text_glyphs(page)) - before_glyphs
+    if any(glyph_id == 0 and not chr(codepoint).isspace() and unicodedata.category(chr(codepoint)) != "Cf"
+           for _style, glyph_id, codepoint, _origin, _bounds in new_glyphs):
+        raise SourceTextError("SOURCE_FONT_MISSING_GLYPH", "The edited text contains an unavailable glyph. The original was preserved.")
     if plan.text.strip():
         for original_link in plan.block.links:
             link = {key: value for key, value in original_link.items() if key not in {"xref", "id"}}
@@ -921,6 +990,11 @@ def inspect_source_page(source_path: str | Path, page_number: int) -> dict[str, 
         with fitz.open() as background:
             background.insert_pdf(pdf,from_page=page_number-1,to_page=page_number-1)
             backing = background[0]
+            # The source may already contain unapplied redaction annotations.
+            # Never accidentally execute them while building a draft background.
+            for annotation in list(backing.annots() or []):
+                if annotation.type[0] == fitz.PDF_ANNOT_REDACT:
+                    backing.delete_annot(annotation)
             rotation = backing.rotation
             backing.set_rotation(0)
             native_chars = [char for block in blocks if block.source_kind == "native" for char in block.characters]

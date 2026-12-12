@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Annotated, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, PrivateAttr, SecretStr, StringConstraints, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StringConstraints, field_validator, model_validator
 
 from .storage.vault_names import validate_vault_filename
 
@@ -879,8 +879,22 @@ class RemoveSignatureOperation(PdfEditBaseOperation):
     removal_mode: PdfRemovalMode = PdfRemovalMode.whiteout_region
 
 
+class SourceTextFormat(BaseModel):
+    """Explicit, bounded adjustments to a native source paragraph's layout.
+
+    Ratios are relative to original source metrics, never browser pixels.
+    Default / omitted formatting preserves the original typography.
+    """
+    model_config = ConfigDict(extra="forbid")
+    font_scale: float = Field(default=1.0, ge=0.5, le=2.0, allow_inf_nan=False)
+    line_spacing_scale: float = Field(default=1.0, ge=0.8, le=1.5, allow_inf_nan=False)
+    width_scale: float = Field(default=1.0, ge=0.5, le=3.0, allow_inf_nan=False)
+    height_scale: float = Field(default=1.0, ge=0.5, le=3.0, allow_inf_nan=False)
+    color_hex: Optional[HexColor] = None
+
+
 class EditSourceTextOperation(PdfEditBaseOperation):
-    """Direct paragraph editing; output typography is derived from the PDF."""
+    """Direct paragraph editing; preserve source typography unless explicitly adjusted."""
     operation: Literal[PdfEditOperationType.edit_source_text]
     source_block_id: Annotated[str, StringConstraints(pattern=r"^b_[0-9a-f]{32}$")]
     source_checksum_sha256: SHA256Hex
@@ -888,6 +902,7 @@ class EditSourceTextOperation(PdfEditBaseOperation):
     # Empty text explicitly deletes the source paragraph. Whitespace must not
     # be stripped from text typed directly on the document.
     text: Annotated[str, StringConstraints(max_length=100_000)]
+    source_format: Optional[SourceTextFormat] = None
 
 
 class InsertSourceTextOperation(EditSourceTextOperation):
@@ -2432,6 +2447,11 @@ class PdfEditOperationResult(BaseModel):
     operation_id: Optional[PdfEditOperationId] = None
     operation: PdfEditOperationType
     page_number: int = Field(..., ge=1)
+    # The engine already supplies this evidence. Keep it through the response
+    # model so review includes both pages of a moved replacement and warnings.
+    source_page_number: Optional[int] = Field(default=None, ge=1)
+    source_kind: Optional[Literal["native", "ocr"]] = None
+    font_substituted: Optional[bool] = None
     status: Literal["applied"] = "applied"
     verification: NonEmptyStr
     targets_changed: int = Field(..., ge=1)
@@ -2455,6 +2475,9 @@ class EditPdfResult(DocumentFileResult):
             raise ValueError(
                 "A successful edit_pdf result must apply every requested operation."
             )
+        if any(item.page_number > self.page_count or (item.source_page_number or 1) > self.page_count
+               for item in self.operation_results):
+            raise ValueError("Edit PDF evidence references a page outside the output.")
         return self
 
 

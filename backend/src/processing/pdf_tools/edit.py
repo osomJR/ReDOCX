@@ -167,7 +167,12 @@ class PyMuPDFEditBackend:
             if len(ids) != len(set(ids)):
                 raise ValueError("Edit operation IDs must be unique.")
             source_geometry = [_page_geometry(page) for page in pdf]
-            source_snapshots = [_page_snapshot(page) for page in pdf]
+            source_snapshots = [_page_snapshot_digest(page) for page in pdf]
+            touched_pages = {int(getattr(op, "page_number")) - 1 for op in operations}
+            touched_pages.update(int(getattr(op, "source_page_number")) - 1 for op in operations if _operation_value(op) == "replace_text")
+            if any(index < 0 or index >= source_page_count for index in touched_pages):
+                raise ValueError("An editing operation targets a page outside the PDF.")
+            source_renders = {index: _render_digest(pdf[index]) for index in range(source_page_count) if index not in touched_pages}
             # Resolve the original text and font programs once, before any
             # destructive operation. Every changed paragraph is preflighted.
             source_plans = prepare_source_operations(pdf, list(operations), source_checksum_sha256)
@@ -209,12 +214,12 @@ class PyMuPDFEditBackend:
                 evidence[index] = result
             operations_applied = len(evidence)
             operation_results = tuple(evidence[index] for index in range(len(operations)))
-            expected_snapshots = [_page_snapshot(page) for page in pdf]
-            touched_pages = {int(getattr(op, "page_number")) - 1 for op in operations}
-            touched_pages.update(int(getattr(op, "source_page_number")) - 1 for op in operations if _operation_value(op) == "replace_text")
+            expected_snapshots = [_page_snapshot_digest(page) for page in pdf]
             if any(expected_snapshots[index] != source_snapshots[index] for index in range(source_page_count) if index not in touched_pages):
                 raise RuntimeError("Edit verification failed: an operation changed an untouched page.")
-            expected_renders = {index: _render_digest(pdf[index]) for index in touched_pages}
+            # Compare untouched pages to their original rendering after saving;
+            # compare edited pages to the verified in-memory output.
+            expected_renders = {**source_renders, **{index: _render_digest(pdf[index]) for index in touched_pages}}
 
             with TemporaryDirectory(prefix="redocx-edit-") as workdir:
                 output_path = Path(workdir) / output_name
@@ -1104,7 +1109,7 @@ def _verify_edited_pdf(path: Path, *, expected_page_count: int,
                     )
                 if expected_geometry is not None and _page_geometry(page) != expected_geometry[page_number]:
                     raise RuntimeError("Edited PDF verification failed: page boxes or rotation changed.")
-                if expected_snapshots is not None and _page_snapshot(page) != expected_snapshots[page_number]:
+                if expected_snapshots is not None and _page_snapshot_digest(page) != expected_snapshots[page_number]:
                     raise RuntimeError("Edited PDF verification failed: saved content differs from verified edits.")
                 if expected_renders is not None and page_number in expected_renders and _render_digest(page) != expected_renders[page_number]:
                     raise RuntimeError("Edited PDF verification failed: saved appearance differs from verified edits.")
@@ -1771,11 +1776,23 @@ def _page_snapshot(page: fitz.Page) -> dict:
             "annotations": annotations, "links": _stable_value(page.get_links())}
 
 
+def _page_snapshot_digest(page: fitz.Page) -> str:
+    # Keep only a digest per page, not every glyph and drawing in the document.
+    import json
+    snapshot = _stable_value(_page_snapshot(page))
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=True, default=str).encode()).hexdigest()
+
+
 def _render_digest(page: fitz.Page) -> str:
-    # Bound memory for hostile / abnormally large page dimensions.
-    if page.rect.width * page.rect.height > MAX_EDIT_IMAGE_PIXELS:
+    # Fixed rendering policy for both comparisons. Bound dimensions as well as
+    # area; very large engineering pages can still be compared at lower scale.
+    width, height = page.rect.width, page.rect.height
+    if not all(math.isfinite(v) and v > 0 for v in (width, height)):
+        raise ValueError("PDF page has invalid dimensions.")
+    scale = min(1.0, (8_000_000 / width / height) ** 0.5, 8192 / width, 8192 / height)
+    if scale < 0.02:
         raise ValueError("PDF page is too large to verify safely.")
-    pixmap = page.get_pixmap(matrix=fitz.Matrix(1, 1), alpha=True, annots=True)
+    pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True, annots=True)
     return hashlib.sha256(pixmap.samples).hexdigest()
 
 

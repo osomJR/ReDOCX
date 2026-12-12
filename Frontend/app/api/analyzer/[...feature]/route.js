@@ -453,7 +453,10 @@ export async function POST(req, context) {
     );
   }
 
-  const data = normalizeArtifactUrls(await readBackendPayload(backendRes), {
+  const rawData = await readBackendPayload(backendRes);
+  // Edit inspection contains literal PDF content, not downloadable artifacts.
+  // Avoid normalizing strings in spans, font names, or document text.
+  const data = featurePath === "pdf/edit/inspect" ? rawData : normalizeArtifactUrls(rawData, {
     preserveExtractionValues: featurePath === "structured-extraction" || featurePath.startsWith("structured-extraction/"),
     preserveVaultText: featurePath === "vault" || featurePath === "pdf/edit/inspect",
     preserveVaultFilename: featurePath === "vault",

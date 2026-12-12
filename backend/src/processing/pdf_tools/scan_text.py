@@ -14,12 +14,14 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 
 import fitz
 import numpy as np
 from PIL import Image
 
-_CACHE: OrderedDict[tuple, list[dict]] = OrderedDict()
+_CACHE: OrderedDict[tuple, tuple[float, list[dict]]] = OrderedDict()
+_CACHE_TTL_SECONDS = 120
 _LOCK = threading.Lock()
 _SLOTS = threading.BoundedSemaphore(2)
 MAX_PIXELS = 12_000_000
@@ -59,12 +61,16 @@ def recognize_lines(page: fitz.Page, checksum: str, native_rects: list[fitz.Rect
     if not needs_ocr(page):
         return []
     language = _languages()
-    key = (checksum, page.number, language)
+    key = (checksum, page.number, language, tuple(tuple(rect) for rect in native_rects))
     with _LOCK:
+        now = time.monotonic()
+        for old_key, (expires, _) in list(_CACHE.items()):
+            if expires <= now:
+                del _CACHE[old_key]
         cached = _CACHE.get(key)
         if cached is not None:
             _CACHE.move_to_end(key)
-            return cached
+            return cached[1]
     if not _SLOTS.acquire(blocking=False):
         raise ScanTextError("OCR is busy. Please retry shortly.")
     rotation = page.rotation
@@ -101,7 +107,7 @@ def recognize_lines(page: fitz.Page, checksum: str, native_rects: list[fitz.Rect
             groups[group].append({"text": row["text"].strip(), "rect": tuple(rect), "confidence": confidence})
         lines = []
         for words in groups.values():
-            words.sort(key=lambda word: word["rect"][0])
+            # Preserve the OCR engine's within-line reading order, including RTL.
             rectangle = fitz.Rect(words[0]["rect"])
             for word in words[1:]:
                 rectangle |= fitz.Rect(word["rect"])
@@ -110,7 +116,7 @@ def recognize_lines(page: fitz.Page, checksum: str, native_rects: list[fitz.Rect
                           "language": language})
         lines.sort(key=lambda line: (line["rect"][1], line["rect"][0]))
         with _LOCK:
-            _CACHE[key] = lines
+            _CACHE[key] = (time.monotonic() + _CACHE_TTL_SECONDS, lines)
             while len(_CACHE) > 4:
                 _CACHE.popitem(last=False)
         return lines
@@ -165,3 +171,12 @@ def erase_scan_words(page: fitz.Page, rectangles: list[fitz.Rect]) -> None:
                           text=fitz.PDF_REDACT_TEXT_REMOVE)
     for rect, data in patches:
         page.insert_image(rect, stream=data, keep_proportion=False, overlay=True)
+
+
+def prune_expired() -> None:
+    """Release expired OCR text from process memory on the existing retention sweep."""
+    with _LOCK:
+        now = time.monotonic()
+        for key, (expires, _) in list(_CACHE.items()):
+            if expires <= now:
+                del _CACHE[key]

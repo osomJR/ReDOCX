@@ -30,16 +30,19 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
   const font = profile.fonts.find((candidate) => candidate.key === block.font_key);
   const family = sourceFontFamily(font);
   const scale = pageMetrics.width / profile.width;
-  const fontSize = block.font_size * scale;
-  const lineHeight = block.line_height * scale;
+  const format = inserted ? {} : (item?.sourceFormat || {});
+  const fontScale = Number(format.font_scale || 1);
+  const lineScale = fontScale * Number(format.line_spacing_scale || 1);
+  const fontSize = block.font_size * scale * fontScale;
+  const lineHeight = block.line_height * scale * lineScale;
   const horizontalScale = Number(block.horizontal_scale) || 1;
   const modified = inserted || Boolean(item);
   const angle = Number(block.angle) || 0;
   const x = rectangle.x * pageMetrics.width;
   const y = rectangle.y * pageMetrics.height;
   const originalHeight = rectangle.height * pageMetrics.height;
-  const localWidth = inserted ? rectangle.width * pageMetrics.width : block.layout_width * scale;
-  const limitHeight = inserted ? rectangle.height * pageMetrics.height : block.max_height * scale;
+  const localWidth = inserted ? rectangle.width * pageMetrics.width : (format.width_scale ? Math.min(block.layout_width * scale * format.width_scale, pageMetrics.width * (1 - (block.origin?.x ?? rectangle.x))) : block.layout_width * scale);
+  const limitHeight = inserted ? rectangle.height * pageMetrics.height : (format.height_scale ? Math.min(block.max_height * scale * format.height_scale, pageMetrics.height * (1 - rectangle.y)) : block.max_height * scale);
   const height = Math.min(limitHeight, Math.max(originalHeight, draftHeight || 0));
 
   useLayoutEffect(() => {
@@ -62,9 +65,9 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
           const runFont = profile.fonts.find((candidate) => candidate.key === run.font_key);
           span.style.fontFamily = sourceFontFamily(runFont);
           Object.assign(span.style, sourceFontAppearance(runFont));
-          span.style.fontSize = `${run.font_size * scale}px`;
-          span.style.color = run.color;
-          if (run.baseline_shift) { span.style.position = "relative"; span.style.top = `${run.baseline_shift * scale}px`; }
+          span.style.fontSize = `${run.font_size * scale * fontScale}px`;
+          span.style.color = format.color_hex || run.color;
+          if (run.baseline_shift) { span.style.position = "relative"; span.style.top = `${run.baseline_shift * scale * fontScale}px`; }
           return span;
         }));
       } else {
@@ -79,7 +82,7 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
     if (frame && bounds.width && bounds.height) setInkBounds({
       left:bounds.left-frame.left,top:bounds.top-frame.top,right:bounds.right-frame.left,bottom:bounds.bottom-frame.top,
     });
-  }, [value, active, localWidth, fontSize, lineHeight]);
+  }, [value, active, localWidth, fontSize, lineHeight, format.color_hex]);
 
   useLayoutEffect(() => {
     if (!active || !editorRef.current) return;
@@ -135,16 +138,20 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
   return (
     <div data-source-editor="true" className="absolute z-20"
       onPointerDown={(event) => event.stopPropagation()}
-      style={{ left: maskX, top: maskY, width: maskWidth, height:maskHeight, pointerEvents:enabled ? "auto" : "none",
-        backgroundImage: inserted ? undefined : `url("${profile.background}")`,
-        backgroundSize: `${pageMetrics.width}px ${pageMetrics.height}px`,
-        backgroundPosition: `${-maskX}px ${-maskY}px`, backgroundRepeat: "no-repeat" }}>
+      style={{ left: maskX, top: maskY, width: maskWidth, height:maskHeight, pointerEvents:"none" }}>
+      {!inserted && (block.line_rectangles?.length ? block.line_rectangles : [rectangle]).map((line, index) =>
+        <div key={index} aria-hidden="true" style={{ position:"absolute", pointerEvents:"none",
+          left:line.x*pageMetrics.width-maskX, top:line.y*pageMetrics.height-maskY,
+          width:line.width*pageMetrics.width, height:line.height*pageMetrics.height,
+          backgroundImage:`url("${profile.background}")`, backgroundSize:`${pageMetrics.width}px ${pageMetrics.height}px`,
+          backgroundPosition:`${-line.x*pageMetrics.width}px ${-line.y*pageMetrics.height}px`, backgroundRepeat:"no-repeat" }} />)}
       <div ref={editorRef} role="textbox" aria-multiline="true" aria-label={copy.directText}
         contentEditable={active && enabled ? "plaintext-only" : false} suppressContentEditableWarning
         spellCheck={false} data-placeholder={inserted ? copy.insertPlaceholder : undefined}
         className="absolute cursor-text outline-none focus:ring-1 focus:ring-blue-500/60 empty:before:content-[attr(data-placeholder)] empty:before:text-slate-400"
         style={{ left: originX-maskX, top: originY-baseline-maskY, width: localWidth/horizontalScale,
-          minHeight: lineHeight, maxHeight: limitHeight, color: block.color,
+          minHeight: lineHeight, maxHeight: limitHeight, color: format.color_hex || block.color,
+          pointerEvents: enabled ? "auto" : "none",
           fontFamily: family, ...sourceFontAppearance(font), fontSize, lineHeight: `${lineHeight}px`,
           textAlign:block.alignment || "left", textIndent:(block.first_indent || 0)*scale/horizontalScale,
           whiteSpace: "pre-wrap", overflowWrap: "anywhere", padding: 0, margin: 0,
@@ -175,7 +182,13 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
   );
 }
 
-export function SourceTextInspector({ block, copy, onRestore, changed }) {
+export function SourceTextInspector({ block, copy, onRestore, changed, format = {}, canFormat = false, onFormat }) {
+  const ratios = [
+    ["font_scale", copy.fontScale, [0.5, 0.75, 0.85, 0.9, 1, 1.1, 1.25, 1.5, 2]],
+    ["line_spacing_scale", copy.lineScale, [0.8, 0.9, 1, 1.1, 1.25, 1.5]],
+    ["width_scale", copy.boxWidth, [0.5, 0.75, 1, 1.25, 1.5, 2, 3]],
+    ["height_scale", copy.boxHeight, [0.5, 0.75, 1, 1.25, 1.5, 2, 3]],
+  ];
   return <section className="rounded-2xl border app-surface-strong p-4" aria-label={copy.sourceStyle}>
     <p className="text-xs font-semibold uppercase tracking-wider app-text-soft">{copy.sourceStyle}</p>
     <p className="mt-2 text-sm font-medium app-text">{copy.automatic}</p>
@@ -184,6 +197,20 @@ export function SourceTextInspector({ block, copy, onRestore, changed }) {
       <dt className="app-text-muted">{copy.size}</dt><dd className="app-text">{block.font_size.toFixed(2)} pt</dd>
       <dt className="app-text-muted">{copy.spacing}</dt><dd className="app-text">{block.line_height.toFixed(2)} pt</dd>
     </dl> : null}
+    {canFormat ? <div className="mt-4 space-y-3 border-t pt-3">
+      <p className="text-sm font-semibold app-text">{copy.formatting}</p>
+      {ratios.map(([key,label,values]) => <label key={key} className="flex items-center justify-between gap-3 text-xs app-text-muted">
+        <span>{label}</span><select className="rounded-lg border app-surface px-2 py-1.5 app-text" value={format[key] || 1}
+          onChange={(event) => onFormat?.({ [key]: Number(event.target.value) })}>
+          {values.map((ratio) => <option key={ratio} value={ratio}>{key === "font_scale" ? `${(block.font_size * ratio).toFixed(1)} pt` : `${Math.round(ratio*100)}%`}</option>)}
+        </select>
+      </label>)}
+      <label className="flex items-center justify-between gap-3 text-xs app-text-muted">{copy.textColor}
+        <input type="color" value={format.color_hex || block.color} onChange={(event) => onFormat?.({ color_hex:event.target.value })} />
+      </label>
+      <button type="button" disabled={!Object.keys(format).length} onClick={() => onFormat?.(null)} className="rounded-lg border app-surface px-2 py-1.5 text-xs app-text disabled:opacity-40">{copy.originalStyle}</button>
+      <p className="text-xs leading-5 app-text-muted">{copy.formattingHelp}</p>
+    </div> : null}
     <p className="mt-4 text-xs leading-5 app-text-muted">{copy.preserve}</p>
     {changed ? <button type="button" onClick={onRestore} className="mt-4 rounded-xl border app-surface px-3 py-2 text-xs font-semibold app-text">{copy.restored}</button> : null}
   </section>;
