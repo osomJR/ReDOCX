@@ -942,6 +942,37 @@ export default function ProjectsTeamPage() {
     [organizationId],
   );
 
+
+  useEffect(() => {
+    if (!organizationId) return;
+    const refresh = (event) => {
+      if (Number(event.detail?.organizationId) === Number(organizationId)) void loadCallLinks().catch(() => {});
+    };
+    window.addEventListener("redocx:schedule-changed", refresh);
+    return () => window.removeEventListener("redocx:schedule-changed", refresh);
+  }, [organizationId, loadCallLinks]);
+
+  // Keep the displayed join window current even if this dialog stays open across its start time.
+  const [scheduleClock, setScheduleClock] = useState(Date.now);
+  useEffect(() => {
+    if (!callLinkComposerOpen) return;
+    let timer;
+    function updateClock() {
+      window.clearTimeout(timer);
+      const now = Date.now();
+      setScheduleClock(now);
+      const boundaries = callLinks.flatMap(link => [link.join_window_opens_at, link.scheduled_end_at])
+        .map(value => new Date(value).getTime()).filter(time => time > now);
+      if (boundaries.length) timer = window.setTimeout(updateClock, Math.min(86400000, Math.min(...boundaries) - now + 1));
+    }
+    updateClock();
+    window.addEventListener("focus", updateClock);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", updateClock);
+    };
+  }, [callLinkComposerOpen, callLinks]);
+
   function getUnreadCount(conversationId) {
     return unreadByConversationId.get(Number(conversationId)) || 0;
   }
@@ -2545,7 +2576,16 @@ export default function ProjectsTeamPage() {
       routeCallLinkPublicId,
     )
       .then((data) => {
-        if (!data?.call_link) throw new Error(t.unavailableDescription);
+        const link = data?.call_link;
+        if (!link || ["cancelled", "completed"].includes(link.status) ||
+            new Date(link.scheduled_end_at).getTime() <= Date.now()) throw new Error(t.unavailableDescription);
+        if (new Date(link.join_window_opens_at).getTime() > Date.now()) {
+          setCallLinkComposerOpen(true);
+          const opens = new Date(link.join_window_opens_at).toLocaleString(language);
+          setCallLinkNotice({ error: false, message: language === "fr" ?
+            `Vous pourrez rejoindre « ${link.title} » le ${opens}.` : `You can join “${link.title}” from ${opens}.` });
+          return;
+        }
         prepareScheduledCall({
           organizationId: requestedOrganizationId,
           publicId: routeCallLinkPublicId,
@@ -2821,11 +2861,11 @@ export default function ProjectsTeamPage() {
                         String(currentUserId || "");
                     const callLinkEnded =
                       callLink.status === "completed" ||
-                      new Date(callLink.scheduled_end_at).getTime() <= Date.now();
+                      new Date(callLink.scheduled_end_at).getTime() <= scheduleClock;
+                    const tooEarly = new Date(callLink.join_window_opens_at).getTime() > scheduleClock;
                     const canViewRecordings =
                       Boolean(callLink.active_call_session_id) &&
-                      (Boolean(callLink.current_user_participated) ||
-                        canInviteMembers);
+                      Boolean(callLink.current_user_participated);
                     return (
                       <article
                         key={callLink.id}
@@ -2863,7 +2903,8 @@ export default function ProjectsTeamPage() {
                             <button
                               type="button"
                               onClick={() => openScheduledCall(callLink)}
-                              disabled={Boolean(activeCall) || callLinkEnded}
+                              disabled={Boolean(activeCall) || callLinkEnded || tooEarly}
+                              title={tooEarly ? new Date(callLink.join_window_opens_at).toLocaleString(language) : t.joinScheduledCall}
                               className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-xs font-semibold text-[var(--app-button-text)] disabled:opacity-50"
                             >
                               {callLink.media_type === "audio" ? (
@@ -2893,7 +2934,7 @@ export default function ProjectsTeamPage() {
                                 onClick={() => void cancelScheduledCall(callLink)}
                                 disabled={
                                   busy === `cancel-call-link:${callLink.id}` ||
-                                  callLink.status === "active" || callLinkEnded
+                                  callLinkEnded
                                 }
                                 aria-label={t.cancelScheduledCall}
                                 className="rounded-xl border border-red-400/30 p-2 text-red-600 disabled:opacity-40 dark:text-red-300"
@@ -3727,7 +3768,7 @@ export default function ProjectsTeamPage() {
                                 )}
                                 {callHasEnded ? t.callEnded : t.joinCall}
                               </button>
-                              {callHasEnded ? (
+                              {callHasEnded && messageCallState?.current_user_participated ? (
                                 <button
                                   type="button"
                                   onClick={() =>

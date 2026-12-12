@@ -142,7 +142,7 @@ def _normalize_vapid_public_key(value: str) -> str:
     return _encode_vapid_key(encoded)
 
 
-def _derive_vapid_public_key(private_value: str) -> str:
+def load_vapid_private_key(private_value: str) -> ec.EllipticCurvePrivateKey:
     normalized = private_value.strip().replace("\\n", "\n")
     if not normalized:
         raise ValueError("VAPID private key is empty.")
@@ -174,7 +174,11 @@ def _derive_vapid_public_key(private_value: str) -> str:
     if not isinstance(private_key.curve, ec.SECP256R1):
         raise ValueError("VAPID private key must use the P-256 curve.")
 
-    encoded = private_key.public_key().public_bytes(
+    return private_key
+
+
+def _derive_vapid_public_key(private_value: str) -> str:
+    encoded = load_vapid_private_key(private_value).public_key().public_bytes(
         serialization.Encoding.X962,
         serialization.PublicFormat.UncompressedPoint,
     )

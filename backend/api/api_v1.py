@@ -12,6 +12,7 @@ from backend.organizations import router as organizations_router
 from backend.team_communications import (
     router as team_communications_router,
     start_team_realtime_services,
+    start_team_delivery_services,
     stop_team_realtime_services,
 )
 from backend.team_attachment_http import TeamAttachmentRequestSizeLimitMiddleware
@@ -205,6 +206,7 @@ async def lifespan(app: FastAPI):
     start_storage_retention_services()
     staged_cleanup = None
     team_realtime_started = False
+    broker_retry_task = None
     async def team_cleanup_loop():
         while True:
             try:
@@ -223,6 +225,8 @@ async def lifespan(app: FastAPI):
                 logging.getLogger(__name__).warning("E-signature notification worker unavailable: %s", type(exc).__name__)
                 await asyncio.sleep(30)
     esignature_notifications_task=asyncio.create_task(esignature_notifications_loop())
+    from backend.team_push_jobs import run_team_push_worker
+    team_push_task = asyncio.create_task(run_team_push_worker())
     try:
         staged_cleanup = start_cleanup()
         try:
@@ -238,14 +242,27 @@ async def lifespan(app: FastAPI):
                 and "temporarily rate-limited" in str(exc).lower()
             ):
                 raise
-            logging.getLogger(__name__).warning(
-                "Upstash Redis rate-limited team realtime startup; "
-                "API will serve HTTP requests with realtime unavailable. "
-                "Restart the deployment after Upstash recovers: %s",
-                exc,
-            )
+            await start_team_delivery_services()
+            team_realtime_started = True
+            logging.getLogger(__name__).warning("Team realtime temporarily rate-limited; retrying in the background")
+            async def retry_team_broker():
+                delay = 15
+                while True:
+                    await asyncio.sleep(delay)
+                    try:
+                        await start_team_realtime_services()
+                        return
+                    except Exception as retry_error:
+                        logging.getLogger(__name__).warning("Team realtime retry failed (%s)", type(retry_error).__name__)
+                        delay = min(delay * 2, 120)
+            broker_retry_task = asyncio.create_task(retry_team_broker(), name="team-realtime-startup-retry")
         yield
     finally:
+        if broker_retry_task is not None:
+            broker_retry_task.cancel()
+            await asyncio.gather(broker_retry_task, return_exceptions=True)
+        team_push_task.cancel()
+        await asyncio.gather(team_push_task, return_exceptions=True)
         esignature_notifications_task.cancel()
         try:
             await esignature_notifications_task

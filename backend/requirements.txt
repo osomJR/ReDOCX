@@ -7,6 +7,7 @@ psycopg[binary]==3.3.3
 psycopg-pool==3.3.0
 alembic
 redis==5.0.8
+pywebpush==2.2.0
 openai==2.41.0
 requests==2.34.2
 httpx

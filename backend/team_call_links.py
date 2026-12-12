@@ -22,7 +22,11 @@ from backend.team_audit import insert_team_audit_event
 from backend.team_call_lifecycle import (
     CALL_COLUMNS,
     PARTICIPANT_COLUMNS,
+    _apply_room_roster,
     _call_to_public,
+    _read_room_rosters,
+    _reconnect_grace_seconds,
+    _remember_admission,
     _fetch_participants,
     _participant_to_public,
     _select_call,
@@ -372,6 +376,28 @@ def get_organization_call_link(
     return {"success": True, "call_link": link}
 
 
+def _repair_expired_reservations(organization_id, public_id, current_user):
+    with get_db() as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT c.id,c.livekit_room_name,c.lifecycle_version
+            FROM organization_call_links l JOIN call_sessions c ON c.id=l.active_call_session_id
+            JOIN organization_members m ON m.organization_id=l.organization_id
+            WHERE l.organization_id=%s AND l.public_id=%s AND l.status='active'
+              AND m.status='active' AND m.user_id=%s AND c.status='active'
+              AND EXISTS (SELECT 1 FROM call_participants p WHERE p.call_session_id=c.id
+                     AND p.status='connecting' AND p.admission_expires_at <= now()-make_interval(secs => %s))
+        """, (organization_id, public_id, current_user.user_id, _reconnect_grace_seconds()))
+        target = cur.fetchone()
+        if not target:
+            return
+        communications.require_business_or_enterprise_organization(conn, organization_id, current_user)
+    snapshot = _read_room_rosters([target]).get(target[0])
+    if snapshot:
+        with get_db() as conn:
+            call = _select_call(conn, target[0], for_update=True)
+            _apply_room_roster(conn, call, snapshot)
+
+
 @router.post("/organizations/{organization_id}/call-links/{public_id}/join")
 def join_organization_call_link(
     payload: JoinOrganizationCallLinkRequest | None = None,
@@ -380,6 +406,7 @@ def join_organization_call_link(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
     request_payload = payload or JoinOrganizationCallLinkRequest()
+    _repair_expired_reservations(organization_id, public_id, current_user)
     with get_db() as conn:
         access = communications.require_business_or_enterprise_organization(
             conn, organization_id, current_user
@@ -432,13 +459,15 @@ def join_organization_call_link(
                 )
                 call = communications.row_to_call_session(cur.fetchone())
                 cur.execute(
-                    """
+                    f"""
                     UPDATE organization_call_links
                     SET status = 'active', active_call_session_id = %s
                     WHERE id = %s
+                    RETURNING {CALL_LINK_COLUMNS}
                     """,
                     (call["id"], link["id"]),
                 )
+                link = _call_link_to_public(cur.fetchone())
 
         with conn.cursor() as cur:
             cur.execute(
@@ -534,7 +563,7 @@ def join_organization_call_link(
                 cur.execute(
                     f"""
                     UPDATE call_participants
-                    SET status = 'connecting',
+                    SET status = CASE WHEN status = 'joined' THEN 'joined' ELSE 'connecting' END,
                         accepted_at = COALESCE(accepted_at, NOW()),
                         token_issued_at = NOW(),
                         left_at = NULL,
@@ -584,8 +613,12 @@ def join_organization_call_link(
             call_session_id=int(call["id"]),
             organization_id=organization_id,
             media_type=str(call["media_type"]),
-            access_expires_at=access["entitlement"]["access_expires_at"],
+            access_expires_at=min(
+                datetime.now(timezone.utc) + timedelta(minutes=2), link["scheduled_end_at"],
+                access["entitlement"]["access_expires_at"] or link["scheduled_end_at"],
+            ),
         )
+        _remember_admission(conn, call["id"], current_user.user_id, livekit)
 
     return {
         "success": True,
@@ -604,6 +637,7 @@ def cancel_organization_call_link(
     public_id: str = Path(..., min_length=32, max_length=96),
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
+    _repair_expired_reservations(organization_id, public_id, current_user)
     with get_db() as conn:
         access = communications.require_business_or_enterprise_organization(
             conn, organization_id, current_user
@@ -626,8 +660,22 @@ def cancel_organization_call_link(
                     "message": "Only the creator or an organization administrator can cancel this link.",
                 },
             )
+        if link["status"] == "cancelled":
+            return {"success": True, "call_link": link}
         if link.get("active_call_session_id"):
-            call = _select_call(conn, int(link["active_call_session_id"]))
+            call = _select_call(conn, int(link["active_call_session_id"]), for_update=True)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT EXISTS (SELECT 1 FROM call_participants
+                        WHERE call_session_id=%s AND status IN ('joined','connecting'))
+                """, (call["id"],))
+                occupied = cur.fetchone()[0]
+            if not occupied and call["status"] == "active":
+                from backend.team_call_lifecycle import _terminalize_call, _enqueue_media_job
+                call = _terminalize_call(conn, call=call, status="ended", reason="host_ended",
+                                         ended_by_user_id=current_user.user_id)
+                _enqueue_media_job(conn, call=call, delivery_scope="call_room_terminate",
+                                   participant_user_ids=[])
             if call["status"] in {"ringing", "active"}:
                 raise HTTPException(
                     status_code=409,

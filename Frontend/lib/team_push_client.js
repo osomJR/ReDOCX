@@ -18,16 +18,17 @@ export async function enableTeamPushNotifications({
   if (typeof window === "undefined" || !("serviceWorker" in navigator)) {
     throw new Error("Push notifications are not supported in this browser.");
   }
-  if (!("PushManager" in window)) {
+  if (!("PushManager" in window) || !("Notification" in window) || !window.isSecureContext) {
     throw new Error("Push notifications are not supported in this browser.");
   }
 
   const configuredKey = String(vapidPublicKey || "").trim();
-  const publicKeyRequest = configuredKey
-    ? Promise.resolve(configuredKey)
-    : getTeamPushPublicKey().then((data) =>
-        String(data?.public_key || data?.publicKey || "").trim(),
-      );
+  const publicKeyRequest = getTeamPushPublicKey()
+    .then(data => String(data?.public_key || data?.publicKey || "").trim())
+    .catch(error => {
+      if (configuredKey && [404, 405].includes(error?.status)) return configuredKey;
+      throw error;
+    });
   // Invoke the browser permission request synchronously from the click handler.
   // Waiting for the configuration request first would consume the transient
   // user activation required by several browsers.
@@ -47,17 +48,28 @@ export async function enableTeamPushNotifications({
     throw new Error("Web-push is not configured on the server.");
   }
 
-  const registration = await navigator.serviceWorker.register("/team-push-sw.js", {
+  await navigator.serviceWorker.register("/team-push-sw.js", {
     scope: "/",
     updateViaCache: "none",
   });
-  await registration.update().catch(() => {});
-  const existing = await registration.pushManager.getSubscription();
+  const registration = await navigator.serviceWorker.ready;
+  const publicBytes = base64UrlToUint8Array(normalizedKey);
+  let existing = await registration.pushManager.getSubscription();
+  const boundKey = existing?.options?.applicationServerKey;
+  if (boundKey) {
+    const previous = new Uint8Array(boundKey);
+    if (previous.length !== publicBytes.length || previous.some((byte, index) => byte !== publicBytes[index])) {
+      const oldEndpoint = existing.endpoint;
+      if (!(await existing.unsubscribe())) throw new Error("Could not renew this push subscription.");
+      await revokeTeamPushSubscription(oldEndpoint).catch(() => {});
+      existing = null;
+    }
+  }
   const subscription =
     existing ||
     (await registration.pushManager.subscribe({
       userVisibleOnly: true,
-      applicationServerKey: base64UrlToUint8Array(normalizedKey),
+      applicationServerKey: publicBytes,
     }));
 
   const serialized = subscription.toJSON();

@@ -21,7 +21,9 @@ from backend.database import get_db
 from backend.subscriptions import organization_has_paid_access
 from backend.team_audit import insert_team_audit_event
 from backend.team_call_lifecycle import (
+    _apply_room_roster,
     _call_to_public,
+    _read_room_rosters,
     _enqueue_realtime_event,
     _fetch_participants,
     _participant_to_public,
@@ -386,6 +388,8 @@ async def start_recording_egress(recording_id: int) -> None:
         if not egress_id:
             raise RuntimeError("LiveKit did not return an egress identifier.")
 
+        provider_active = response.status == livekit_api.EgressStatus.EGRESS_ACTIVE
+
         def _mark_recording() -> tuple[
             dict[str, Any], dict[str, Any], list[dict[str, Any]], bool
         ]:
@@ -400,21 +404,21 @@ async def start_recording_egress(recording_id: int) -> None:
                         """
                         UPDATE call_recordings
                         SET status = CASE
-                                WHEN status = 'starting' AND %s THEN 'recording'
+                                WHEN status = 'starting' AND %s THEN CASE WHEN %s THEN 'recording' ELSE 'starting' END
                                 ELSE 'stopping'
                             END,
                             egress_id = %s,
-                            started_at = COALESCE(started_at, NOW())
+                            started_at = CASE WHEN %s THEN COALESCE(started_at, NOW()) ELSE started_at END
                         WHERE id = %s AND status IN ('starting', 'stopping')
                         RETURNING status
                         """,
-                        (allowed, egress_id, recording_id),
+                        (allowed, provider_active, egress_id, provider_active, recording_id),
                     )
                     state_row = cur.fetchone()
                 current = _load_recording(conn, recording_id)
                 should_stop = state_row is None or str(state_row[0]) == "stopping"
                 events: list[dict[str, Any]] = []
-                if not should_stop:
+                if not should_stop and current['status'] == 'recording':
                     recipients = [
                         str(item["user_id"])
                         for item in _fetch_participants(conn, int(current_call["id"]))
@@ -565,6 +569,74 @@ async def stop_recording_egress(recording_id: int, reason: str = "user_stopped")
             )
 
 
+def _recording_caller(conn, call_session_id, current_user):
+    call = _select_call(conn, call_session_id)
+    communications.require_business_or_enterprise_organization(conn, call["organization_id"], current_user)
+    if call.get("conversation_id") is not None:
+        communications.require_active_conversation_member(conn, call["conversation_id"], current_user.user_id)
+    participant = _select_participant(conn, call_session_id, current_user.user_id)
+    if not participant or participant["status"] not in {"joined", "connecting"}:
+        raise HTTPException(403, detail="Current call participation is required.")
+    return call, participant
+
+
+def _repair_recording_membership(call_session_id, current_user):
+    with get_db() as conn:
+        call, _ = _recording_caller(conn, call_session_id, current_user)
+        if call["status"] not in {"ringing", "active"}:
+            return
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT EXISTS (SELECT 1 FROM call_participants
+                               WHERE call_session_id = %s AND status = 'connecting')
+            """, (call_session_id,))
+            if not cur.fetchone()[0]:
+                return
+        target = (call_session_id, call["livekit_room_name"], call["lifecycle_version"])
+    snapshot = _read_room_rosters([target]).get(call_session_id)
+    if snapshot:
+        with get_db() as conn:
+            call = _select_call(conn, call_session_id, for_update=True)
+            _apply_room_roster(conn, call, snapshot)
+
+
+@router.get("/calls/{call_session_id}/recording-state")
+def get_call_recording_state(
+    call_session_id: int = Path(..., ge=1),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    _repair_recording_membership(call_session_id, current_user)
+    with get_db() as conn:
+        call, participant = _recording_caller(conn, call_session_id, current_user)
+        # An atomic snapshot keeps eligibility and consent aligned with the same recording.
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT {RECORDING_COLUMNS},
+                       EXISTS (SELECT 1 FROM call_recording_consents c
+                               WHERE c.recording_id = r.id AND c.user_id = %s AND c.revoked_at IS NULL)
+                FROM call_recordings r WHERE call_session_id = %s
+                  AND status IN ('requested', 'starting', 'recording', 'stopping')
+                ORDER BY id DESC LIMIT 1
+            """, (current_user.user_id, call_session_id))
+            row = cur.fetchone()
+        enabled, _ = _recording_policy(conn, call["organization_id"])
+        try:
+            _s3_config()
+            storage_ready = True
+        except RuntimeError:
+            storage_ready = False
+        joined = participant["status"] == "joined"
+        count = len(_joined_user_ids(conn, call_session_id))
+        recording = _recording_to_public(row[:-1]) if row and joined else None
+        return {
+            "self_joined": joined, "joined_count": count, "policy_enabled": enabled,
+            "storage_ready": storage_ready,
+            "can_request": storage_ready and enabled and joined and call["status"] == "active" and count >= 2 and not row,
+            "recording": recording,
+            "consent_required": bool(recording and recording["status"] == "requested" and not row[-1]),
+        }
+
+
 @router.post("/calls/{call_session_id}/recordings", status_code=202)
 def request_call_recording(
     background_tasks: BackgroundTasks,
@@ -573,6 +645,12 @@ def request_call_recording(
 ):
     queued: list[dict[str, Any]] = []
     try:
+        _repair_recording_membership(call_session_id, current_user)
+        try:
+            _s3_config()
+        except RuntimeError as exc:
+            raise HTTPException(503, detail={"error": "recording_storage_unavailable",
+                "message": "Recording storage has not been configured."}) from exc
         with get_db() as conn:
             call = _select_call(conn, call_session_id, for_update=True)
             communications.require_business_or_enterprise_organization(
@@ -1085,7 +1163,11 @@ async def handle_livekit_egress_event(event: Any) -> dict[str, Any] | None:
         return {"ignored": True, "reason": "missing_event_id"}
     event_at = _provider_event_datetime(getattr(event, "created_at", 0))
 
-    status_text = str(getattr(info, "status", "") or "").lower()
+    from livekit import api
+    # Early events are replayed from a TEXT column; the SDK normally supplies an enum integer.
+    provider_status = getattr(info, "status", None)
+    status_text = str(provider_status).lower()
+    complete_status = status_text in {str(api.EgressStatus.EGRESS_COMPLETE), "egress_complete"}
     error_text = str(getattr(info, "error", "") or "").strip()
     file_results = list(getattr(info, "file_results", None) or [])
     file_size = None
@@ -1171,14 +1253,15 @@ async def handle_livekit_egress_event(event: Any) -> dict[str, Any] | None:
             revoked=recording_before.get("failure_reason")=="participant_revoked_consent"
             if revoked and event_type=="egress_ended":error_for_state="participant_revoked_consent"
             else:error_for_state=error_text
-            completed = event_type == "egress_ended" and not error_for_state and "failed" not in status_text
-            next_status = (
-                "completed"
-                if completed
-                else "failed"
-                if event_type == "egress_ended" and (error_for_state or "failed" in status_text)
-                else "recording"
-            )
+            completed = event_type == "egress_ended" and not error_for_state and complete_status
+            if event_type == "egress_ended" and not completed and not error_for_state:
+                error_for_state = "provider_egress_incomplete"
+            if event_type == "egress_ended":
+                next_status = "completed" if completed else "failed"
+            elif status_text in {str(api.EgressStatus.EGRESS_ACTIVE), "egress_active"}:
+                next_status = "recording"
+            else:
+                next_status = recording_before["status"]
             if (
                 event_type != "egress_ended"
                 and recording_before["status"] == "stopping"
@@ -1247,7 +1330,7 @@ async def handle_livekit_egress_event(event: Any) -> dict[str, Any] | None:
                 else None
                 if next_status == "stopping"
                 else "call.recording.started"
-                if recording_before["status"] == "starting"
+                if next_status == "recording" and recording_before["status"] == "starting"
                 else None
             )
             queued = (

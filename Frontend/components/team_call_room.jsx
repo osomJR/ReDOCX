@@ -90,6 +90,12 @@ const COPY = {
     echoProtection: "Close-range audio protection",
     echoProtectionBody:
       "If another caller is nearby, use headphones or mute one nearby device to prevent acoustic echo.",
+    startingRecording: "Starting recording",
+    stoppingRecording: "Stopping recording",
+    confirmingMembership: "Confirming your call connection",
+    waitForSecondMember: "Recording needs two connected members",
+    recordingDisabled: "Recording is disabled by your organization",
+    recordingStorageUnavailable: "Recording storage is unavailable",
     recordingConsent: "Recording consent",
     recordingConsentBody:
       "If this call is already being recorded, I explicitly consent to my audio being included. I can revoke consent and leave at any time.",
@@ -144,6 +150,12 @@ const COPY = {
     echoProtection: "Protection audio à courte distance",
     echoProtectionBody:
       "Si un autre participant est proche, utilisez un casque ou coupez le son d’un appareil voisin pour éviter l’écho acoustique.",
+    startingRecording: "Démarrage de l’enregistrement",
+    stoppingRecording: "Arrêt de l’enregistrement",
+    confirmingMembership: "Confirmation de votre connexion à l’appel",
+    waitForSecondMember: "Deux membres connectés sont requis pour enregistrer",
+    recordingDisabled: "Votre organisation a désactivé l’enregistrement",
+    recordingStorageUnavailable: "Le stockage des enregistrements est indisponible",
     recordingConsent: "Consentement à l’enregistrement",
     recordingConsentBody:
       "Si cet appel est déjà enregistré, je consens explicitement à l’inclusion de mon audio. Je peux retirer mon consentement et quitter à tout moment.",
@@ -558,6 +570,8 @@ export default function TeamCallRoom({
   minimized = false,
   isHost = false,
   canEndForEveryone = isHost,
+  callSessionId,
+  onSyncRecordingState,
   recording = null,
   recordingConsentRequest = null,
   onPrepareConnection,
@@ -578,6 +592,7 @@ export default function TeamCallRoom({
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [recordingConsent, setRecordingConsent] = useState(false);
   const [recordingBusy, setRecordingBusy] = useState(false);
+  const [recordingState, setRecordingState] = useState(null);
   const [connectionState, setConnectionState] = useState("prejoin");
   const [connectionError, setConnectionError] = useState("");
   const [connectionGeneration, setConnectionGeneration] = useState(0);
@@ -819,6 +834,41 @@ export default function TeamCallRoom({
     await onCancelPrejoin?.();
   }, [onCancelPrejoin]);
 
+  useEffect(() => {
+    if (connectionState !== "connected" || !callSessionId || !onSyncRecordingState) {
+      setRecordingState(null);
+      return;
+    }
+    const controller = new AbortController();
+    let timer;
+    let pending = false;
+    async function refresh() {
+      if (controller.signal.aborted || pending) return;
+      pending = true;
+      window.clearTimeout(timer);
+      let delay = 4000;
+      try {
+        const state = await onSyncRecordingState(callSessionId, controller.signal);
+        if (state && !controller.signal.aborted) {
+          setRecordingState(state);
+          if (state.self_joined && state.joined_count >= 2) delay = 10000;
+        }
+      } catch {
+        if (!controller.signal.aborted) setRecordingState(null);
+      } finally {
+        pending = false;
+        if (!controller.signal.aborted) timer = window.setTimeout(refresh, delay);
+      }
+    }
+    void refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [callSessionId, connectionState, onSyncRecordingState]);
+
   const recordingStatus = String(recording?.status || "");
   const recordingIsOpen = [
     "requested",
@@ -829,6 +879,14 @@ export default function TeamCallRoom({
   const recordingIsLive = ["starting", "recording", "stopping"].includes(
     recordingStatus,
   );
+
+  const recordingIndicator = recordingStatus === "starting" ? t.startingRecording :
+    recordingStatus === "stopping" ? t.stoppingRecording : t.recording;
+  let recordingHint = t.record;
+  if (!recordingState?.self_joined) recordingHint = t.confirmingMembership;
+  else if (!recordingState.policy_enabled) recordingHint = t.recordingDisabled;
+  else if (!recordingState.storage_ready) recordingHint = t.recordingStorageUnavailable;
+  else if (recordingState.joined_count < 2) recordingHint = t.waitForSecondMember;
 
   const handleRecordingAction = useCallback(async () => {
     if (recordingBusy) return;
@@ -1039,7 +1097,7 @@ export default function TeamCallRoom({
           {recordingIsLive ? (
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-red-300">
               <Circle className="h-3 w-3 fill-current" />
-              {t.recording}
+              {recordingIndicator}
             </span>
           ) : null}
           <button type="button" onClick={onRestore} aria-label={t.restore} className="rounded-xl border border-white/15 p-2.5 hover:bg-white/10">
@@ -1060,8 +1118,9 @@ export default function TeamCallRoom({
           <button
             type="button"
             onClick={() => void handleRecordingAction()}
-            disabled={connectionState !== "connected" || recordingBusy}
-            aria-label={recordingIsOpen ? t.stopRecording : t.record}
+            disabled={connectionState !== "connected" || recordingBusy || (!recordingIsOpen && !recordingState?.can_request)}
+            title={recordingIsOpen ? t.stopRecording : recordingHint}
+            aria-label={recordingIsOpen ? t.stopRecording : recordingHint}
             className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition disabled:opacity-50 ${
               recordingIsOpen
                 ? "border-red-400/40 bg-red-500/10 text-red-100 hover:bg-red-500/20"
@@ -1078,7 +1137,7 @@ export default function TeamCallRoom({
                 ? t.waitingForConsent
                 : recordingIsLive
                   ? t.stopRecording
-                  : t.record}
+                  : recordingHint}
             </span>
           </button>
           {canEndForEveryone ? (

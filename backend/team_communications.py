@@ -1385,6 +1385,7 @@ def add_call_state_to_message(conn, message: dict[str, Any]) -> dict[str, Any]:
 def add_call_states_to_messages(
     conn,
     messages: list[dict[str, Any]],
+    user_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Batch-enrich call-event messages without one call query per message."""
 
@@ -1410,11 +1411,15 @@ def add_call_states_to_messages(
 
     with conn.cursor() as cur:
         cur.execute(
-            f"SELECT {CALL_COLUMNS} FROM call_sessions WHERE id = ANY(%s)",
-            (sorted(call_ids),),
+            f"""SELECT {CALL_COLUMNS}, EXISTS (
+                    SELECT 1 FROM call_participants p WHERE p.call_session_id=call_sessions.id
+                    AND p.user_id=%s AND (p.joined_at IS NOT NULL OR p.provider_joined_at IS NOT NULL)
+                ) FROM call_sessions WHERE id = ANY(%s)""",
+            (user_id, sorted(call_ids)),
         )
         calls = {
-            int(row[0]): _call_to_public(row_to_call_session(row))
+            int(row[0]): {**_call_to_public(row_to_call_session(row[:-1])),
+                          "current_user_participated": bool(row[-1])}
             for row in cur.fetchall()
         }
 
@@ -3030,13 +3035,16 @@ async def team_realtime_outbox_worker() -> None:
 
 
 async def start_team_realtime_services() -> None:
-    global _TEAM_REALTIME_OUTBOX_TASK
-
-    if _TEAM_REALTIME_OUTBOX_TASK is not None:
-        return
-
     await anyio.to_thread.run_sync(validate_team_realtime_schema_sync)
     await TEAM_REALTIME_BROKER.start()
+    await start_team_delivery_services()
+
+
+async def start_team_delivery_services() -> None:
+    """Room cleanup, recording and durable media jobs can run during a broker interruption."""
+    global _TEAM_REALTIME_OUTBOX_TASK
+    if _TEAM_REALTIME_OUTBOX_TASK is not None:
+        return
 
     from backend.team_call_lifecycle import start_call_lifecycle_services
     from backend.team_call_recording import start_call_recording_services
@@ -4853,7 +4861,7 @@ def list_messages(
 
             messages = [row_to_message(row) for row in rows]
             messages = add_attachments_to_messages(conn, messages)
-            messages = add_call_states_to_messages(conn, messages)
+            messages = add_call_states_to_messages(conn, messages, current_user.user_id)
 
         if order == "DESC":
             messages.reverse()
@@ -4931,7 +4939,7 @@ def replay_organization_messages(
 
             messages = [row_to_message(row[:11]) for row in rows]
             messages = add_attachments_to_messages(conn, messages)
-            messages = add_call_states_to_messages(conn, messages)
+            messages = add_call_states_to_messages(conn, messages, current_user.user_id)
             message_by_id = {int(message["id"]): message for message in messages}
             events = []
             for row in rows:

@@ -34,6 +34,8 @@ import {
   getOrganizationRealtimeWebSocketAuthToken,
   getOrganizationRealtimeWebSocketUrl,
   joinOrganizationCallLink,
+  getTeamCallNotifications,
+  getCallRecordingState,
   replayOrganizationMissedCalls,
   replayOrganizationMessages,
   requestCallRecording,
@@ -164,6 +166,7 @@ const copy = {
     groupCallBody: "A group video call has started.",
     directAudioCallBody: "A direct audio call has started.",
     groupAudioCallBody: "A group audio call has started.",
+    recordingFailed: "Recording failed. Check the recording service and storage settings.",
     missedCallTitle: "Missed call",
     missedCallBody: "You missed an organization call.",
     attachmentBody: "Sent an attachment.",
@@ -193,6 +196,7 @@ const copy = {
     groupCallBody: "Un appel vidéo de groupe a commencé.",
     directAudioCallBody: "Un appel audio direct a commencé.",
     groupAudioCallBody: "Un appel audio de groupe a commencé.",
+    recordingFailed: "L’enregistrement a échoué. Vérifiez le service d’enregistrement et le stockage.",
     missedCallTitle: "Appel manqué",
     missedCallBody: "Vous avez manqué un appel de l’organisation.",
     attachmentBody: "A envoyé une pièce jointe.",
@@ -466,7 +470,9 @@ export default function TeamRealtimeProvider({ children }) {
 
   const [notifications,setNotifications]=useState([]);
   const activeNotification=notifications[0]||null;
-  function enqueueNotification(item){setNotifications(current=>current.some(n=>n.id===item.id)?current:[...current,item]);}
+  const enqueueNotification = useCallback(item => {
+    setNotifications(current => current.some(n => n.id === item.id) ? current : [...current, item]);
+  }, []);
   function setActiveNotification(value){setNotifications(current=>typeof value==="function"?(current.length?[value(current[0]),...current.slice(1)].filter(Boolean):current):value?[value]:[]);}
   function dismissNotification(){setNotifications(current=>current.slice(1));}
   const [incomingCall, setIncomingCall] = useState(null);
@@ -496,6 +502,8 @@ export default function TeamRealtimeProvider({ children }) {
   const outboxFlushPromiseRef = useRef(null);
   const replayRunningRef = useRef(false);
   const replayScopeRef = useRef("");
+  const invitationVersionRef = useRef(0);
+  const recordingVersionRef = useRef(0);
   const pendingCallTelemetryRef = useRef([]);
 
   const organizationId = entitlement?.organization_id || null;
@@ -644,6 +652,75 @@ export default function TeamRealtimeProvider({ children }) {
       if (!result?.has_more) break;
     }
   }, [organizationId, t, user?.id]);
+
+  useEffect(() => {
+    if (!canConnectRealtime) return;
+    const controller = new AbortController();
+    const storageKey = `redocx:call-notices:${user.id}:${organizationId}`;
+    let seen = new Set();
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey) || "[]");
+      if (Array.isArray(saved)) seen = new Set(saved.slice(-300));
+    } catch {}
+    let running = false;
+    const reload = async () => {
+      if (running || document.visibilityState !== "visible" || controller.signal.aborted) return;
+      running = true;
+      const version = invitationVersionRef.current;
+      try {
+        const result = await getTeamCallNotifications(organizationId, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (version === invitationVersionRef.current) {
+          const invites = (result.invitations || []).filter(item =>
+            new Date(item.call.ringing_expires_at).getTime() > Date.now());
+          setIncomingCall(current => {
+            if (activeCallRef.current) return null;
+            if (current && invites.some(item => item.id === current.id)) return current;
+            return invites[0] || null;
+          });
+        }
+        const notices = result.notices || [];
+        const eligible = new Set(notices.map(item => String(item.id)));
+        setNotifications(current => current.filter(n => n.kind !== "schedule" || eligible.has(n.noticeId)));
+        for (const notice of notices.slice().reverse()) {
+          const id = String(notice.id);
+          if (seen.has(id)) continue;
+          const headings = language === "fr"
+            ? { "call_link.created": "Appel d’équipe planifié", "call_link.reminder": "Vous pouvez rejoindre l’appel", "call_link.cancelled": "Appel d’équipe annulé" }
+            : { "call_link.created": "Team call scheduled", "call_link.reminder": "Team call is open", "call_link.cancelled": "Team call cancelled" };
+          if (!headings[notice.type]) continue;
+          seen.add(id);
+          enqueueNotification({
+            id: `schedule:${id}`, kind: "schedule", noticeId: id, title: headings[notice.type],
+            senderName: notice.title, body: new Date(notice.scheduled_start_at).toLocaleString(language),
+            targetUrl: notice.type === "call_link.cancelled" ? "/team" :
+              `/team?organizationId=${organizationId}&callLink=${encodeURIComponent(notice.public_id)}`,
+          });
+          window.dispatchEvent(new CustomEvent("redocx:schedule-changed", {detail: {organizationId}}));
+        }
+        seen = new Set([...seen].slice(-300));
+        try { localStorage.setItem(storageKey, JSON.stringify([...seen])); } catch {}
+      } catch {
+        // The next focus, socket reconnect or interval recovers the current invitations.
+      } finally {
+        running = false;
+      }
+    };
+    void reload();
+    const interval = window.setInterval(reload, 10000);
+    window.addEventListener("focus", reload);
+    window.addEventListener("redocx:refresh-call-notices", reload);
+    document.addEventListener("visibilitychange", reload);
+    return () => {
+      controller.abort();
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", reload);
+      window.removeEventListener("focus", reload);
+      window.removeEventListener("redocx:refresh-call-notices", reload);
+      setIncomingCall(null);
+      setNotifications(current => current.filter(n => n.kind !== "schedule"));
+    };
+  }, [canConnectRealtime, enqueueNotification, language, organizationId, user?.id]);
 
   useEffect(()=>{
     clearOtherRealtimeOutboxes(user?.id);
@@ -1037,6 +1114,7 @@ export default function TeamRealtimeProvider({ children }) {
             setConnectionState("open");
             void replayMissedMessages().catch(() => {});
             void replayMissedCalls().catch(() => {});
+            window.dispatchEvent(new Event("redocx:refresh-call-notices"));
             void flushDurableOutbox();
             return;
           }
@@ -1096,10 +1174,12 @@ export default function TeamRealtimeProvider({ children }) {
 
           dispatchTeamRealtimeEvent(event);
           reconcileMessageNotification(event, setActiveNotification);
+          if (String(event.type).startsWith("call.")) invitationVersionRef.current += 1;
 
           if (
             event.type === "call.started" &&
-            event.call?.id &&
+            event.call?.id && !activeCallRef.current &&
+            new Date(event.call.ringing_expires_at).getTime() > Date.now() &&
             String(getEventSenderId(event) || "") !== String(user.id)
           ) {
             const createdAt = new Date(event.call.created_at || 0).getTime();
@@ -1140,11 +1220,15 @@ export default function TeamRealtimeProvider({ children }) {
           }
 
           if (String(event.type || "").startsWith("call.recording.")) {
+            recordingVersionRef.current += 1;
             const current = activeCallRef.current;
             if (
               current?.call?.id &&
               String(current.call.id) === String(event.call?.id || "")
             ) {
+              if (event.type === "call.recording.failed") {
+                setCallError(t.recordingFailed);
+              }
               const terminalRecordingEvent = [
                 "call.recording.started",
                 "call.recording.completed",
@@ -1542,9 +1626,11 @@ export default function TeamRealtimeProvider({ children }) {
       const current = activeCallRef.current;
       const callId = current?.call?.id;
       if (!callId) throw new Error("Call recovery requires a call ID.");
-      const response = await joinCall(callId, {
-        recordingConsent: Boolean(current.joinPreferences?.recordingConsent),
-      });
+      const options = { recordingConsent: Boolean(current.joinPreferences?.recordingConsent) };
+      const response = current.intent?.originalKind === "scheduled-link"
+        ? await joinOrganizationCallLink(current.intent.organizationId, current.intent.publicId, options)
+        : await joinCall(callId, options);
+      if (activeCallRef.current?.call?.id !== callId) throw new Error("This call has ended.");
       const recovered = {
         ...current,
         ...response,
@@ -1649,14 +1735,32 @@ export default function TeamRealtimeProvider({ children }) {
     return request;
   }, []);
 
+  const syncRecordingState = useCallback(async (callId, signal) => {
+    const version = recordingVersionRef.current;
+    const state = await getCallRecordingState(callId, { signal });
+    const current = activeCallRef.current;
+    if (signal.aborted || current?.call?.id !== callId || recordingVersionRef.current !== version) return null;
+    const recording = state.recording || null;
+    const prompt = state.consent_required ? recording : null;
+    if (current.recording?.id !== recording?.id || current.recording?.status !== recording?.status ||
+        current.recordingConsentRequest?.id !== prompt?.id) {
+      const next = { ...current, recording, recordingConsentRequest: prompt };
+      activeCallRef.current = next;
+      setActiveCall(next);
+    }
+    return state;
+  }, []);
+
   const requestActiveCallRecording = useCallback(async () => {
     const current = activeCallRef.current;
     const callId = current?.call?.id;
     if (!callId) throw new Error("Connect to the call before recording.");
     const result = await requestCallRecording(callId);
+    recordingVersionRef.current += 1;
+    if (activeCallRef.current?.call?.id !== callId) return result;
     const next = {
-      ...current,
-      recording: result?.recording || current.recording || null,
+      ...activeCallRef.current,
+      recording: result?.recording || activeCallRef.current.recording || null,
     };
     activeCallRef.current = next;
     setActiveCall(next);
@@ -1676,7 +1780,9 @@ export default function TeamRealtimeProvider({ children }) {
       recordingId,
       Boolean(consent),
     );
-    const next = { ...current, recordingConsentRequest: null };
+    recordingVersionRef.current += 1;
+    if (activeCallRef.current?.call?.id !== callId) return result;
+    const next = { ...activeCallRef.current, recording: result?.recording || activeCallRef.current.recording, recordingConsentRequest: null };
     activeCallRef.current = next;
     setActiveCall(next);
     return result;
@@ -1754,7 +1860,7 @@ export default function TeamRealtimeProvider({ children }) {
   const senderLabel = activeNotification?.senderName || t.fallbackSender;
   const conversationLabel =
     activeNotification?.conversationName || t.fallbackGroup;
-  const actionLabel = isTeamNotification
+  const actionLabel = isTeamNotification || activeNotification?.kind === "schedule"
     ? t.viewTeam
     : isCallNotification
       ? t.openCall
@@ -1797,6 +1903,7 @@ export default function TeamRealtimeProvider({ children }) {
               String(user?.id || "") ||
               ["owner", "admin"].includes(entitlement?.organization_role))
           }
+          callSessionId={activeCall.call?.id}
           recording={activeCall.recording || null}
           recordingConsentRequest={
             activeCall.recordingConsentRequest || null
@@ -1809,6 +1916,7 @@ export default function TeamRealtimeProvider({ children }) {
           onRestore={restoreCall}
           onEnd={endActiveCall}
           onLeave={leaveActiveCall}
+          onSyncRecordingState={syncRecordingState}
           onRequestRecording={requestActiveCallRecording}
           onRecordingConsent={respondToActiveCallRecording}
           onStopRecording={stopActiveCallRecording}
@@ -1899,7 +2007,7 @@ export default function TeamRealtimeProvider({ children }) {
                 {notificationTitle}
               </p>
               <h2 className="mt-1 truncate text-base font-semibold app-text">
-                {isTeamNotification
+                {isTeamNotification || activeNotification.kind === "schedule"
                   ? senderLabel
                   : isGroupMessage
                     ? `${t.groupLabel}: ${conversationLabel}`

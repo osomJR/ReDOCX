@@ -1009,6 +1009,16 @@ export async function cancelOrganizationCallLink(
   );
 }
 
+export function getTeamCallNotifications(organizationId, options = {}) {
+  const id = encodeRequiredPathId(organizationId, "organizationId");
+  return requestJson(`/api/organizations/${id}/calls/notifications`, { signal: options.signal });
+}
+
+export function getCallRecordingState(callSessionId, options = {}) {
+  const id = encodeRequiredPathId(callSessionId, "callSessionId");
+  return requestJson(`/api/calls/${id}/recording-state`, { signal: options.signal });
+}
+
 export async function requestCallRecording(callSessionId, options = {}) {
   const encodedCallSessionId = encodeRequiredPathId(
     callSessionId,

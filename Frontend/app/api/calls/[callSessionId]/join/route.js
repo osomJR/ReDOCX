@@ -114,5 +114,6 @@ export async function POST(req, context) {
   return proxyJsonToBackend({
     backendPath: `/api/v1/calls/${encodeURIComponent(callSessionId)}/join`,
     method: "POST",
+    body: await readJsonBody(req),
   });
 }

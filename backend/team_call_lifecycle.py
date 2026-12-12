@@ -2,8 +2,8 @@ from __future__ import annotations
 
 """Authoritative LiveKit call lifecycle for ReDOCX team communications.
 
-HTTP actions express user intent. Signed LiveKit webhooks are authoritative for
-actual media connection and disconnection. Every user-visible state change is
+HTTP actions express user intent. Signed LiveKit webhooks and the authenticated
+room roster establish actual media membership. Every user-visible state change is
 written to PostgreSQL with its realtime outbox row in the same transaction.
 """
 
@@ -731,9 +731,9 @@ def _terminalize_call(
                         ELSE 'completed'
                     END,
                     active_call_session_id = %s
-                WHERE id = %s
+                WHERE id = %s AND active_call_session_id = %s
                 """,
-                (terminal["id"], terminal["call_link_id"]),
+                (terminal["id"], terminal["call_link_id"], terminal["id"]),
             )
     return terminal
 
@@ -949,6 +949,7 @@ def start_call(
                 media_type=str(call["media_type"]),
                 access_expires_at=access["entitlement"]["access_expires_at"],
             )
+            _remember_admission(conn, call["id"], current_user.user_id, livekit_payload)
             member_ids = [str(member["user_id"]) for member in members]
             queued_events.append(
                 _enqueue_realtime_event(
@@ -1014,8 +1015,39 @@ def join_call(
     current_user: AuthenticatedUser = Depends(get_current_user),
 ):
     request_payload = payload or JoinCallRequest()
-    expired = False
-    queued_events: list[dict[str, Any]] = []
+    with get_db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT link.organization_id, link.public_id
+                FROM organization_call_links link
+                WHERE link.active_call_session_id = %s
+            """, (call_session_id,))
+            scheduled = cur.fetchone()
+            target = None
+            if not scheduled:
+                cur.execute("""
+                    SELECT c.id,c.livekit_room_name,c.lifecycle_version FROM call_sessions c
+                    JOIN call_participants p ON p.call_session_id=c.id
+                    WHERE c.id=%s AND p.user_id=%s AND p.status <> 'removed'
+                      AND c.status='ringing' AND c.ringing_expires_at <= now()
+                """, (call_session_id, current_user.user_id))
+                target = cur.fetchone()
+                if target:
+                    candidate = _select_call(conn, call_session_id)
+                    if not _participant_is_still_authorized(conn, candidate, current_user.user_id):
+                        raise HTTPException(403, detail="Call participation is required.")
+    if scheduled:
+        from backend.team_call_links import JoinOrganizationCallLinkRequest, join_organization_call_link
+        return join_organization_call_link(
+            payload=JoinOrganizationCallLinkRequest(recording_consent=request_payload.recording_consent),
+            organization_id=scheduled[0], public_id=scheduled[1], current_user=current_user,
+        )
+    expiry_confirmed = False
+    if target:
+        snapshot = _read_room_rosters([target]).get(call_session_id)
+        with get_db() as conn:
+            call = _select_call(conn, call_session_id, for_update=True)
+            expiry_confirmed = _apply_room_roster(conn, call, snapshot)
     try:
         with get_db() as conn:
             call = _select_call(conn, call_session_id, for_update=True)
@@ -1031,38 +1063,12 @@ def join_call(
                 call["status"] == "ringing"
                 and call["ringing_expires_at"] <= datetime.now(timezone.utc)
             ):
-                expired = True
-                event_at = datetime.now(timezone.utc)
-                call = _terminalize_call(
-                    conn,
-                    call=call,
-                    status="missed",
-                    reason="no_answer",
-                    ended_by_user_id=None,
-                    event_at=event_at,
-                )
-                _mark_remaining_participants_terminal(conn, call_session_id, event_at)
-                participants = _fetch_participants(conn, call_session_id)
-                member_ids = _call_recipient_ids(conn, call)
-                queued_events.append(
-                    _enqueue_realtime_event(
-                        conn,
-                        call=call,
-                        event_type="call.missed",
-                        recipient_user_ids=member_ids,
-                        event={
-                            "participants": [
-                                _participant_to_public(p) for p in participants
-                            ]
-                        },
-                    )
-                )
-                _enqueue_media_job(
-                    conn,
-                    call=call,
-                    delivery_scope="call_room_terminate",
-                    participant_user_ids=[p["user_id"] for p in participants],
-                )
+                if not expiry_confirmed:
+                    raise HTTPException(503, detail={"error": "call_state_pending",
+                        "message": "Call status is being confirmed. Please retry."})
+                raise HTTPException(status_code=410, detail={
+                    "error": "call_expired", "message": "This invitation has expired."
+                })
             elif call["status"] not in {"ringing", "active"}:
                 raise HTTPException(
                     status_code=410,
@@ -1185,16 +1191,8 @@ def join_call(
                     media_type=str(call["media_type"]),
                     access_expires_at=access["entitlement"]["access_expires_at"],
                 )
+                _remember_admission(conn, call_session_id, current_user.user_id, livekit_payload)
 
-        _publish_committed_realtime_events_best_effort(queued_events)
-        if expired:
-            raise HTTPException(
-                status_code=410,
-                detail={
-                    "error": "call_expired",
-                    "message": "This call was not answered before it expired.",
-                },
-            )
         return {
             "success": True,
             "call": _call_to_public(call),
@@ -1267,25 +1265,7 @@ def leave_call(
                     ended_by_user_id=current_user.user_id,
                 )
                 terminalized = True
-            elif call["status"] == "active":
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT COUNT(*) FROM call_participants
-                        WHERE call_session_id = %s AND status = 'joined'
-                        """,
-                        (call_session_id,),
-                    )
-                    joined_count = int(cur.fetchone()[0])
-                if joined_count == 0:
-                    call = _terminalize_call(
-                        conn,
-                        call=call,
-                        status="ended",
-                        reason="empty_room",
-                        ended_by_user_id=None,
-                    )
-                    terminalized = True
+            # The reaper verifies room occupancy after the reconnect grace period.
 
             presence = _presence_after_call_change(
                 conn, int(call["organization_id"]), current_user.user_id
@@ -1555,6 +1535,59 @@ def end_call(
         ) from exc
 
 
+@router.get("/organizations/{organization_id}/calls/notifications")
+def get_organization_call_notifications(
+    organization_id: int = Path(..., ge=1),
+    current_user: AuthenticatedUser = Depends(get_current_user),
+):
+    user_id = current_user.user_id
+    with get_db() as conn:
+        communications.require_business_or_enterprise_organization(conn, organization_id, current_user)
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT {CALL_COLUMNS} FROM call_sessions c
+                WHERE c.organization_id=%s AND c.status IN ('ringing','active')
+                  AND c.ringing_expires_at>now() AND c.created_by_user_id<>%s
+                  AND EXISTS (SELECT 1 FROM call_participants p JOIN conversation_members m
+                     ON m.conversation_id=c.conversation_id AND m.user_id=p.user_id
+                     WHERE p.call_session_id=c.id AND p.user_id=%s AND p.status='invited' AND m.status='active')
+                ORDER BY c.created_at DESC, c.id DESC LIMIT 8
+            """, (organization_id, user_id, user_id))
+            calls = [communications.row_to_call_session(row) for row in cur.fetchall()]
+            invitations = []
+            for call in calls:
+                cur.execute("""
+                    SELECT member_name, member_email FROM organization_members
+                    WHERE organization_id=%s AND user_id=%s
+                """, (organization_id, call["created_by_user_id"]))
+                sender = cur.fetchone() or (None, None)
+                invitations.append({
+                    "id": call["id"], "call": _call_to_public(call),
+                    "sender": {"id": call["created_by_user_id"], "name": sender[0], "email": sender[1]},
+                    "conversation": communications.compact_conversation_payload(
+                        communications.get_conversation(conn, call["conversation_id"])),
+                })
+            # Use the immutable notice time. Push retry/backoff must not postpone the in-app alert.
+            cur.execute("""
+                SELECT n.id, n.event_type, l.public_id, l.title, l.scheduled_start_at,
+                       n.payload->>'expires_at'
+                FROM team_notification_outbox n JOIN organization_call_links l
+                  ON l.public_id=n.payload->>'public_id' AND l.organization_id=n.organization_id
+                WHERE n.organization_id=%s AND n.recipient_user_id=%s
+                  AND n.event_type IN ('call_link.created','call_link.reminder','call_link.cancelled')
+                  AND (n.payload->>'notice_at')::timestamptz BETWEEN now()-interval '1 day' AND now()
+                  AND (n.payload->>'expires_at')::timestamptz > now()
+                  AND ((n.event_type='call_link.cancelled' AND l.status='cancelled') OR
+                       (n.event_type<>'call_link.cancelled' AND l.status IN ('scheduled','active')))
+                  AND NOT EXISTS (SELECT 1 FROM call_participants p WHERE p.call_session_id=l.active_call_session_id
+                      AND p.user_id=n.recipient_user_id AND p.status='joined' AND n.event_type='call_link.reminder')
+                ORDER BY (n.payload->>'notice_at')::timestamptz DESC, n.id DESC LIMIT 100
+            """, (organization_id, user_id))
+            notices = [dict(zip(("id","type","public_id","title","scheduled_start_at","expires_at"), row))
+                       for row in cur.fetchall()]
+    return {"invitations": invitations, "notices": notices}
+
+
 @router.get("/organizations/{organization_id}/calls/replay")
 def replay_missed_organization_calls(
     organization_id: int = Path(..., ge=1),
@@ -1811,6 +1844,189 @@ def _record_webhook(
     return int(row[0]) if row is not None else None
 
 
+def _record_media_join(conn, call, participant, participant_sid, room_sid, event_at, member_ids):
+    """Apply a provider-confirmed join while holding the call row lock."""
+    participant_identity = str(participant["user_id"])
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            UPDATE call_participants
+            SET status = 'joined',
+                joined_at = COALESCE(joined_at, %s),
+                left_at = NULL,
+                provider_participant_sid = COALESCE(NULLIF(%s, ''), provider_participant_sid),
+                provider_joined_at = %s,
+                provider_left_at = NULL,
+                last_provider_event_at = %s,
+                updated_at = NOW()
+            WHERE id = %s
+            RETURNING {PARTICIPANT_COLUMNS}
+            """,
+            (event_at, participant_sid, event_at, event_at, participant["id"]),
+        )
+        participant = communications.row_to_call_participant(cur.fetchone())
+        cur.execute(
+            f"""
+            UPDATE call_sessions
+            SET status = CASE WHEN status = 'ringing' AND created_by_user_id = %s
+                                  THEN 'ringing' ELSE 'active' END,
+                started_at = CASE WHEN status='ringing' AND created_by_user_id=%s THEN started_at
+                                  ELSE COALESCE(started_at, %s) END,
+                provider_started_at = COALESCE(provider_started_at, %s),
+                provider_room_sid = COALESCE(NULLIF(%s, ''), provider_room_sid),
+                provider_finished_at = NULL,
+                last_provider_event_at = GREATEST(
+                    COALESCE(last_provider_event_at, %s), %s
+                ),
+                updated_at = NOW(),
+                lifecycle_version = lifecycle_version + 1
+            WHERE id = %s
+              AND status IN ('ringing', 'active')
+            RETURNING {CALL_COLUMNS}
+            """,
+            (participant_identity, participant_identity, event_at, event_at, room_sid, event_at, event_at, call["id"]),
+        )
+        updated_call = cur.fetchone()
+    call = communications.row_to_call_session(updated_call)
+    presence = communications.upsert_presence(
+        conn, int(call["organization_id"]), participant_identity, "in_call"
+    )
+    _enqueue_realtime_event(
+        conn,
+        call=call,
+        event_type="call.joined",
+        recipient_user_ids=member_ids,
+        event={
+            "participant": _participant_to_public(participant),
+            "presence": presence,
+            "user": {"id": participant_identity},
+        },
+        event_id=f"call.joined:{call['id']}:{participant_identity}:{call['lifecycle_version']}",
+    )
+    return call
+
+
+def _remember_admission(conn, call_id, user_id, livekit):
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE call_participants
+            SET admission_expires_at=clock_timestamp()+make_interval(secs => %s)
+            WHERE call_session_id=%s AND user_id=%s
+        """, (livekit["expires_in_seconds"], call_id, user_id))
+
+
+async def _room_rosters(candidates):
+    """Fetch provider state outside SQL transactions. None means unknown."""
+    if not candidates:
+        return {}
+    from livekit import api
+    from livekit.api.twirp_client import TwirpError
+
+    config = communications.get_livekit_config()
+    capacity = asyncio.Semaphore(8)
+    async with api.LiveKitAPI(
+        str(config["server_url"]), str(config["api_key"]), str(config["api_secret"])
+    ) as client:
+        async def read(call_id, room_name, version):
+            async with capacity:
+                sampled_at = datetime.now(timezone.utc)
+                try:
+                    result = await asyncio.wait_for(
+                        client.room.list_participants(api.ListParticipantsRequest(room=room_name)),
+                        timeout=4,
+                    )
+                    members = {
+                        p.identity: (p.sid, p.state == api.ParticipantInfo.ACTIVE, p.joined_at)
+                        for p in result.participants
+                        if p.kind != api.ParticipantInfo.EGRESS
+                        and p.state != api.ParticipantInfo.DISCONNECTED
+                    }
+                except TwirpError as exc:
+                    if exc.code != "not_found":
+                        logger.warning("LiveKit roster unavailable for call %s (%s)", call_id, exc.code)
+                        return call_id, None
+                    members = {}
+                except Exception as exc:
+                    logger.warning("LiveKit roster unavailable for call %s (%s)", call_id, type(exc).__name__)
+                    return call_id, None
+                return call_id, (version, sampled_at, members)
+
+        return dict(await asyncio.gather(*(read(*candidate) for candidate in candidates)))
+
+
+def _read_room_rosters(candidates):
+    try:
+        return asyncio.run(_room_rosters(candidates))
+    except Exception as exc:
+        logger.warning("Team call roster checks unavailable (%s)", type(exc).__name__)
+        return {}
+
+
+def _apply_room_roster(conn, call, snapshot):
+    """Repair missing joins and return whether an unanswered/empty room may expire."""
+    if snapshot is None or call["status"] not in {"ringing", "active"}:
+        return False
+    version, sampled_at, members = snapshot
+    if version != call["lifecycle_version"]:
+        return False
+    may_expire = True
+    member_ids = None
+    previous_room_finished = call.get("provider_finished_at")
+    for participant in _fetch_participants(conn, int(call["id"])):
+        if participant["status"] not in {"connecting", "joined"}:
+            continue
+        identity = participant["user_id"]
+        issued = participant.get("token_issued_at")
+        if issued and issued + timedelta(seconds=_reconnect_grace_seconds()) > sampled_at:
+            may_expire = False
+        media = members.get(identity)
+        if not media or not _participant_is_still_authorized(conn, call, identity):
+            continue
+        if identity != call["created_by_user_id"] or call["status"] == "active":
+            may_expire = False
+        sid, active, joined_epoch = media
+        if not active or participant["updated_at"] > sampled_at:
+            continue
+        if (participant["status"] == "joined" and participant["provider_participant_sid"] == sid
+                and (call["status"] == "active" or identity == call["created_by_user_id"])):
+            continue
+        event_at = _provider_event_datetime(joined_epoch) if joined_epoch else sampled_at.replace(microsecond=0)
+        previous = participant.get("last_provider_event_at")
+        if previous and event_at < previous:
+            continue
+        if member_ids is None:
+            member_ids = _call_recipient_ids(conn, call)
+        call = _record_media_join(conn, call, participant, sid, "", event_at, member_ids)
+    if previous_room_finished and previous_room_finished <= sampled_at - timedelta(seconds=_reconnect_grace_seconds()):
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                UPDATE call_participants SET status='left', left_at=COALESCE(left_at,%s), updated_at=now()
+                WHERE call_session_id=%s AND status='joined' AND updated_at<=%s
+                  AND (token_issued_at IS NULL OR token_issued_at<=%s)
+                  AND NOT (user_id=ANY(%s::text[])) RETURNING {PARTICIPANT_COLUMNS}
+            """, (previous_room_finished, call["id"], sampled_at, previous_room_finished, list(members)))
+            departed = [communications.row_to_call_participant(row) for row in cur.fetchall()]
+        for participant in departed:
+            user_id = participant["user_id"]
+            presence = _presence_after_call_change(conn, call["organization_id"], user_id)
+            _enqueue_realtime_event(conn, call=call, event_type="call.left",
+                recipient_user_ids=_call_recipient_ids(conn, call), event={
+                    "participant": _participant_to_public(participant), "presence": presence, "user": {"id": user_id}},
+                event_id=f"call.left:roster:{participant['id']}:{participant['provider_participant_sid']}")
+
+    # A member who never connected holds a seat only until their signed admission
+    # token expires. A provider outage or an in-flight admission cannot release it.
+    with conn.cursor() as cur:
+        cur.execute("""
+            UPDATE call_participants SET status='left', left_at=now(), updated_at=now()
+            WHERE call_session_id=%s AND status='connecting'
+              AND admission_expires_at <= %s AND updated_at <= %s
+              AND NOT (user_id = ANY(%s::text[]))
+        """, (call["id"], sampled_at - timedelta(seconds=_reconnect_grace_seconds()),
+              sampled_at, list(members)))
+    return may_expire
+
+
 def _process_livekit_webhook_transaction(event: Any) -> dict[str, Any]:
     event_id = str(getattr(event, "id", "") or "").strip()
     event_type = str(getattr(event, "event", "") or "").strip()
@@ -1843,6 +2059,12 @@ def _process_livekit_webhook_transaction(event: Any) -> dict[str, Any]:
         if call is None:
             _mark_webhook_result(conn, webhook_row_id, "ignored", "unknown_room")
             return {"ignored": True, "reason": "unknown_room", "event_id": event_id}
+
+        if event_type.startswith("participant_") and participant_info is not None:
+            from livekit import api
+            if participant_info.kind == api.ParticipantInfo.EGRESS:
+                _mark_webhook_result(conn, webhook_row_id, "ignored", "egress_service_participant")
+                return {"ignored": True, "reason": "egress_service_participant", "event_id": event_id}
 
         member_ids = _call_recipient_ids(conn, call)
 
@@ -1897,70 +2119,12 @@ def _process_livekit_webhook_transaction(event: Any) -> dict[str, Any]:
                 _mark_webhook_result(conn, webhook_row_id, "ignored", "participant_not_authorized")
                 return {"ignored": True, "reason": "not_authorized", "event_id": event_id}
 
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"""
-                    UPDATE call_participants
-                    SET status = 'joined',
-                        joined_at = COALESCE(joined_at, %s),
-                        left_at = NULL,
-                        provider_participant_sid = COALESCE(NULLIF(%s, ''), provider_participant_sid),
-                        provider_joined_at = %s,
-                        last_provider_event_at = %s,
-                        updated_at = NOW()
-                    WHERE id = %s
-                    RETURNING {PARTICIPANT_COLUMNS}
-                    """,
-                    (event_at, participant_sid, event_at, event_at, participant["id"]),
-                )
-                participant = communications.row_to_call_participant(cur.fetchone())
-                cur.execute(
-                    f"""
-                    UPDATE call_sessions
-                    SET status = 'active',
-                        started_at = COALESCE(started_at, %s),
-                        provider_started_at = COALESCE(provider_started_at, %s),
-                        provider_room_sid = COALESCE(NULLIF(%s, ''), provider_room_sid),
-                        provider_finished_at = NULL,
-                        last_provider_event_at = GREATEST(
-                            COALESCE(last_provider_event_at, %s), %s
-                        ),
-                        updated_at = NOW(),
-                        lifecycle_version = lifecycle_version + 1
-                    WHERE id = %s
-                      AND status IN ('ringing', 'active')
-                    RETURNING {CALL_COLUMNS}
-                    """,
-                    (event_at, event_at, room_sid, event_at, event_at, call["id"]),
-                )
-                updated_call = cur.fetchone()
-            if updated_call is None:
-                _enqueue_media_job(
-                    conn,
-                    call=call,
-                    delivery_scope="call_media_revoke",
-                    participant_user_ids=[participant_identity],
-                    event_key=f"call.media_revoke:terminal:{event_id}",
-                )
-                _mark_webhook_result(conn, webhook_row_id, "ignored", "call_became_terminal")
-                return {"ignored": True, "reason": "terminal_call", "event_id": event_id}
-
-            call = communications.row_to_call_session(updated_call)
-            presence = communications.upsert_presence(
-                conn, int(call["organization_id"]), participant_identity, "in_call"
+            already_applied = (
+                participant["status"] == "joined" and participant["provider_participant_sid"] == participant_sid
+                and (call["status"] == "active" or participant_identity == call["created_by_user_id"])
             )
-            _enqueue_realtime_event(
-                conn,
-                call=call,
-                event_type="call.joined",
-                recipient_user_ids=member_ids,
-                event={
-                    "participant": _participant_to_public(participant),
-                    "presence": presence,
-                    "user": {"id": participant_identity},
-                },
-                event_id=f"call.joined:{call['id']}:{participant_identity}:{call['lifecycle_version']}",
-            )
+            if not already_applied:
+                _record_media_join(conn, call, participant, participant_sid, room_sid, event_at, member_ids)
             _mark_webhook_result(conn, webhook_row_id, "processed", "participant_joined")
             return {"processed": True, "event_id": event_id}
 
@@ -1971,6 +2135,10 @@ def _process_livekit_webhook_transaction(event: Any) -> dict[str, Any]:
             if participant is None:
                 _mark_webhook_result(conn, webhook_row_id, "ignored", "unknown_participant")
                 return {"ignored": True, "reason": "unknown_participant", "event_id": event_id}
+            if (participant["status"] == "joined" and participant_sid and participant.get("provider_participant_sid")
+                    and participant_sid != participant["provider_participant_sid"]):
+                _mark_webhook_result(conn, webhook_row_id, "ignored", "superseded_connection")
+                return {"ignored": True, "reason": "superseded_connection", "event_id": event_id}
             if participant.get("last_provider_event_at") and event_at < participant["last_provider_event_at"]:
                 _mark_webhook_result(conn, webhook_row_id, "ignored", "stale_participant_event")
                 return {"ignored": True, "reason": "stale_event", "event_id": event_id}
@@ -2054,7 +2222,8 @@ def _process_livekit_webhook_transaction(event: Any) -> dict[str, Any]:
             return {"processed": True, "event_id": event_id}
 
         if event_type == "room_finished":
-            if _is_stale_call_provider_event(call, event_at):
+            superseded_room = room_sid and call.get("provider_room_sid") and room_sid != call["provider_room_sid"]
+            if superseded_room or _is_stale_call_provider_event(call, event_at):
                 _mark_webhook_result(conn, webhook_row_id, "ignored", "stale_room_event")
                 return {"ignored": True, "reason": "stale_event", "event_id": event_id}
             was_terminal = call["status"] in TERMINAL_CALL_STATUSES
@@ -2224,6 +2393,21 @@ def expire_stale_calls_sync() -> int:
     empty_room_cutoff = now - timedelta(seconds=reconnect_grace_seconds)
     expired_count = 0
     expired_call_ids: list[int] = []
+    with get_db() as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT id, livekit_room_name, lifecycle_version FROM call_sessions c
+            WHERE (status = 'ringing' AND ringing_expires_at <= NOW())
+               OR (status = 'active' AND provider_finished_at <= %s
+                   AND EXISTS (SELECT 1 FROM call_participants p WHERE p.call_session_id=c.id AND p.status='joined'))
+               OR (status = 'active' AND call_link_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM call_participants p WHERE p.call_session_id=c.id AND p.status='joined')
+                   AND EXISTS (SELECT 1 FROM call_participants p WHERE p.call_session_id=c.id AND p.left_at IS NOT NULL)
+                   AND (SELECT MAX(left_at) FROM call_participants p WHERE p.call_session_id=c.id) <= %s)
+            ORDER BY COALESCE(ringing_expires_at, created_at), id LIMIT 50
+        """, (empty_room_cutoff, empty_room_cutoff))
+        roster_candidates = cur.fetchall()
+    rosters = _read_room_rosters(roster_candidates)
+    sampled_ids = [call_id for call_id, snapshot in rosters.items() if snapshot is not None]
     with get_db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -2239,7 +2423,7 @@ def expire_stale_calls_sync() -> int:
                 ) billing
                 WHERE (
                         status = 'ringing'
-                        AND ringing_expires_at <= NOW()
+                        AND (id = ANY(%s) OR created_at <= %s)
                     )
                    OR (
                         status = 'active'
@@ -2252,7 +2436,7 @@ def expire_stale_calls_sync() -> int:
                             NOW() - (%s * INTERVAL '1 second')
                     )
                    OR (
-                        status = 'active'
+                        status = 'active' AND call_link_id IS NULL AND id = ANY(%s)
                         AND NOT EXISTS (
                             SELECT 1
                             FROM call_participants joined_participant
@@ -2263,15 +2447,16 @@ def expire_stale_calls_sync() -> int:
                             SELECT 1
                             FROM call_participants left_participant
                             WHERE left_participant.call_session_id = call_sessions.id
-                              AND left_participant.provider_left_at IS NOT NULL
+                              AND left_participant.left_at IS NOT NULL
                         )
                         AND COALESCE((
-                            SELECT MAX(last_left.provider_left_at)
+                            SELECT MAX(last_left.left_at)
                             FROM call_participants last_left
                             WHERE last_left.call_session_id = call_sessions.id
                         ), started_at, created_at) <=
                             NOW() - (%s * INTERVAL '1 second')
                     )
+                   OR (status='active' AND provider_finished_at<=%s AND id=ANY(%s))
                    OR (status IN ('ringing', 'active') AND billing.expired)
                 ORDER BY
                     CASE
@@ -2282,7 +2467,8 @@ def expire_stale_calls_sync() -> int:
                 FOR UPDATE OF call_sessions SKIP LOCKED
                 LIMIT 50
                 """,
-                (maximum_call_duration_seconds, reconnect_grace_seconds),
+                (sampled_ids, active_call_cutoff, maximum_call_duration_seconds, sampled_ids, reconnect_grace_seconds,
+                 empty_room_cutoff, sampled_ids),
             )
             candidates = [
                 (int(row[0]), str(row[1]), row[2], bool(row[3])) for row in cur.fetchall()
@@ -2293,10 +2479,13 @@ def expire_stale_calls_sync() -> int:
             is_billing_expired = selected_billing_expired and not organization_has_paid_access(
                 conn, int(call["organization_id"]),
             )
+            may_expire = _apply_room_roster(conn, call, rosters.get(call_id))
+            call = _refresh_call(conn, call_id)
             is_expired_ringing = bool(
                 selected_status == "ringing"
                 and call["status"] == "ringing"
                 and call["ringing_expires_at"] <= now
+                and (may_expire or call["created_at"] <= active_call_cutoff)
             )
             active_started_at = call.get("started_at") or call.get("created_at")
             is_expired_active = bool(
@@ -2316,19 +2505,20 @@ def expire_stale_calls_sync() -> int:
                     """
                     SELECT
                         COUNT(*) FILTER (WHERE status = 'joined'),
-                        MAX(provider_left_at)
+                        MAX(left_at)
                     FROM call_participants
                     WHERE call_session_id = %s
                     """,
                     (call_id,),
                 )
-                joined_count, last_provider_left_at = cur.fetchone()
+                joined_count, last_left_at = cur.fetchone()
             is_empty_active = bool(
                 selected_status == "active"
                 and call["status"] == "active"
+                and may_expire and not call.get('call_link_id')
                 and int(joined_count or 0) == 0
-                and last_provider_left_at
-                and last_provider_left_at <= empty_room_cutoff
+                and last_left_at
+                and last_left_at <= empty_room_cutoff
             )
             if (
                 not is_billing_expired
