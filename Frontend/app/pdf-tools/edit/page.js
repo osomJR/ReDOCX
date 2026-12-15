@@ -4210,26 +4210,19 @@ export default function EditPdfPage() {
           {t.back}
         </button>
 
-        <section className="mb-6 rounded-3xl border app-surface-strong p-6">
-          <p className="text-xs font-semibold uppercase tracking-[0.18em] app-text-soft">
-            {t.badge}
-          </p>
-          <h1 className="mt-3 text-3xl font-semibold app-text md:text-4xl">
-            {t.title}
-          </h1>
-          <p className="mt-3 max-w-3xl app-text-muted">{vt.instruction}</p>
-          <div className="mt-4 inline-flex items-center gap-2 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-3 py-1 text-xs text-emerald-200">
-            <CheckCircle2 className="h-4 w-4" />
-            {vt.hiddenCoordinates}
-          </div>
-        </section>
+        {!file ? (
+          <section className="mb-6 rounded-3xl border app-surface-strong p-6">
+            <p className="text-xs font-semibold uppercase tracking-[0.18em] app-text-soft">
+              {t.badge}
+            </p>
+            <h1 className="mt-3 text-3xl font-semibold app-text md:text-4xl">
+              {t.title}
+            </h1>
+          </section>
+        ) : null}
 
         {!file ? (
           <section className="mx-auto max-w-3xl rounded-3xl border app-surface-strong p-6">
-            <h2 className="text-xl font-semibold app-text">
-              1. {t.uploadTitle}
-            </h2>
-            <p className="mt-2 text-sm app-text-muted">{t.uploadHelp}</p>
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -4238,9 +4231,6 @@ export default function EditPdfPage() {
               <UploadCloud className="h-12 w-12 app-text-muted" />
               <span className="mt-4 text-base font-semibold app-text">
                 {t.chooseFile}
-              </span>
-              <span className="mt-2 text-xs app-text-muted">
-                {getPageRuntimeCopy("editPdf", language).pdfLimit}
               </span>
             </button>
           </section>
@@ -4272,9 +4262,6 @@ export default function EditPdfPage() {
               <div className="border-b p-4">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <p className="text-xs font-semibold uppercase tracking-[0.16em] app-text-soft">
-                      2. {vt.visualWorkflow}
-                    </p>
                     <h2 className="mt-1 text-xl font-semibold app-text">
                       {vt.editorTitle}
                     </h2>
@@ -4342,10 +4329,11 @@ export default function EditPdfPage() {
                     </fieldset>
                   ))}
                 </div>
-                <p className="mt-3 text-sm app-text-muted">
-                  {toolInstruction(tool, vt)}
-                </p>
-                <p className="mt-1 text-xs app-text-soft">{vt.keyboardHelp}</p>
+                {tool !== "edit_text" ? (
+                  <p className="mt-3 text-sm app-text-muted">
+                    {toolInstruction(tool, vt)}
+                  </p>
+                ) : null}
                 {sourceProfile?.has_ocr ? <p role="status" className="mt-3 rounded-xl border border-amber-400/30 p-3 text-sm app-text">{vt.ocrNotice}</p> : null}
                 {sourceProfile?.has_font_substitutions ? <p role="status" className="mt-3 rounded-xl border border-amber-400/30 p-3 text-sm app-text">{vt.fontNotice}</p> : null}
                 {sourceProfile?.draft_font_fallback ? <p role="status" className="mt-3 rounded-xl border border-amber-400/30 p-3 text-sm app-text">{vt.draftFontNotice}</p> : null}
@@ -4650,7 +4638,6 @@ export default function EditPdfPage() {
                     className="mt-2 w-full rounded-2xl border app-surface px-4 py-3 app-text"
                   />
                 </label>
-                <p className="mt-4 rounded-xl border app-surface p-3 text-sm app-text-muted">{vt.previewHelp}</p>
               </div>
 
               <div className="rounded-3xl border app-surface-strong p-5">
@@ -4660,9 +4647,6 @@ export default function EditPdfPage() {
                 </p>
                 <p className="mt-2 text-xs app-text-soft">
                   {vt.unsavedWarning}
-                </p>
-                <p className="mt-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-3 text-xs text-amber-100">
-                  {vt.processingNote}
                 </p>
                 <p className="mt-2 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-3 text-xs text-amber-100">
                   {vt.digitalSignatureWarning}
@@ -4738,7 +4722,7 @@ export default function EditPdfPage() {
                   filename={result.filename || outputFilename}
                   contentType="application/pdf"
                   title={getPageRuntimeCopy("editPdf", language).outputTitle}
-                /> : <p className="mt-3 text-xs app-text-muted">{vt.previewHelp}</p>}
+                /> : null}
               </section>
             ) : null}
           </form>

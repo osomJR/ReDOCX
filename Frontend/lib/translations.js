@@ -4112,10 +4112,8 @@ export const editPdfVisualTranslations = {
       "This document exceeds the 2000-operation processing limit.",
     tooManyAssets:
       "A single edit request can include at most 25 image or signature files.",
-    layerHelp:
-      "Comments, highlights and signatures stay above page content. Layer controls reorder within those groups.",
-    noSourceText:
-      "Correct text requires selectable original text. Select a complete text run; use OCR first for scanned text.",
+    layerHelp: "Comments, highlights and signatures stay above page content. Layer controls reorder within those groups.",
+    noSourceText: "Correct text requires selectable original text. Select a complete text run; use OCR first for scanned text.",
     badPlacement: "Create a larger edit region inside the page.",
     removeFileConfirm: "Remove this PDF and discard all edits?",
     clearConfirm: "Discard all edits on this PDF?",
@@ -4129,7 +4127,7 @@ export const editPdfVisualTranslations = {
     processingNote:
       "This workspace shows draft placements. Check the generated PDF for final typography, rotation, fitting, layering and annotation appearance. Correct text verifies the original selectable text before replacement. Whiteout permanently removes selected content; selections crossing forms, annotations or partial vector graphics are rejected.",
     digitalSignatureWarning:
-      "Certificate-signed PDFs are rejected to protect signature validity. Edit an unsigned copy, then sign the finished PDF. Visual signatures are not certificate-backed digital signatures.",
+      "Certificate-signed PDFs are rejected to protect signature validity. Edit an unsigned copy, then sign the finished PDF.",
     verifiedOutput: "Verified output",
     preparingRequest: "Preparing and validating your edits…",
     secureProcessing: "Uploading and processing the PDF securely…",
@@ -4271,10 +4269,8 @@ export const editPdfVisualTranslations = {
     tooManyOperations: "Ce document dépasse la limite de 2000 opérations.",
     tooManyAssets:
       "Une demande peut contenir au maximum 25 images ou signatures.",
-    layerHelp:
-      "Commentaires, surlignages et signatures restent au-dessus du contenu. Les commandes réorganisent les couches dans ces groupes.",
-    noSourceText:
-      "La correction nécessite le texte original sélectionnable. Sélectionnez un segment complet ; utilisez d’abord l’OCR pour un scan.",
+    layerHelp: "Commentaires, surlignages et signatures restent au-dessus du contenu. Les commandes réorganisent les couches dans ces groupes.",
+    noSourceText: "La correction nécessite le texte original sélectionnable. Sélectionnez un segment complet ; utilisez d’abord l’OCR pour un scan.",
     badPlacement: "Créez une zone de modification plus grande dans la page.",
     removeFileConfirm: "Retirer ce PDF et supprimer toutes les modifications ?",
     clearConfirm: "Supprimer toutes les modifications de ce PDF ?",
@@ -4288,7 +4284,7 @@ export const editPdfVisualTranslations = {
     processingNote:
       "Cet espace affiche un brouillon. Vérifiez le PDF généré pour la typographie, la rotation, les couches et les annotations. La correction vérifie le texte original. L’effacement blanc est permanent ; les zones traversant des formulaires, annotations ou graphiques vectoriels partiels sont refusées.",
     digitalSignatureWarning:
-      "Les PDF signés par certificat sont refusés pour préserver leur validité. Modifiez une copie non signée, puis signez le PDF final. Une signature visuelle n’est pas une signature numérique par certificat.",
+      "Les PDF signés par certificat sont refusés pour préserver leur validité. Modifiez une copie non signée, puis signez le PDF final.",
     verifiedOutput: "Sortie vérifiée",
     preparingRequest: "Préparation et validation de vos modifications…",
     secureProcessing: "Envoi et traitement sécurisé du PDF…",
@@ -6281,8 +6277,7 @@ export const pageRuntimeTranslations = {
       batchReady: "Questions du lot prêtes",
       questionsParsedAcross: "questions analysées sur",
       parsedSummaryOne: "{questions} questions analysées dans {files} fichier.",
-      parsedSummaryMany:
-        "{questions} questions analysées dans {files} fichiers.",
+      parsedSummaryMany: "{questions} questions analysées dans {files} fichiers.",
     },
   },
   dataMask: {
@@ -6391,8 +6386,7 @@ export const pageRuntimeTranslations = {
       convertedFile: "Converted file",
       downloadReady: "Download ready",
       convertedReady: "Your converted file is ready to download.",
-      missingDownload:
-        "Conversion finished, but the backend did not return a download URL.",
+      missingDownload: "Conversion finished, but the backend did not return a download URL.",
       conversionResult: "Conversion result",
       batchResultsTitle: "Batch conversion results",
       batchOutputTitle: "Batch conversion output",
@@ -6408,8 +6402,7 @@ export const pageRuntimeTranslations = {
       convertedFile: "Fichier converti",
       downloadReady: "Téléchargement prêt",
       convertedReady: "Votre fichier converti est prêt à être téléchargé.",
-      missingDownload:
-        "La conversion est terminée, mais le serveur n’a retourné aucune URL de téléchargement.",
+      missingDownload: "La conversion est terminée, mais le serveur n’a retourné aucune URL de téléchargement.",
       conversionResult: "Résultat de conversion",
       batchResultsTitle: "Résultats de conversion par lot",
       batchOutputTitle: "Sortie de conversion par lot",
