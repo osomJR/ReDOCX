@@ -4,7 +4,7 @@ export const SOURCE_TEXT_KINDS = new Set(["source_text", "source_insert"]);
 const COPY = {
   en: {
     formatting: "Paragraph formatting", fontScale: "Font size", lineScale: "Line spacing", boxWidth: "Text box width", boxHeight: "Text box height", textColor: "Text color", originalStyle: "Reset formatting", formattingHelp: "Changes are relative to the original layout. The generated PDF checks for overflow and overlapping content.", retryReview: "Retry preview",
-    editText: "Edit document text", instruction: "Click a paragraph and type directly on the page. Click empty space to insert text in the document’s style.",
+    editText: "Edit document text", instruction: "",
     sourceStyle: "Document style", automatic: "Detected automatically", matchingFont: "Source font", size: "Size", spacing: "Line spacing",
     preserve: "Existing formatting is retained where available. Review font substitutions and recognized scan text in the generated PDF.",
     ocrNotice: "Scanned text was recognized automatically. Check the words and formatting carefully in the generated PDF; handwriting and artwork may remain images.",
@@ -15,7 +15,7 @@ const COPY = {
     SOURCE_OCR_UNAVAILABLE: "Scanned text recognition is unavailable. Retry, or use Add text and Whiteout.",
     SOURCE_OCR_LOW_CONFIDENCE: "The scan is not clear enough for reliable direct editing. Use a clearer copy or add a separate text box.",
     preparing: "Reading the document’s fonts and layout…", retry: "Retry document analysis", readonly: "This paragraph is protected",
-    preview: "Preview changes", previewHelp: "Review the generated PDF before downloading. Its rendering is authoritative.",
+    preview: "Preview changes", previewHelp: "",
     previewTitle: "Review edited document", returnToEdit: "Continue editing", approve: "Download reviewed PDF",
     reviewPage: "Page", previousPage: "Previous page", nextPage: "Next page",
     editedText: "Edited paragraph", insertedText: "Inserted text", restored: "Restore original", directText: "Document text",
@@ -36,7 +36,7 @@ const COPY = {
   },
   fr: {
     formatting: "Mise en forme du paragraphe", fontScale: "Taille du texte", lineScale: "Interligne", boxWidth: "Largeur du bloc", boxHeight: "Hauteur du bloc", textColor: "Couleur du texte", originalStyle: "Rétablir la mise en forme", formattingHelp: "Les réglages sont relatifs à la mise en page d’origine. Le PDF généré vérifie les débordements et les chevauchements.", retryReview: "Réessayer l’aperçu",
-    editText: "Modifier le texte du document", instruction: "Cliquez sur un paragraphe et écrivez directement sur la page. Cliquez dans un espace vide pour insérer du texte dans le style du document.",
+    editText: "Modifier le texte du document", instruction: "",
     sourceStyle: "Style du document", automatic: "Détecté automatiquement", matchingFont: "Police d’origine", size: "Taille", spacing: "Interligne",
     preserve: "La mise en forme existante est conservée si possible. Vérifiez les polices de remplacement et le texte reconnu dans le PDF généré.",
     ocrNotice: "Le texte numérisé a été reconnu automatiquement. Vérifiez les mots et la mise en forme dans le PDF généré ; l’écriture manuscrite et les illustrations peuvent rester des images.",
@@ -47,7 +47,7 @@ const COPY = {
     SOURCE_OCR_UNAVAILABLE: "La reconnaissance du texte numérisé est indisponible. Réessayez ou utilisez Ajouter du texte et Effacement.",
     SOURCE_OCR_LOW_CONFIDENCE: "Le texte numérisé n’est pas assez lisible pour une modification fiable. Utilisez une copie plus nette ou un bloc de texte distinct.",
     preparing: "Analyse des polices et de la mise en page…", retry: "Réessayer l’analyse", readonly: "Ce paragraphe est protégé",
-    preview: "Prévisualiser les modifications", previewHelp: "Vérifiez le PDF généré avant de le télécharger. Son rendu fait référence.",
+    preview: "Prévisualiser les modifications", previewHelp: "",
     previewTitle: "Vérifier le document modifié", returnToEdit: "Continuer la modification", approve: "Télécharger le PDF vérifié",
     reviewPage: "Page", previousPage: "Page précédente", nextPage: "Page suivante",
     editedText: "Paragraphe modifié", insertedText: "Texte inséré", restored: "Rétablir l’original", directText: "Texte du document",

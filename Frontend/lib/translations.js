@@ -2676,12 +2676,12 @@ export const compressPdfPageTranslations = {
 export const editPdfPageTranslations = {
   en: {
     back: "Back",
-    badge: "PDF tools",
-    title: "Edit your PDF",
+    badge: "",
+    title: "",
     description:
       "Add or remove text and images, draw, highlight, white out content, and place visual signatures.",
     uploadTitle: "Source PDF",
-    uploadHelp: "Allowed: .pdf only. Maximum 100 MB.",
+    uploadHelp: "",
     chooseFile: "Choose PDF",
     fileReady: "PDF selected and ready",
     removeFile: "Remove PDF",
@@ -2806,12 +2806,12 @@ export const editPdfPageTranslations = {
   },
   fr: {
     back: "Retour",
-    badge: "Outils PDF",
-    title: "Modifier votre PDF",
+    badge: "",
+    title: "",
     description:
       "Ajoutez ou supprimez du texte et des images, dessinez, surlignez, masquez du contenu et placez des signatures visuelles.",
     uploadTitle: "PDF source",
-    uploadHelp: "Autorisé : .pdf uniquement. Maximum 100 Mo.",
+    uploadHelp: "",
     chooseFile: "Choisir un PDF",
     fileReady: "PDF sélectionné et prêt",
     removeFile: "Supprimer le PDF",
@@ -4019,8 +4019,7 @@ export const editPdfVisualTranslations = {
       "Click detected text to edit it immediately, or drag around several words or lines.",
     removeInstruction:
       "Drag over the exact content to remove. The operation permanently changes that region in the output PDF.",
-    keyboardHelp:
-      "Keyboard: arrows move, Shift + arrows resize, Delete removes, and Ctrl/Cmd + Z restores edits. Double-click text to type on the page.",
+    keyboardHelp: "",
     currentPage: "Page",
     goToPage: "Go to page",
     previousPage: "Previous page",
@@ -4118,16 +4117,14 @@ export const editPdfVisualTranslations = {
     removeFileConfirm: "Remove this PDF and discard all edits?",
     clearConfirm: "Discard all edits on this PDF?",
     visualWorkflow: "Visual editing workspace",
-    hiddenCoordinates:
-      "Placement is captured automatically. Users never need to enter page coordinates.",
+    hiddenCoordinates: "",
     selectedFile: "Selected PDF",
     changePdf: "Change PDF",
     readyToProcess:
       "Review the visual edits, then submit the document for processing.",
-    processingNote:
-      "This workspace shows draft placements. Check the generated PDF for final typography, rotation, fitting, layering and annotation appearance. Correct text verifies the original selectable text before replacement. Whiteout permanently removes selected content; selections crossing forms, annotations or partial vector graphics are rejected.",
+    processingNote: "",
     digitalSignatureWarning:
-      "Certificate-signed PDFs are rejected to protect signature validity. Edit an unsigned copy, then sign the finished PDF. Visual signatures are not certificate-backed digital signatures.",
+      "Certificate-signed PDFs are rejected to protect signature validity. Edit an unsigned copy, then sign the finished PDF.",
     verifiedOutput: "Verified output",
     preparingRequest: "Preparing and validating your edits…",
     secureProcessing: "Uploading and processing the PDF securely…",
@@ -4175,8 +4172,7 @@ export const editPdfVisualTranslations = {
       "Cliquez sur le texte détecté pour le modifier immédiatement, ou encadrez plusieurs mots ou lignes.",
     removeInstruction:
       "Faites glisser précisément sur le contenu à supprimer. L’opération modifie définitivement cette zone dans le PDF de sortie.",
-    keyboardHelp:
-      "Clavier : les flèches déplacent, Maj + flèches redimensionne, Suppr retire et Ctrl/Cmd + Z restaure. Double-cliquez sur le texte pour saisir directement.",
+    keyboardHelp: "",
     currentPage: "Page",
     goToPage: "Aller à la page",
     previousPage: "Page précédente",
@@ -4275,16 +4271,14 @@ export const editPdfVisualTranslations = {
     removeFileConfirm: "Retirer ce PDF et supprimer toutes les modifications ?",
     clearConfirm: "Supprimer toutes les modifications de ce PDF ?",
     visualWorkflow: "Espace de modification visuelle",
-    hiddenCoordinates:
-      "Le placement est enregistré automatiquement. Aucune coordonnée de page n’est demandée.",
+    hiddenCoordinates: "",
     selectedFile: "PDF sélectionné",
     changePdf: "Changer de PDF",
     readyToProcess:
       "Vérifiez les modifications visuelles, puis envoyez le document.",
-    processingNote:
-      "Cet espace affiche un brouillon. Vérifiez le PDF généré pour la typographie, la rotation, les couches et les annotations. La correction vérifie le texte original. L’effacement blanc est permanent ; les zones traversant des formulaires, annotations ou graphiques vectoriels partiels sont refusées.",
+    processingNote: "",
     digitalSignatureWarning:
-      "Les PDF signés par certificat sont refusés pour préserver leur validité. Modifiez une copie non signée, puis signez le PDF final. Une signature visuelle n’est pas une signature numérique par certificat.",
+      "Les PDF signés par certificat sont refusés pour préserver leur validité. Modifiez une copie non signée, puis signez le PDF final.",
     verifiedOutput: "Sortie vérifiée",
     preparingRequest: "Préparation et validation de vos modifications…",
     secureProcessing: "Envoi et traitement sécurisé du PDF…",
@@ -6248,12 +6242,12 @@ export const pageRuntimeTranslations = {
   },
   editPdf: {
     en: {
-      pdfLimit: "PDF · 100 MB maximum",
+      pdfLimit: "",
       pagesHash: "page(s) · SHA-256",
       outputTitle: "Edited PDF",
     },
     fr: {
-      pdfLimit: "PDF · 100 Mo maximum",
+      pdfLimit: "",
       pagesHash: "page(s) · SHA-256",
       outputTitle: "PDF modifié",
     },

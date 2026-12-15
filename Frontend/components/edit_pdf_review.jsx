@@ -141,8 +141,7 @@ export default function EditPdfReview({ open, result, copy, onClose, onDownload 
     className="fixed inset-0 m-auto h-[92vh] w-[min(1200px,96vw)] max-w-none rounded-2xl border app-surface-strong p-0 app-text shadow-2xl backdrop:bg-black/70">
     <div className="flex h-full flex-col">
       <header className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
-        <div><h2 id="edit-pdf-review-title" className="font-semibold">{copy.previewTitle}</h2>
-          <p className="mt-1 text-xs app-text-muted">{copy.previewHelp}</p></div>
+        <div><h2 id="edit-pdf-review-title" className="font-semibold">{copy.previewTitle}</h2></div>
         <button type="button" autoFocus onClick={onClose} className="rounded-xl border app-surface px-3 py-2 text-sm">{copy.returnToEdit}</button>
       </header>
       {result?.operation_results?.some((entry) => entry.font_substituted) ?
