@@ -136,48 +136,157 @@ export default function EditPdfReview({ open, result, copy, onClose, onDownload 
 
   const ready = Boolean(file && verifiedResult === result && renderedPage === pageNumber && !error);
   const reviewedAllEdits = requiredPages.every((number) => visitedPages.has(number));
-  return <dialog ref={dialogRef} aria-labelledby="edit-pdf-review-title"
-    onCancel={(event) => { event.preventDefault(); onClose(); }}
-    className="fixed inset-0 m-auto h-[92vh] w-[min(1200px,96vw)] max-w-none rounded-2xl border app-surface-strong p-0 app-text shadow-2xl backdrop:bg-black/70">
-    <div className="flex h-full flex-col">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
-        <div><h2 id="edit-pdf-review-title" className="font-semibold">{copy.previewTitle}</h2></div>
-        <button type="button" autoFocus onClick={onClose} className="rounded-xl border app-surface px-3 py-2 text-sm">{copy.returnToEdit}</button>
-      </header>
-      {result?.operation_results?.some((entry) => entry.font_substituted) ?
-        <p role="status" className="border-b border-amber-400/30 px-4 py-2 text-sm">{copy.fontNotice}</p> : null}
-      {result?.operation_results?.some((entry) => entry.source_kind === "ocr") ?
-        <p role="status" className="border-b border-amber-400/30 px-4 py-2 text-sm">{copy.ocrNotice}</p> : null}
-      <div className="min-h-0 flex-1 overflow-auto bg-slate-900/20 p-4" aria-busy={!ready && !error}>
-        {error ? <div role="alert" className="m-5 rounded-xl border border-red-400/40 p-4 text-red-300">
-          <p>{error}</p><button type="button" onClick={() => setReviewAttempt((attempt) => attempt+1)} className="mt-3 rounded-lg border px-3 py-2 text-sm">{copy.retryReview}</button>
-        </div> : null}
-        {!ready && !error ? <p role="status" className="p-6 text-sm app-text-muted">{copy.loadingPdf}</p> : null}
-        <canvas ref={canvasRef} role="img" aria-label={`${copy.previewTitle} · ${copy.reviewPage} ${pageNumber}`}
-          className="mx-auto block bg-white" style={{ maxWidth:"100%", height:"auto", display:ready ? "block" : "none" }} />
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="edit-pdf-review-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      className="fixed inset-0 m-auto h-[92vh] w-[min(1200px,96vw)] max-w-none rounded-2xl border app-surface-strong p-0 app-text shadow-2xl backdrop:bg-black/70"
+    >
+      <div className="flex h-full flex-col">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
+          <div>
+            <h2 id="edit-pdf-review-title" className="font-semibold">
+              {copy.previewTitle}
+            </h2>
+            <p className="mt-1 text-xs app-text-muted">{copy.previewHelp}</p>
+          </div>
+          <button
+            type="button"
+            autoFocus
+            onClick={onClose}
+            className="rounded-xl border app-surface px-3 py-2 text-sm"
+          >
+            {copy.returnToEdit}
+          </button>
+        </header>
+        {result?.operation_results?.some((entry) => entry.font_substituted) ? (
+          <p
+            role="status"
+            className="border-b border-amber-400/30 px-4 py-2 text-sm"
+          >
+            {copy.fontNotice}
+          </p>
+        ) : null}
+        {result?.operation_results?.some(
+          (entry) => entry.source_kind === "ocr",
+        ) ? (
+          <p
+            role="status"
+            className="border-b border-amber-400/30 px-4 py-2 text-sm"
+          >
+            {copy.ocrNotice}
+          </p>
+        ) : null}
+        <div
+          className="min-h-0 flex-1 overflow-auto bg-slate-900/20 p-4"
+          aria-busy={!ready && !error}
+        >
+          {error ? (
+            <div
+              role="alert"
+              className="m-5 rounded-xl border border-red-400/40 p-4 text-red-300"
+            >
+              <p>{error}</p>
+              <button
+                type="button"
+                onClick={() => setReviewAttempt((attempt) => attempt + 1)}
+                className="mt-3 rounded-lg border px-3 py-2 text-sm"
+              >
+                {copy.retryReview}
+              </button>
+            </div>
+          ) : null}
+          {!ready && !error ? (
+            <p role="status" className="p-6 text-sm app-text-muted">
+              {copy.loadingPdf}
+            </p>
+          ) : null}
+          <canvas
+            ref={canvasRef}
+            role="img"
+            aria-label={`${copy.previewTitle} · ${copy.reviewPage} ${pageNumber}`}
+            className="mx-auto block bg-white"
+            style={{
+              maxWidth: "100%",
+              height: "auto",
+              display: ready ? "block" : "none",
+            }}
+          />
+        </div>
+        <footer className="flex flex-wrap items-center justify-between gap-3 border-t p-4">
+          <nav
+            aria-label={copy.reviewEditedPages}
+            className="flex w-full flex-wrap items-center gap-2"
+          >
+            <span className="text-xs app-text-muted">
+              {copy.reviewProgress}:{" "}
+              {
+                requiredPages.filter((number) => visitedPages.has(number))
+                  .length
+              }{" "}
+              / {requiredPages.length}
+            </span>
+            {requiredPages.map((number) => (
+              <button
+                key={number}
+                type="button"
+                disabled={!documentProxy}
+                aria-current={pageNumber === number ? "page" : undefined}
+                onClick={() => setPageNumber(number)}
+                className="rounded-lg border px-2 py-1 text-xs"
+              >
+                {visitedPages.has(number) ? "✓ " : ""}
+                {copy.reviewPage} {number}
+              </button>
+            ))}
+          </nav>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              aria-label={copy.previousPage}
+              disabled={!documentProxy || pageNumber <= 1}
+              onClick={() => setPageNumber((number) => number - 1)}
+              className="rounded-xl border app-surface px-3 py-2 text-sm"
+            >
+              ←
+            </button>
+            <span className="text-sm">
+              {copy.reviewPage} {pageNumber} /{" "}
+              {documentProxy?.numPages || result?.page_count || "…"}
+            </span>
+            <button
+              type="button"
+              aria-label={copy.nextPage}
+              disabled={!documentProxy || pageNumber >= documentProxy.numPages}
+              onClick={() => setPageNumber((number) => number + 1)}
+              className="rounded-xl border app-surface px-3 py-2 text-sm"
+            >
+              →
+            </button>
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xl border app-surface px-3 py-2 text-sm"
+            >
+              {copy.returnToEdit}
+            </button>
+            <button
+              type="button"
+              disabled={!ready || !reviewedAllEdits}
+              onClick={() => onDownload(file)}
+              className="rounded-xl bg-[var(--app-button-bg)] px-4 py-2 text-sm font-semibold text-[var(--app-button-text)] disabled:opacity-40"
+            >
+              {copy.approve}
+            </button>
+          </div>
+        </footer>
       </div>
-      <footer className="flex flex-wrap items-center justify-between gap-3 border-t p-4">
-        <nav aria-label={copy.reviewEditedPages} className="flex w-full flex-wrap items-center gap-2">
-          <span className="text-xs app-text-muted">{copy.reviewProgress}: {requiredPages.filter((number) => visitedPages.has(number)).length} / {requiredPages.length}</span>
-          {requiredPages.map((number) => <button key={number} type="button" disabled={!documentProxy}
-            aria-current={pageNumber === number ? "page" : undefined}
-            onClick={() => setPageNumber(number)} className="rounded-lg border px-2 py-1 text-xs">
-            {visitedPages.has(number) ? "✓ " : ""}{copy.reviewPage} {number}
-          </button>)}
-        </nav>
-        <div className="flex items-center gap-2">
-          <button type="button" aria-label={copy.previousPage} disabled={!documentProxy || pageNumber <= 1}
-            onClick={() => setPageNumber((number) => number-1)} className="rounded-xl border app-surface px-3 py-2 text-sm">←</button>
-          <span className="text-sm">{copy.reviewPage} {pageNumber} / {documentProxy?.numPages || result?.page_count || "…"}</span>
-          <button type="button" aria-label={copy.nextPage} disabled={!documentProxy || pageNumber >= documentProxy.numPages}
-            onClick={() => setPageNumber((number) => number+1)} className="rounded-xl border app-surface px-3 py-2 text-sm">→</button>
-        </div>
-        <div className="flex items-center gap-3">
-          <button type="button" onClick={onClose} className="rounded-xl border app-surface px-3 py-2 text-sm">{copy.returnToEdit}</button>
-          <button type="button" disabled={!ready || !reviewedAllEdits} onClick={() => onDownload(file)}
-            className="rounded-xl bg-[var(--app-button-bg)] px-4 py-2 text-sm font-semibold text-[var(--app-button-text)] disabled:opacity-40">{copy.approve}</button>
-        </div>
-      </footer>
-    </div>
-  </dialog>;
+    </dialog>
+  );
 }

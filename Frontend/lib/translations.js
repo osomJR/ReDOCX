@@ -2676,12 +2676,12 @@ export const compressPdfPageTranslations = {
 export const editPdfPageTranslations = {
   en: {
     back: "Back",
-    badge: "",
-    title: "",
+    badge: "PDF tools",
+    title: "Edit your PDF",
     description:
       "Add or remove text and images, draw, highlight, white out content, and place visual signatures.",
     uploadTitle: "Source PDF",
-    uploadHelp: "",
+    uploadHelp: "Allowed: .pdf only. Maximum 100 MB.",
     chooseFile: "Choose PDF",
     fileReady: "PDF selected and ready",
     removeFile: "Remove PDF",
@@ -2806,12 +2806,12 @@ export const editPdfPageTranslations = {
   },
   fr: {
     back: "Retour",
-    badge: "",
-    title: "",
+    badge: "Outils PDF",
+    title: "Modifier votre PDF",
     description:
       "Ajoutez ou supprimez du texte et des images, dessinez, surlignez, masquez du contenu et placez des signatures visuelles.",
     uploadTitle: "PDF source",
-    uploadHelp: "",
+    uploadHelp: "Autorisé : .pdf uniquement. Maximum 100 Mo.",
     chooseFile: "Choisir un PDF",
     fileReady: "PDF sélectionné et prêt",
     removeFile: "Supprimer le PDF",
@@ -4019,7 +4019,8 @@ export const editPdfVisualTranslations = {
       "Click detected text to edit it immediately, or drag around several words or lines.",
     removeInstruction:
       "Drag over the exact content to remove. The operation permanently changes that region in the output PDF.",
-    keyboardHelp: "",
+    keyboardHelp:
+      "Keyboard: arrows move, Shift + arrows resize, Delete removes, and Ctrl/Cmd + Z restores edits. Double-click text to type on the page.",
     currentPage: "Page",
     goToPage: "Go to page",
     previousPage: "Previous page",
@@ -4111,20 +4112,24 @@ export const editPdfVisualTranslations = {
       "This document exceeds the 2000-operation processing limit.",
     tooManyAssets:
       "A single edit request can include at most 25 image or signature files.",
-    layerHelp: "Comments, highlights and signatures stay above page content. Layer controls reorder within those groups.",
-    noSourceText: "Correct text requires selectable original text. Select a complete text run; use OCR first for scanned text.",
+    layerHelp:
+      "Comments, highlights and signatures stay above page content. Layer controls reorder within those groups.",
+    noSourceText:
+      "Correct text requires selectable original text. Select a complete text run; use OCR first for scanned text.",
     badPlacement: "Create a larger edit region inside the page.",
     removeFileConfirm: "Remove this PDF and discard all edits?",
     clearConfirm: "Discard all edits on this PDF?",
     visualWorkflow: "Visual editing workspace",
-    hiddenCoordinates: "",
+    hiddenCoordinates:
+      "Placement is captured automatically. Users never need to enter page coordinates.",
     selectedFile: "Selected PDF",
     changePdf: "Change PDF",
     readyToProcess:
       "Review the visual edits, then submit the document for processing.",
-    processingNote: "",
+    processingNote:
+      "This workspace shows draft placements. Check the generated PDF for final typography, rotation, fitting, layering and annotation appearance. Correct text verifies the original selectable text before replacement. Whiteout permanently removes selected content; selections crossing forms, annotations or partial vector graphics are rejected.",
     digitalSignatureWarning:
-      "Certificate-signed PDFs are rejected to protect signature validity. Edit an unsigned copy, then sign the finished PDF.",
+      "Certificate-signed PDFs are rejected to protect signature validity. Edit an unsigned copy, then sign the finished PDF. Visual signatures are not certificate-backed digital signatures.",
     verifiedOutput: "Verified output",
     preparingRequest: "Preparing and validating your edits…",
     secureProcessing: "Uploading and processing the PDF securely…",
@@ -4172,7 +4177,8 @@ export const editPdfVisualTranslations = {
       "Cliquez sur le texte détecté pour le modifier immédiatement, ou encadrez plusieurs mots ou lignes.",
     removeInstruction:
       "Faites glisser précisément sur le contenu à supprimer. L’opération modifie définitivement cette zone dans le PDF de sortie.",
-    keyboardHelp: "",
+    keyboardHelp:
+      "Clavier : les flèches déplacent, Maj + flèches redimensionne, Suppr retire et Ctrl/Cmd + Z restaure. Double-cliquez sur le texte pour saisir directement.",
     currentPage: "Page",
     goToPage: "Aller à la page",
     previousPage: "Page précédente",
@@ -4265,20 +4271,24 @@ export const editPdfVisualTranslations = {
     tooManyOperations: "Ce document dépasse la limite de 2000 opérations.",
     tooManyAssets:
       "Une demande peut contenir au maximum 25 images ou signatures.",
-    layerHelp: "Commentaires, surlignages et signatures restent au-dessus du contenu. Les commandes réorganisent les couches dans ces groupes.",
-    noSourceText: "La correction nécessite le texte original sélectionnable. Sélectionnez un segment complet ; utilisez d’abord l’OCR pour un scan.",
+    layerHelp:
+      "Commentaires, surlignages et signatures restent au-dessus du contenu. Les commandes réorganisent les couches dans ces groupes.",
+    noSourceText:
+      "La correction nécessite le texte original sélectionnable. Sélectionnez un segment complet ; utilisez d’abord l’OCR pour un scan.",
     badPlacement: "Créez une zone de modification plus grande dans la page.",
     removeFileConfirm: "Retirer ce PDF et supprimer toutes les modifications ?",
     clearConfirm: "Supprimer toutes les modifications de ce PDF ?",
     visualWorkflow: "Espace de modification visuelle",
-    hiddenCoordinates: "",
+    hiddenCoordinates:
+      "Le placement est enregistré automatiquement. Aucune coordonnée de page n’est demandée.",
     selectedFile: "PDF sélectionné",
     changePdf: "Changer de PDF",
     readyToProcess:
       "Vérifiez les modifications visuelles, puis envoyez le document.",
-    processingNote: "",
+    processingNote:
+      "Cet espace affiche un brouillon. Vérifiez le PDF généré pour la typographie, la rotation, les couches et les annotations. La correction vérifie le texte original. L’effacement blanc est permanent ; les zones traversant des formulaires, annotations ou graphiques vectoriels partiels sont refusées.",
     digitalSignatureWarning:
-      "Les PDF signés par certificat sont refusés pour préserver leur validité. Modifiez une copie non signée, puis signez le PDF final.",
+      "Les PDF signés par certificat sont refusés pour préserver leur validité. Modifiez une copie non signée, puis signez le PDF final. Une signature visuelle n’est pas une signature numérique par certificat.",
     verifiedOutput: "Sortie vérifiée",
     preparingRequest: "Préparation et validation de vos modifications…",
     secureProcessing: "Envoi et traitement sécurisé du PDF…",
@@ -6242,12 +6252,12 @@ export const pageRuntimeTranslations = {
   },
   editPdf: {
     en: {
-      pdfLimit: "",
+      pdfLimit: "PDF · 100 MB maximum",
       pagesHash: "page(s) · SHA-256",
       outputTitle: "Edited PDF",
     },
     fr: {
-      pdfLimit: "",
+      pdfLimit: "PDF · 100 Mo maximum",
       pagesHash: "page(s) · SHA-256",
       outputTitle: "PDF modifié",
     },
@@ -6271,7 +6281,8 @@ export const pageRuntimeTranslations = {
       batchReady: "Questions du lot prêtes",
       questionsParsedAcross: "questions analysées sur",
       parsedSummaryOne: "{questions} questions analysées dans {files} fichier.",
-      parsedSummaryMany: "{questions} questions analysées dans {files} fichiers.",
+      parsedSummaryMany:
+        "{questions} questions analysées dans {files} fichiers.",
     },
   },
   dataMask: {
@@ -6380,7 +6391,8 @@ export const pageRuntimeTranslations = {
       convertedFile: "Converted file",
       downloadReady: "Download ready",
       convertedReady: "Your converted file is ready to download.",
-      missingDownload: "Conversion finished, but the backend did not return a download URL.",
+      missingDownload:
+        "Conversion finished, but the backend did not return a download URL.",
       conversionResult: "Conversion result",
       batchResultsTitle: "Batch conversion results",
       batchOutputTitle: "Batch conversion output",
@@ -6396,7 +6408,8 @@ export const pageRuntimeTranslations = {
       convertedFile: "Fichier converti",
       downloadReady: "Téléchargement prêt",
       convertedReady: "Votre fichier converti est prêt à être téléchargé.",
-      missingDownload: "La conversion est terminée, mais le serveur n’a retourné aucune URL de téléchargement.",
+      missingDownload:
+        "La conversion est terminée, mais le serveur n’a retourné aucune URL de téléchargement.",
       conversionResult: "Résultat de conversion",
       batchResultsTitle: "Résultats de conversion par lot",
       batchOutputTitle: "Sortie de conversion par lot",
