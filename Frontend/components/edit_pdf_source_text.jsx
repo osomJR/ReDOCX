@@ -138,7 +138,9 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
   const maskY = Math.min(y,...corners.map((point) => point.y));
   const maskWidth = Math.max(x+rectangle.width*pageMetrics.width,...corners.map((point) => point.x))-maskX;
   const maskHeight = Math.max(y+originalHeight,...corners.map((point) => point.y))-maskY;
-  const overflow = draftHeight > limitHeight + 1;
+  // The PDF lays out baseline intervals and one final font size. The
+  // browser includes the final line's leading in scrollHeight as well.
+  const overflow = draftHeight - lineHeight + fontSize > limitHeight + 1;
   const fonts = (profile.fonts || []).filter(font => block.spans?.some(run => run.font_key === font.key) || font.key === block.font_key);
   const missingGlyph = fonts.length > 0 && Array.from(new Set(value)).some(character => {
     if (/\s/u.test(character)) return false;

@@ -24,6 +24,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, Protocol, Sequence
+import gc
 import hashlib
 import io
 import html
@@ -36,7 +37,7 @@ import shutil
 import unicodedata
 import uuid
 
-from .edit_safety import MAX_OUTPUT_BYTES, checkpoint, preflight, verify_addition, verify_region, EditCancelled
+from .edit_safety import MAX_OUTPUT_BYTES, checkpoint, preflight, verify_addition, verify_region, same_characters, EditCancelled
 from .edit_fonts import installed_font, font_program
 from .scan_text import erase_scan_words, recognize_lines, needs_ocr, ScanTextError
 
@@ -47,8 +48,8 @@ from pypdf.generic import (ArrayObject, ByteStringObject, ContentStream,
                            DictionaryObject, FloatObject, NameObject, NumberObject)
 
 from .source_text import (
-    SOURCE_OPERATIONS, prepare_source_operations, remove_source_text,
-    insert_source_text, _fonts, _font_name,
+    SOURCE_OPERATIONS, SourceTextError, prepare_source_operations, remove_source_text,
+    insert_source_text, glyph_bands, _fonts, _font_name,
 )
 
 
@@ -355,8 +356,12 @@ class PyMuPDFEditBackend:
                 self._highlight(page, rect, operation)
             elif op == "whiteout":
                 _guard_destructive_region(page, rect, include_annotations=True)
-                with verify_region(page, [rect], white=True):
-                    self._redact(page, rect, remove_text=True, remove_images=True,
+                chars = _text_characters(page)
+                targets = _selected_text(chars, rect, white=True)
+                with verify_region(page, [rect], white=True, text_targets=Counter(targets)):
+                    if targets:
+                        _remove_glyphs(page, chars, targets)
+                    self._redact(page, rect, remove_text=False, remove_images=True,
                                  remove_graphics=True, fill=(1, 1, 1), image_pixels=True)
             elif op == "add_signature":
                 self._add_signature(page, rect, operation, asset_resolver=asset_resolver, page_rotation=original_rotation)
@@ -466,7 +471,7 @@ class PyMuPDFEditBackend:
             rect.y1 - padding,
         )
         if content_rect.is_empty or content_rect.width <= 0 or content_rect.height <= 0:
-            raise ValueError("Text padding leaves no writable area inside the requested rectangle.")
+            raise SourceTextError("EDIT_TEXT_FIT", "Text padding leaves no writable area inside the requested rectangle.")
 
         inserted = False
         rendered_fonts = []
@@ -567,7 +572,7 @@ class PyMuPDFEditBackend:
                     raise RuntimeError("Inserted text verification failed: rendered glyphs were not copied faithfully.")
                 rendered_fonts = sorted({entry[3] for entry in rendered_page.get_fonts(full=True)})
         if not inserted:
-            raise ValueError("Text does not fit in this box at the allowed font size. Enlarge the box or enable shrink-to-fit.")
+            raise SourceTextError("EDIT_TEXT_FIT", "Text does not fit in this box at the allowed font size. Enlarge the box or enable shrink-to-fit.")
 
         if link_url:
             page.insert_link({"kind": fitz.LINK_URI, "from": rect, "uri": link_url})
@@ -776,10 +781,9 @@ class PyMuPDFEditBackend:
         _guard_destructive_region(page, rect, include_annotations=True)
         chars = _text_characters(page)
         images = _image_instances(page)
-        targets = [item for item in chars if fitz.Rect(item[1]).intersects(rect)] if remove_text else []
-        image_targets = [item for item in images if fitz.Rect(item[0]).intersects(rect)] if remove_images else []
-        if any(item[0].strip() and not (rect + (-0.5,-0.5,0.5,0.5)).contains(fitz.Rect(item[1])) for item in targets):
-            raise ValueError("Select the entire text, including the full height of each character.")
+        targets = _selected_text(chars, rect) if remove_text else []
+        intersecting_images = [item for item in images if fitz.Rect(item[0]).intersects(rect)] if remove_images else []
+        image_targets = [item for item in intersecting_images if _covers_object(rect, fitz.Rect(item[0]))]
         if remove_text and not remove_images and needs_ocr(page):
             native_rects = [fitz.Rect(trace["bbox"]) for trace in page.get_texttrace()
                             if trace.get("type") != 3 and float(trace.get("opacity", 1)) > 0]
@@ -787,34 +791,43 @@ class PyMuPDFEditBackend:
                 lines = recognize_lines(page, _render_digest(page), native_rects)
             except ScanTextError as exc:
                 if not targets or not any(box.intersects(rect) for box in native_rects):
-                    raise ValueError("Scanned text recognition is unavailable. Retry or use Whiteout.") from exc
+                    raise SourceTextError("SOURCE_OCR_UNAVAILABLE", "Scanned text recognition is unavailable. Retry or use Whiteout.") from exc
                 lines = []
             words = [fitz.Rect(word["rect"]) + (-.35, -.35, .35, .35)
                      for line in lines for word in line["words"] if fitz.Rect(word["rect"]).intersects(rect)]
             if words:
                 if any(word["confidence"] < 65 for line in lines for word in line["words"]
                        if fitz.Rect(word["rect"]).intersects(rect)):
-                    raise ValueError("OCR confidence is too low for automatic removal. Use explicit Whiteout.")
+                    raise SourceTextError("SOURCE_OCR_LOW_CONFIDENCE", "OCR confidence is too low for automatic removal. Use explicit Whiteout.")
                 if any(not rect.contains(word) for word in words):
-                    raise ValueError("Remove text requires selecting each recognized word completely.")
+                    raise SourceTextError("EDIT_TEXT_SELECTION", "Remove text requires selecting each recognized word completely.")
                 # Remove any original searchable OCR layer as well as the
                 # visible scan pixels. The source image stays outside words.
-                self._redact(page, rect, remove_text=True, remove_images=False, remove_graphics=False)
+                if targets:
+                    _remove_glyphs(page, chars, targets)
                 erase_scan_words(page, words)
-                if Counter(_text_characters(page)) != Counter(chars) - Counter(targets):
+                if not same_characters(Counter(_text_characters(page)), Counter(chars) - Counter(targets)):
                     raise RuntimeError("Scanned removal changed text outside the selected region.")
                 return len(targets) + len(words)
             if targets and not any(box.intersects(rect) for box in native_rects):
-                raise ValueError("no_target_found: the selection contains hidden OCR but no recognized visible scan words. Use Whiteout to remove artwork.")
-        if remove_images and any(not rect.contains(fitz.Rect(item[0])) for item in image_targets):
-            raise ValueError("Remove image requires selecting the complete image; use Whiteout to redact only part of an image.")
-        if not targets and not image_targets:
-            raise ValueError("no_target_found: the selected region contains no removable text or image of the requested type.")
-        self._redact(page, rect, remove_text=remove_text, remove_images=remove_images,
-                     remove_graphics=remove_graphics)
+                raise SourceTextError("EDIT_TEXT_SELECTION", "no_target_found: the selection contains hidden OCR but no recognized visible scan words. Use Whiteout to remove artwork.")
+        if intersecting_images and not image_targets:
+            raise SourceTextError("EDIT_IMAGE_SELECTION", "Remove image requires selecting the complete image; use Whiteout to redact only part of an image.")
+        if not any(char.strip() for char, _ in targets) and not image_targets:
+            raise SourceTextError("EDIT_IMAGE_SELECTION" if remove_images else "EDIT_TEXT_SELECTION",
+                                  "No removable content of the requested type was selected.")
+        if remove_text and not remove_images:
+            _remove_glyphs(page, chars, targets)
+        elif len(image_targets) < len(intersecting_images):
+            # Redacting this rectangle would also delete the watermark or
+            # background tiles behind the selected image.
+            _remove_layered_images(page, image_targets)
+        else:
+            self._redact(page, rect, remove_text=remove_text, remove_images=remove_images,
+                         remove_graphics=remove_graphics)
         expected_chars = Counter(chars) - Counter(targets)
         expected_images = Counter(images) - Counter(image_targets)
-        if Counter(_text_characters(page)) != expected_chars or Counter(_image_instances(page)) != expected_images:
+        if not same_characters(Counter(_text_characters(page)), expected_chars) or Counter(_image_instances(page)) != expected_images:
             raise RuntimeError("Removal verification failed: target content remains or unrelated text/images changed.")
         return len(targets) + len(image_targets)
 
@@ -829,7 +842,7 @@ class PyMuPDFEditBackend:
             for drawing in page.get_drawings():
                 box = fitz.Rect(drawing["rect"])
                 if box.intersects(rect) and not rect.contains(box):
-                    raise ValueError("Whiteout crosses a vector graphic extending outside the selection. Select the entire graphic.")
+                    raise SourceTextError("EDIT_WHITEOUT_SELECTION", "Whiteout crosses a vector graphic extending outside the selection. Select the entire graphic.")
         if remove_text:
             _strip_unicode_clusters(page, [rect])
         page.add_redact_annot(rect, fill=fill, cross_out=False)
@@ -851,11 +864,11 @@ class PyMuPDFEditBackend:
         annotations = [] if field_id else [annotation for annotation in (page.annots() or [])
                        if annotation.rect.intersects(rect) and _is_signature_annotation(annotation)]
         if not widgets and not annotations:
-            raise ValueError("no_target_found: select an entire unsigned signature field or ReDOCX signature. Flattened marks require explicit Whiteout.")
+            raise SourceTextError("EDIT_SIGNATURE_SELECTION", "no_target_found: select an entire unsigned signature field or ReDOCX signature. Flattened marks require explicit Whiteout.")
         if len(widgets) + len(annotations) != 1:
-            raise ValueError("Select exactly one signature field or visual signature before removing it.")
-        if any(not rect.contains(target.rect) for target in [*widgets, *annotations]):
-            raise ValueError("Select the entire signature before removing it.")
+            raise SourceTextError("EDIT_SIGNATURE_SELECTION", "Select exactly one signature field or visual signature before removing it.")
+        if any(not _covers_object(rect, target.rect) for target in [*widgets, *annotations]):
+            raise SourceTextError("EDIT_SIGNATURE_SELECTION", "Select the entire signature before removing it.")
         before = _page_snapshot(page)
         content_before = [page.parent.xref_stream(xref) for xref in page.get_contents()]
         expected_widgets = list(before["widgets"])
@@ -869,6 +882,11 @@ class PyMuPDFEditBackend:
                                    "vertices":annotation.vertices}))
         for widget in widgets:
             page.delete_widget(widget)
+        if widgets:
+            # PyMuPDF can retain the next field in a reference cycle after
+            # delete_widget(). Release it before reload_page(), which needs
+            # sole ownership of the native page.
+            gc.collect()
         for annotation in annotations:
             page.delete_annot(annotation)
         after = _page_snapshot(page)
@@ -1761,6 +1779,100 @@ def _text_characters(page: fitz.Page) -> list[tuple[str, tuple]]:
     return characters
 
 
+def _selected_text(chars, rect, *, white=False):
+    """Resolve a user's drag to glyphs, excluding grazed neighbouring rows."""
+    selected = []
+    for char, bounds in chars:
+        box = fitz.Rect(bounds)
+        if not box.intersects(rect):
+            continue
+        overlap = box & rect
+        coverage = min(overlap.width / box.width, overlap.height / box.height)
+        if rect.contains((box.tl + box.br) / 2) and coverage >= .5:
+            selected.append((char, bounds))
+        elif white and char.strip() and coverage > .3:
+            raise SourceTextError("EDIT_WHITEOUT_SELECTION", "Whiteout must fully cover each affected character.")
+    return selected
+
+
+def _remove_glyphs(page, chars, selected):
+    # A full rectangle can hit ascenders or descenders of an unselected line.
+    # Use isolated interior points and keep the independent post-edit checks.
+    others = list((Counter(chars) - Counter(selected)).elements())
+    extent = fitz.Rect(selected[0][1])
+    for _, box in selected[1:]:
+        extent |= fitz.Rect(box)
+    bands = glyph_bands(selected, extent, others)
+    for band in bands:
+        _guard_destructive_region(page, band, include_annotations=True)
+    _strip_unicode_clusters(page, bands)
+    for band in bands:
+        page.add_redact_annot(band, fill=None, cross_out=False)
+    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,
+                          graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                          text=fitz.PDF_REDACT_TEXT_REMOVE)
+
+
+def _covers_object(selection: fitz.Rect, target: fitz.Rect) -> bool:
+    # Normalized browser coordinates round-trip through PDF float32 storage.
+    # Allow only sub-pixel serialization noise, never a partial object.
+    return (selection + (-.002, -.002, .002, .002)).contains(target)
+
+
+def _remove_layered_images(page: fitz.Page, targets: list[tuple]) -> None:
+    """Detach fully selected image resources without changing shared streams."""
+    doc = page.parent
+    ambiguous = "Select a complete, independently placed image or use Whiteout."
+    remaining = Counter(targets)
+    selected, retained = set(), set()
+    for entry in page.get_image_info(xrefs=True):
+        key = (tuple(round(v, 3) for v in entry["bbox"]), bytes(entry["digest"]).hex())
+        xref = entry["xref"]
+        if remaining[key]:
+            selected.add(xref)
+            remaining[key] -= 1
+        else:
+            retained.add(xref)
+    if any(remaining.values()) or 0 in selected or selected & retained:
+        raise SourceTextError("EDIT_IMAGE_SELECTION", ambiguous)
+    # A resource may be inherited, shared across pages, used in a form or
+    # referenced by multiple names. Change only direct, unambiguous bindings.
+    names = {}
+    for entry in page.get_images(full=True):
+        xref, name, referencer = entry[0], entry[7], entry[9]
+        if xref not in selected:
+            continue
+        if referencer or xref in names or not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            raise SourceTextError("EDIT_IMAGE_SELECTION", ambiguous)
+        names[xref] = name
+    if set(names) != selected:
+        raise SourceTextError("EDIT_IMAGE_SELECTION", ambiguous)
+
+    def private_dictionary(parent: int, key: str) -> int:
+        kind, value = doc.xref_get_key(parent, key)
+        if kind == "xref":
+            value = doc.xref_object(int(value.split()[0]), compressed=True)
+        elif kind != "dict":
+            raise SourceTextError("EDIT_IMAGE_SELECTION", ambiguous)
+        clone = doc.get_new_xref()
+        doc.update_object(clone, value)
+        doc.xref_set_key(parent, key, f"{clone} 0 R")
+        return clone
+
+    resources = private_dictionary(page.xref, "Resources")
+    objects = private_dictionary(resources, "XObject")
+    # Keep the existing Do instructions valid. The empty form contains no
+    # image data. Full-save garbage collection drops now-unreferenced images.
+    empty = doc.get_new_xref()
+    doc.update_object(empty, "<</Type/XObject/Subtype/Form/BBox[0 0 1 1]/Resources<<>>>>")
+    doc.update_stream(empty, b"q Q")
+    for xref, name in names.items():
+        kind, value = doc.xref_get_key(objects, name)
+        if kind != "xref" or int(value.split()[0]) != xref:
+            raise SourceTextError("EDIT_IMAGE_SELECTION", ambiguous)
+        doc.xref_set_key(objects, name, f"{empty} 0 R")
+
+
 def _image_instances(page: fitz.Page) -> list[tuple]:
     return [(tuple(round(float(value), 3) for value in image["bbox"]), bytes(image["digest"]).hex())
             for image in page.get_textpage(flags=fitz.TEXT_PRESERVE_IMAGES).extractIMGINFO(hashes=True)]
@@ -1823,11 +1935,11 @@ def _guard_destructive_region(page: fitz.Page, rect: fitz.Rect, *, include_annot
     if any(annotation.type[0] == fitz.PDF_ANNOT_REDACT for annotation in (page.annots() or [])):
         raise ValueError("Resolve existing pending redaction annotations before editing this page.")
     if any(widget.rect.intersects(rect) for widget in (page.widgets() or [])):
-        raise ValueError("Content removal overlaps a form field. Move the selection to preserve the form.")
+        raise SourceTextError("EDIT_PROTECTED_REGION", "Content removal overlaps a form field. Move the selection to preserve the form.")
     if any(fitz.Rect(link["from"]).intersects(rect) for link in page.get_links()):
-        raise ValueError("Content removal overlaps a link annotation. Select content without links.")
+        raise SourceTextError("EDIT_PROTECTED_REGION", "Content removal overlaps a link annotation. Select content without links.")
     if include_annotations and any(annotation.rect.intersects(rect) for annotation in (page.annots() or [])):
-        raise ValueError("Whiteout overlaps an annotation. Remove the annotation explicitly first.")
+        raise SourceTextError("EDIT_PROTECTED_REGION", "The selection overlaps an annotation. Move the selection or remove the annotation first.")
 
 
 def _has_certificate_signature(pdf: fitz.Document) -> bool:

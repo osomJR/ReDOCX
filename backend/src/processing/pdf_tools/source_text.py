@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from .edit_safety import checkpoint
+from .edit_safety import checkpoint, overlaps_native_text, same_characters, subtract_characters
 from hashlib import sha256
 from io import BytesIO
 from math import atan2, degrees, hypot, isfinite
@@ -238,7 +238,12 @@ def source_blocks(page: fitz.Page, checksum: str, warnings: list[str] | None = N
             for line in lines
         ) or any(abs(a["bbox"][1] - b["bbox"][1]) > 1.6 * max(1, a["bbox"][3] - a["bbox"][1])
                  for a, b in zip(lines, lines[1:]))
-        if hard_break or any(fitz.Rect(raw_block["bbox"]).intersects(rect) for rect in protected):
+        # Short ragged lines (address, contact and form fields) are separate
+        # entries. Reflowing them as prose collapses them onto one baseline.
+        widths = [line["bbox"][2] - line["bbox"][0] for line in lines]
+        separate_entries = (len(widths) >= 2 and max(widths) < page.cropbox.width * .6
+                            and min(widths) < max(widths) * .8)
+        if hard_break or separate_entries or any(fitz.Rect(raw_block["bbox"]).intersects(rect) for rect in protected):
             # Protect only the line with the link/form/annotation. A linked
             # email address must not lock the user's separate name/address lines.
             raw_blocks.extend({**raw_block, "bbox":line["bbox"], "lines":[line]}
@@ -421,7 +426,9 @@ def source_blocks(page: fitz.Page, checksum: str, warnings: list[str] | None = N
                     blocks[-1].alignment = "right"
                 elif max(centers)-min(centers) < 1.5:
                     blocks[-1].alignment = "center"
-            elif len(lines) == 1 and abs(rect.x0+rect.width/2-page.cropbox.width/2) < 2:
+            elif (len(lines) == 1 and abs(rect.x0+rect.width/2-page.cropbox.width/2) < 2
+                  and not any(other["bbox"][2] <= rect.x0 and other["bbox"][1] < origin.y < other["bbox"][3]
+                              for other in raw_blocks)):
                 blocks[-1].alignment = "center"
             elif len(lines) > 2 and max(rights[:-1])-min(rights[:-1]) < 1 and max(lefts)-min(lefts) < 1:
                 blocks[-1].alignment = "justify"
@@ -441,6 +448,8 @@ def source_blocks(page: fitz.Page, checksum: str, warnings: list[str] | None = N
             raise SourceTextError("SOURCE_OCR_UNAVAILABLE", str(exc)) from exc
         if warnings is not None:
             warnings.append("SOURCE_OCR_UNAVAILABLE")
+    text_right = max((b.rect.x1 for b in blocks if b.source_kind == "native" and not b.hidden_text),
+                     default=0)
     for block in blocks:
         dx, dy = block.direction
         if abs(dy) < 0.01 and dx > 0:
@@ -448,8 +457,28 @@ def source_blocks(page: fitz.Page, checksum: str, warnings: list[str] | None = N
                      and abs(b.direction[1]) < 0.01 and b.rect.width > block.styles[0].size * 8]
             block.width = max([block.rect.width, *[p.rect.x1-block.rect.x0 for p in peers]])
             right = min(page.cropbox.width, block.rect.x0 + block.width)
+            right_aligned = []
+            if block.source_kind == "native" and block.alignment == "left" and block.line_count == 1:
+                # A tight extraction box is the width of the old glyphs, not
+                # the column. Allow a small correction within the existing
+                # text margin. Neighbouring columns still cap the width below.
+                right = max(right, min(text_right, page.cropbox.width,
+                                       block.rect.x1 + .5 * block.styles[0].size))
+                # Letterheads often store consecutive right-aligned lines
+                # as separate PDF objects. Keep their shared right margin.
+                if block.rect.x0 > page.cropbox.width / 2 and abs(block.rect.x1 - text_right) < .5:
+                    right_aligned = [other for other in blocks if other.source_kind == "native"
+                                     and other.line_count == 1 and other.direction == block.direction
+                                     and abs(other.rect.x1 - block.rect.x1) < .5
+                                     and abs(other.rect.x0 - block.rect.x0) > 2
+                                     and .6 * block.line_step < abs(other.origin.y - block.origin.y) < 1.5 * block.line_step]
             block.width = right - block.rect.x0
-            if block.alignment in {"center","right"}:
+            if right_aligned:
+                block.alignment = "right"
+                right = block.rect.x1
+                left = max(0, min(block.rect.x0, *(peer.rect.x0 for peer in right_aligned)) - .5 * block.styles[0].size)
+                block.width = right - left
+            elif block.alignment in {"center","right"}:
                 wide = [other.rect.width for other in blocks if other is not block
                         and other.rect.x0 <= block.rect.x0+block.rect.width/2 <= other.rect.x1]
                 block.width = max([block.width,*wide])
@@ -502,6 +531,7 @@ def _character_style(style: SourceStyle, character: str) -> SourceStyle:
 
 def _ocr_blocks(page: fitz.Page, checksum: str, lines: list[dict]) -> list[SourceBlock]:
     result = []
+    traces = page.get_texttrace() if lines else []
     artwork = []
     for drawing in page.get_drawings():
         padding = max(.25, (drawing.get("width") or 0) / 2)
@@ -530,6 +560,8 @@ def _ocr_blocks(page: fitz.Page, checksum: str, lines: list[dict]) -> list[Sourc
         protected |= any((fitz.Rect(link["from"]) * page.derotation_matrix).intersects(rectangle) for link in page.get_links())
         protected |= any(box.intersects(word) for box in artwork for word in words)
         reason = "SOURCE_PROTECTED_OBJECT" if protected else ("SOURCE_OCR_LOW_CONFIDENCE" if any(word["confidence"] < 65 for word in line["words"]) else "")
+        if not reason and overlaps_native_text(traces, words):
+            reason = "SOURCE_OVERLAPPING_TEXT"
         resolved_styles = []
         for character in text:
             try:
@@ -720,6 +752,20 @@ def _safe_text(value: str) -> str:
     return text
 
 
+def _collides_with_text(bounds, box, original):
+    if not bounds.intersects(box):
+        return False
+    # Tight body rows can share the ascent/descent margins of their font
+    # boxes. Permit only the original fringe, never a new intrusion.
+    if original is not None and original.y0 < box.y1 and original.y1 > box.y0:
+        overlap = bounds & box
+        if (overlap.height <= .22 * box.height
+                and overlap.y0 >= original.y0 - .1 and overlap.y1 <= original.y1 + .1
+                and overlap.x0 >= original.x0 - .1 and overlap.x1 <= original.x1 + .5 * box.height):
+            return False
+    return True
+
+
 def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksum: str) -> dict[int, SourcePlan]:
     pages: dict[int, dict[str, SourceBlock]] = {}
     plans: dict[int, SourcePlan] = {}
@@ -803,9 +849,14 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
             raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The edited text would leave the source page margins.")
         other_chars = [char for other in pages[number].values() if other is not block or kind == "insert_source_text"
                        for char in other.characters]
-        if runs and any(bounds.intersects(fitz.Rect(char[1])) for char in other_chars):
+        existing = block.rect if (kind == "edit_source_text" and block.source_kind == "native"
+                                  and block.direction == (1, 0) and not has_format) else None
+        if runs and any(_collides_with_text(bounds, fitz.Rect(char[1]), existing) for char in other_chars):
             raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The edited text would overlap existing document content.")
-        if runs and any(any(bounds.intersects(word) for word in other.scan_words) for other in pages[number].values()
+        if runs and any(any(bounds.intersects(word) and not (
+                            existing is not None and other.reason == "SOURCE_OCR_LOW_CONFIDENCE"
+                            and (existing + (-.05,-.05,.05,.05)).contains(bounds & word))
+                            for word in other.scan_words) for other in pages[number].values()
                         if other.source_kind == "ocr" and (other is not block or kind == "insert_source_text")):
             raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The edited text would overlap recognized scanned content.")
         if runs:
@@ -814,6 +865,15 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
             artwork = []
             for picture in page.get_image_info():
                 box = fitz.Rect(picture["bbox"])
+                # Tiled stationery and watermarks can be smaller than the page.
+                # Keep existing rows on their writing surface while protecting
+                # independent pictures, new insertions and vertical expansion.
+                if (existing is not None and box.intersects(existing)
+                        and box.get_area() >= .10 * page_bounds.get_area()
+                        and bounds.y0 >= existing.y0 - .5 and bounds.y1 <= existing.y1 + .5
+                        and sum(peer.source_kind == "native" and box.intersects(peer.rect)
+                                for peer in pages[number].values()) >= 3):
+                    continue
                 # A scan or existing full-page background is the writing surface.
                 if box.get_area() < .85 * page_bounds.get_area() and not (block.source_kind == "ocr" and box.contains(block.rect)):
                     artwork.append(box)
@@ -875,12 +935,16 @@ def _characters(page: fitz.Page) -> Counter:
 
 
 def _removal_bands(block: SourceBlock, others: list | None = None) -> list[fitz.Rect]:
+    return glyph_bands(block.characters, block.rect, others, block.direction)
+
+
+def glyph_bands(characters, rect, others, direction=(1, 0)) -> list[fitz.Rect]:
     """Find an owned point in each glyph; never bridge unrelated table cells."""
-    x0, y0, x1, y1 = block.rect
+    x0, y0, x1, y1 = rect
     other_boxes = [fitz.Rect(r) for _, r in (others or []) if
                    r[0] < x1 and r[1] < y1 and r[2] > x0 and r[3] > y0 and r[0] < r[2] and r[1] < r[3]]
     patches = []
-    for char, bounds in block.characters:
+    for char, bounds in characters:
         box = fitz.Rect(bounds)
         found = None
         for y in (0.5, 0.35, 0.65, 0.2, 0.8):
@@ -899,7 +963,7 @@ def _removal_bands(block: SourceBlock, others: list | None = None) -> list[fitz.
     # strip still cannot intersect an unselected glyph. Thousands of individual
     # redact annotations otherwise make ordinary multi-paragraph pages unusable.
     merged = []
-    dx, dy = block.direction
+    dx, dy = direction
     for patch in patches:
         found = False
         for index, prior in enumerate(merged):
@@ -935,9 +999,9 @@ def remove_source_text(page: fitz.Page, plan: SourcePlan, guard: Any) -> int:
             page.delete_link(current)
     before = _characters(page)
     selected = Counter((char,tuple(round(v,3) for v in rect)) for char,rect in plan.block.characters)
-    if selected - before:
+    others = subtract_characters(before, selected)
+    if others is None:
         raise SourceTextError("SOURCE_DOCUMENT_CHANGED", "The source paragraph changed before it could be edited.")
-    others = before - selected
     bands = _removal_bands(plan.block, list(others.elements()))
     for patch in bands:
         if any(fitz.Rect(other_rect).intersects(patch) for _,other_rect in others):
@@ -951,7 +1015,7 @@ def remove_source_text(page: fitz.Page, plan: SourcePlan, guard: Any) -> int:
         page.add_redact_annot(patch, fill=None, cross_out=False)
     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE,
                           text=fitz.PDF_REDACT_TEXT_REMOVE)
-    if _characters(page) != others:
+    if not same_characters(_characters(page), others):
         raise RuntimeError("Source text verification failed: surrounding characters changed.")
     plan.removed = sum(selected.values())
     return max(1, plan.removed)

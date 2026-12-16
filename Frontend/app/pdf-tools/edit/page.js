@@ -171,6 +171,15 @@ function fitRectangle(rectangle) {
   };
 }
 
+function resizeRectangle(rectangle, deltaX, deltaY) {
+  // Keep the top left fixed when the bottom right reaches a page edge.
+  return {
+    ...rectangle,
+    width: clamp(rectangle.width + deltaX, MIN_RECT_SIZE, 1 - rectangle.x),
+    height: clamp(rectangle.height + deltaY, MIN_RECT_SIZE, 1 - rectangle.y),
+  };
+}
+
 function isCurrentPageRender(rendered, expected) {
   return Boolean(
     rendered &&
@@ -486,7 +495,7 @@ function AssetPreview({ file, alt, className = "", fitMode = "contain" }) {
 function SignaturePad({ strokes, onChange, vt }) {
   const canvasRef = useRef(null);
   const activeStrokes = useRef(strokes || []);
-  const drawing = useRef(false);
+  const drawing = useRef(null);
 
   function redraw(nextStrokes = activeStrokes.current) {
     const canvas = canvasRef.current;
@@ -518,14 +527,15 @@ function SignaturePad({ strokes, onChange, vt }) {
   }
 
   function start(event) {
+    if (drawing.current !== null || event.button !== 0 || !event.isPrimary || activeStrokes.current.length >= 512) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    drawing.current = true;
+    drawing.current = event.pointerId;
     activeStrokes.current = [...activeStrokes.current, [pointFor(event)]];
   }
 
   function move(event) {
-    if (!drawing.current) return;
+    if (drawing.current !== event.pointerId) return;
     event.preventDefault();
     if (activeStrokes.current.length > 512 || activeStrokes.current.at(-1)?.length >= 33000) return;
     const next = [...activeStrokes.current];
@@ -535,8 +545,18 @@ function SignaturePad({ strokes, onChange, vt }) {
   }
 
   function finish(event) {
-    if (!drawing.current) return;
-    drawing.current = false;
+    if (drawing.current !== event.pointerId) return;
+    drawing.current = null;
+    const stroke = activeStrokes.current.at(-1);
+    const end = pointFor(event);
+    if (event.type !== "pointerup") {
+      activeStrokes.current = strokes || [];
+      redraw();
+      return;
+    }
+    if (stroke && stroke.length < 33000 && (end.x !== stroke.at(-1).x || end.y !== stroke.at(-1).y)) {
+      activeStrokes.current = [...activeStrokes.current.slice(0,-1), [...stroke, end]];
+    }
     if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -555,6 +575,7 @@ function SignaturePad({ strokes, onChange, vt }) {
         onPointerMove={move}
         onPointerUp={finish}
         onPointerCancel={finish}
+        onLostPointerCapture={finish}
         aria-label={vt.signaturePad}
       />
       <button
@@ -621,9 +642,16 @@ function OverlayItem({
       } ${selected ? "ring-2 ring-blue-500 ring-offset-1" : ""}`}
       style={{...style, overflow: ["draw","add_shape","add_comment"].includes(item.kind) ? "visible" : "hidden"}}
       onPointerDown={(event) => {
-        if (!interactive || editing) return;
+        if (!interactive || editing || event.button !== 0 || event.isPrimary === false) return;
+        event.currentTarget.focus({ preventScroll: true });
         onSelect(item.id);
         onMoveStart(event, item);
+      }}
+      onDoubleClick={(event) => {
+        if (!interactive || editing || item.kind !== "add_text" || event.target.closest("button")) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onStartTextEdit(item.id);
       }}
       onKeyDown={(event) => {
         if (event.target !== event.currentTarget || !interactive || editing || event.isComposing) return;
@@ -686,12 +714,6 @@ function OverlayItem({
             ref={node => fitDraft(node, item, pagePointScale)}
             style={textStyle}
             title={vt.inlineEdit}
-            onDoubleClick={(event) => {
-              if (!interactive) return;
-              event.preventDefault();
-              event.stopPropagation();
-              onStartTextEdit(item.id);
-            }}
           >
             {item.text || (item.kind === "replace_text" ? vt.replacementText : vt.insertedText)}
           </div>
@@ -917,7 +939,6 @@ function EditInspector({
             <textarea
               value={item.text}
               rows={4}
-              autoFocus
               onChange={(event) => onUpdate({ text: event.target.value })}
               className="mt-2 w-full rounded-2xl border app-surface px-4 py-3 app-text"
             />
@@ -1781,6 +1802,7 @@ function EditWorkspace({sourceOwnerKey}) {
   const signatureImageInputRef = useRef(null);
   const canvasRef = useRef(null);
   const overlayRef = useRef(null);
+  const viewportRef = useRef(null);
   const renderTaskRef = useRef(null);
   const interactionRef = useRef(null);
   const inlineEditSnapshotRef = useRef(null);
@@ -2179,11 +2201,7 @@ function EditWorkspace({sourceOwnerKey}) {
       current.map((candidate) => {
         if (candidate.id !== item.id) return candidate;
         const rectangle = resize
-          ? fitRectangle({
-              ...candidate.rectangle,
-              width: candidate.rectangle.width + deltaX,
-              height: candidate.rectangle.height + deltaY,
-            })
+          ? resizeRectangle(candidate.rectangle, deltaX, deltaY)
           : fitRectangle({
               ...candidate.rectangle,
               x: candidate.rectangle.x + deltaX,
@@ -2530,9 +2548,28 @@ function EditWorkspace({sourceOwnerKey}) {
       !canEditRenderedPage() ||
       !overlayRef.current ||
       event.target !== overlayRef.current ||
-      tool === "select" || tool === "pan" || interactionRef.current || event.isPrimary === false || event.button !== 0
+      interactionRef.current || event.isPrimary === false || event.button !== 0
     )
       return;
+    if (tool === "select") {
+      setSelectedId(null);
+      setFocusedSourceId(null);
+      return;
+    }
+    if (tool === "pan") {
+      // Keep browser scrolling and pinch gestures for touch. Mouse and pen
+      // use viewport coordinates because the PDF moves during the drag.
+      const viewport = viewportRef.current;
+      if (!viewport || event.pointerType === "touch") return;
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      interactionRef.current = {
+        type: "pan", pointerId: event.pointerId, renderRevision: pageRenderRevisionRef.current,
+        startX: event.clientX, startY: event.clientY,
+        left: viewport.scrollLeft, top: viewport.scrollTop,
+      };
+      return;
+    }
     event.preventDefault();
     if (tool === "edit_text") {
       if (!sourceProfile || sourceLoading) return;
@@ -2591,6 +2628,14 @@ function EditWorkspace({sourceOwnerKey}) {
       return;
     }
     event.preventDefault();
+    if (interaction.type === "pan") {
+      const viewport = viewportRef.current;
+      if (viewport) {
+        viewport.scrollLeft = interaction.left + interaction.startX - event.clientX;
+        viewport.scrollTop = interaction.top + interaction.startY - event.clientY;
+      }
+      return;
+    }
     const point = normalizedPoint(event, overlayRef.current);
 
     if (interaction.type === "rect-new") {
@@ -2625,11 +2670,9 @@ function EditWorkspace({sourceOwnerKey}) {
       return;
     }
     if (interaction.type === "resize") {
-      const nextRectangle = fitRectangle({
-        ...interaction.original,
-        width: interaction.original.width + point.x - interaction.start.x,
-        height: interaction.original.height + point.y - interaction.start.y,
-      });
+      const nextRectangle = resizeRectangle(
+        interaction.original, point.x - interaction.start.x, point.y - interaction.start.y,
+      );
       setItemsWithoutHistory((current) =>
         current.map((item) =>
           item.id === interaction.itemId
@@ -3166,7 +3209,7 @@ function EditWorkspace({sourceOwnerKey}) {
                     </div>
                   </div>
 
-                  <div className="h-[min(75dvh,760px)] min-h-[320px] overflow-auto bg-slate-950/25 p-3 md:p-5">
+                  <div ref={viewportRef} className="h-[min(75dvh,760px)] min-h-[320px] overflow-auto bg-slate-950/25 p-3 md:p-5">
                     {pdfLoading ? (
                       <div className="flex h-full items-center justify-center gap-3 text-sm app-text-muted">
                         <Loader2 className="h-5 w-5 animate-spin" />
@@ -3213,7 +3256,7 @@ function EditWorkspace({sourceOwnerKey}) {
                             ref={overlayRef}
                             style={{touchAction: tool === "pan" ? "auto" : "none"}}
                             className={`absolute inset-0 ${
-                              tool === "select"
+                              tool === "pan" ? "cursor-grab active:cursor-grabbing" : tool === "select"
                                 ? "cursor-default"
                                 : "cursor-crosshair"
                             }`}

@@ -81,6 +81,19 @@ const COPY = {
     SOURCE_TEXT_UNCHANGED:
       "Make a change on the document before generating a preview.",
     SOURCE_UNSAFE_TEXT: "This text contains an unsupported control character.",
+    EDIT_TEXT_FIT:
+      "The added text does not fit. Enlarge the box, reduce the font size or enable shrink-to-fit.",
+    EDIT_TEXT_SELECTION:
+      "Select complete words on the original page. Keep nearby text and pictures outside the selection.",
+    EDIT_IMAGE_SELECTION:
+      "Select a whole image on the original page. Use Whiteout for part of an image or a mark embedded in a scan.",
+    EDIT_SIGNATURE_SELECTION:
+      "Select one entire ReDOCX signature or unsigned signature field. Use Whiteout for a flattened mark.",
+    EDIT_WHITEOUT_SELECTION:
+      "Adjust the Whiteout box to cover the whole target without cutting through nearby text or graphics.",
+    EDIT_WHITEOUT_EMPTY: "The selected area is already white. Select visible content to erase.",
+    EDIT_PROTECTED_REGION:
+      "The selection crosses a link, form field, annotation or graphic. Move or resize it to avoid that object.",
   },
   fr: {
     formatting: "Mise en forme du paragraphe",
@@ -161,6 +174,19 @@ const COPY = {
     SOURCE_TEXT_UNCHANGED: "Modifiez le document avant de générer un aperçu.",
     SOURCE_UNSAFE_TEXT:
       "Ce texte contient un caractère de contrôle non pris en charge.",
+    EDIT_TEXT_FIT:
+      "Le texte ajouté ne tient pas dans le bloc. Agrandissez le bloc, réduisez la police ou activez l’ajustement automatique.",
+    EDIT_TEXT_SELECTION:
+      "Sélectionnez des mots entiers sur la page d’origine. Évitez le texte et les images à proximité.",
+    EDIT_IMAGE_SELECTION:
+      "Sélectionnez une image entière sur la page d’origine. Utilisez le masquage blanc pour une partie de l’image ou une marque intégrée à un scan.",
+    EDIT_SIGNATURE_SELECTION:
+      "Sélectionnez une seule signature ReDOCX complète ou un champ de signature non signé. Utilisez le masquage blanc pour une signature aplatie.",
+    EDIT_WHITEOUT_SELECTION:
+      "Ajustez le masquage blanc pour couvrir toute la zone voulue sans couper le texte ou les graphiques voisins.",
+    EDIT_WHITEOUT_EMPTY: "La zone sélectionnée est déjà blanche. Sélectionnez du contenu visible à effacer.",
+    EDIT_PROTECTED_REGION:
+      "La sélection chevauche un lien, un champ, une annotation ou un graphique. Déplacez-la ou redimensionnez-la pour éviter cet élément.",
   },
 };
 
