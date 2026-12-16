@@ -1,6 +1,10 @@
 "use client";
 
-import { fetchReDOCXDownload } from "@/lib/direct_download_client";
+import ProductionOutputActions from "@/components/edit_pdf_actions";
+import EditPdfDrafts from "@/components/edit_pdf_drafts";
+import { editCopy } from "@/lib/edit_pdf_copy";
+import { layer, canonicalRectangle, validateEditPayload, supportedSourceFormat } from "@/lib/edit_pdf_transport";
+import { submitEdit, editFailure, useEditLeaveGuard } from "@/lib/edit_pdf_requests";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -22,7 +26,7 @@ import {
   PenLine,
   Plus,
   Redo2,
-  Replace,
+  Hand,
   RotateCcw,
   Square,
   Trash2,
@@ -33,18 +37,10 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { ChevronDown, Printer, Share2, Users } from "lucide-react";
+
 import { useAccount } from "@/components/account_provider";
 import { useLanguage } from "@/components/language_provider";
 import { normalizeAnalyzerArtifactUrl, postAnalyzerFeature } from "@/lib/api_client";
-import {
-  getMyOrganizations,
-  getOrganization,
-  createConversation,
-  sendConversationAttachment,
-  forwardConversationMessage,
-} from "@/lib/api_client";
-import { buildAnalyzerArtifactUrl } from "@/lib/api_client";
 import { createEditPdfDocumentSession, editPdfCanvasScale } from "@/lib/edit_pdf_document";
 import SourceTextBlock, { SourceTextInspector } from "@/components/edit_pdf_source_text";
 import EditPdfReview from "@/components/edit_pdf_review";
@@ -55,9 +51,7 @@ import {
 import {
   editPdfPageTranslations,
   editPdfVisualTranslations,
-  processedOutputActionTranslations,
   resolveErrorMessage,
-  resolveErrorTranslationKey,
   getPageRuntimeCopy,
 } from "@/lib/translations";
 import AppSidebarLayout from "@/components/app_sidebar";
@@ -67,7 +61,6 @@ import {
   validateBrowserUpload,
 } from "@/lib/secure_upload_policy";
 
-const FEATURE_PATH = "pdf/edit";
 const BASE_RENDER_SCALE = 1.25;
 const MIN_RECT_SIZE = 0.012;
 const MAX_HISTORY = 60;
@@ -78,6 +71,7 @@ const TOOL_DEFINITIONS = [
   { id: "edit_text", label: "editText", icon: Type, group: "addAndMarkTools" },
   { id: "add_text", label: "addText", icon: Plus, group: "addAndMarkTools" },
   { id: "remove_text", label: "removeText", icon: Trash2, group: "removeTools" },
+  { id: "pan", label: "pan", icon: Hand, group: "addAndMarkTools" },
   { id: "select", label: "select", icon: MousePointer2, group: "addAndMarkTools" },
   { id: "add_shape", label: "shape", icon: Square, group: "addAndMarkTools" },
   { id: "add_comment", label: "comment", icon: MessageSquareText, group: "addAndMarkTools" },
@@ -126,13 +120,6 @@ function normalizeArtifactUrl(url) {
   return normalizeAnalyzerArtifactUrl(url);
 }
 
-function inlineArtifactUrl(url) {
-  const normalized = normalizeArtifactUrl(url);
-  if (!normalized || /^https?:\/\//i.test(normalized)) return normalized;
-  if (!normalized.startsWith("/api/analyzer/artifacts/")) return normalized;
-  return `${normalized}${normalized.includes("?") ? "&" : "?"}disposition=inline`;
-}
-
 function uid(prefix = "op") {
   return `${prefix}_${Date.now()}_${Math.random().toString(16).slice(2)}`;
 }
@@ -169,8 +156,7 @@ function validRectangle(rectangle) {
     rectangle.height >= MIN_RECT_SIZE &&
     rectangle.x >= 0 &&
     rectangle.y >= 0 &&
-    rectangle.x + rectangle.width <= 1.000001 &&
-    rectangle.y + rectangle.height <= 1.000001
+    Boolean(canonicalRectangle(rectangle))
   );
 }
 
@@ -216,135 +202,6 @@ function imagePreviewStyle(item, pageMetrics) {
   };
 }
 
-function multiplyTransforms(left, right) {
-  return [
-    left[0] * right[0] + left[2] * right[1],
-    left[1] * right[0] + left[3] * right[1],
-    left[0] * right[2] + left[2] * right[3],
-    left[1] * right[2] + left[3] * right[3],
-    left[0] * right[4] + left[2] * right[5] + left[4],
-    left[1] * right[4] + left[3] * right[5] + left[5],
-  ];
-}
-
-function normalizedTextRuns(textContent, viewport) {
-  if (!textContent?.items?.length || !viewport?.width || !viewport?.height) return [];
-  const styles = textContent.styles || {};
-  return textContent.items.flatMap((item, index) => {
-    const text = String(item?.str || "");
-    if (!text.trim() || !Array.isArray(item.transform)) return [];
-    const transform = multiplyTransforms(viewport.transform, item.transform);
-    const angle = Math.atan2(transform[1], transform[0]);
-    const width = Math.max(1, Math.abs(Number(item.width || 0) * viewport.scale));
-    const height = Math.max(1, Math.hypot(transform[2], transform[3]));
-    const baseline = { x: transform[4], y: transform[5] };
-    const direction = { x: Math.cos(angle) * width, y: Math.sin(angle) * width };
-    const ascent = {
-      x: Math.sin(angle) * height,
-      y: -Math.cos(angle) * height,
-    };
-    const points = [
-      baseline,
-      { x: baseline.x + direction.x, y: baseline.y + direction.y },
-      { x: baseline.x + ascent.x, y: baseline.y + ascent.y },
-      {
-        x: baseline.x + direction.x + ascent.x,
-        y: baseline.y + direction.y + ascent.y,
-      },
-    ];
-    const left = clamp(Math.min(...points.map((point) => point.x)) / viewport.width, 0, 1);
-    const top = clamp(Math.min(...points.map((point) => point.y)) / viewport.height, 0, 1);
-    const right = clamp(Math.max(...points.map((point) => point.x)) / viewport.width, 0, 1);
-    const bottom = clamp(Math.max(...points.map((point) => point.y)) / viewport.height, 0, 1);
-    if (right <= left || bottom <= top) return [];
-
-    const style = styles[item.fontName] || {};
-    const fontDescriptor = `${item.fontName || ""} ${style.fontFamily || ""}`;
-    const sourceFontSize = Math.hypot(item.transform[2], item.transform[3]);
-    const family = /courier|mono/i.test(fontDescriptor)
-      ? "Courier"
-      : /times/i.test(fontDescriptor) || (/serif/i.test(fontDescriptor) && !/sans/i.test(fontDescriptor))
-        ? "Times-Roman"
-        : "Helvetica";
-    return [
-      {
-        id: `pdf-text-${index}`,
-        text,
-        hasEOL: Boolean(item.hasEOL),
-        rectangle: {
-          x: left,
-          y: top,
-          width: right - left,
-          height: bottom - top,
-        },
-        fontSize: clamp(
-          Number.isFinite(sourceFontSize) && sourceFontSize > 0
-            ? Math.round(sourceFontSize * 10) / 10
-            : 12,
-          4,
-          144,
-        ),
-        fontFamily: family,
-        bold: /bold|black|heavy/i.test(fontDescriptor),
-        italic: /italic|oblique/i.test(fontDescriptor),
-      },
-    ];
-  });
-}
-
-function rectangleIntersection(first, second) {
-  const left = Math.max(first.x, second.x);
-  const top = Math.max(first.y, second.y);
-  const right = Math.min(first.x + first.width, second.x + second.width);
-  const bottom = Math.min(first.y + first.height, second.y + second.height);
-  return {
-    width: Math.max(0, right - left),
-    height: Math.max(0, bottom - top),
-  };
-}
-
-function textDefaultsForRectangle(textRuns, rectangle) {
-  const selected = (textRuns || [])
-    .filter((run) => {
-      const intersection = rectangleIntersection(run.rectangle, rectangle);
-      if (!intersection.width || !intersection.height) return false;
-      const intersectionArea = intersection.width * intersection.height;
-      const runArea = run.rectangle.width * run.rectangle.height;
-      return runArea > 0 && intersectionArea / runArea >= 0.18;
-    })
-    .sort((first, second) => {
-      const lineTolerance = Math.max(first.rectangle.height, second.rectangle.height) * 0.6;
-      if (Math.abs(first.rectangle.y - second.rectangle.y) > lineTolerance) {
-        return first.rectangle.y - second.rectangle.y;
-      }
-      return first.rectangle.x - second.rectangle.x;
-    });
-  if (!selected.length) return {};
-
-  let text = "";
-  selected.forEach((run, index) => {
-    if (index) {
-      const previous = selected[index - 1];
-      const lineTolerance = Math.max(previous.rectangle.height, run.rectangle.height) * 0.6;
-      const newLine =
-        previous.hasEOL ||
-        Math.abs(previous.rectangle.y - run.rectangle.y) > lineTolerance;
-      if (newLine) text += "\n";
-      else if (!/[\s-]$/.test(text) && !/^[,.;:!?%)\]}]/.test(run.text)) text += " ";
-    }
-    text += run.text;
-  });
-
-  const primary = selected[0];
-  return {
-    text,
-    fontSize: primary.fontSize,
-    fontFamily: primary.fontFamily,
-    bold: primary.bold,
-    italic: primary.italic,
-  };
-}
-
 function textItemStyle(item, pageMetrics) {
   const pagePointScale = pageMetrics?.pdfWidth
     ? pageMetrics.width / pageMetrics.pdfWidth
@@ -358,12 +215,11 @@ function textItemStyle(item, pageMetrics) {
     .join(" ");
   return {
     color: item.colorHex,
-    fontFamily:
-      item.fontFamily === "Times-Roman"
-        ? '"Times New Roman", Times, serif'
-        : item.fontFamily === "Courier"
-          ? '"Courier New", Courier, monospace'
-          : "Helvetica, Arial, sans-serif",
+    fontFamily: ({
+      "Times-Roman": '"Times New Roman", Times, serif', Courier: '"Courier New", Courier, monospace',
+      Helvetica: "Helvetica, Arial, sans-serif", Carlito: "Carlito, Calibri, sans-serif",
+      Caladea: "Caladea, Cambria, serif", "Noto Serif": '"Noto Serif", serif',
+    })[item.fontFamily] || JSON.stringify(String(item.fontFamily || "Helvetica")) + ", sans-serif",
     fontSize: `${textSize}px`,
     fontWeight: item.bold ? 700 : 400,
     fontStyle: item.italic ? "italic" : "normal",
@@ -372,17 +228,34 @@ function textItemStyle(item, pageMetrics) {
     lineHeight: item.lineHeight || 1.2,
     opacity: item.opacity ?? 1,
     boxSizing: "border-box",
-    backgroundColor: item.backgroundColorHex || "transparent",
-    border:
-      item.borderColorHex && item.borderWidth > 0
-        ? `${Math.max(1, item.borderWidth * pagePointScale)}px solid ${item.borderColorHex}`
-        : "none",
+    backgroundColor: "transparent",
+    border: "none",
     padding: `${Math.max(0, (item.padding ?? 1.5) * pagePointScale)}px`,
     whiteSpace: "pre-wrap",
     overflowWrap: "anywhere",
-    transform: item.rotation ? `rotate(${-item.rotation}deg)` : undefined,
-    transformOrigin: "center",
+    ...imagePreviewStyle(item, pageMetrics),
   };
+}
+
+function alphaColor(hex, opacity) {
+  return /^#[0-9a-f]{6}$/i.test(hex || "")
+    ? hex + Math.round(clamp(opacity ?? 1,0,1)*255).toString(16).padStart(2,"0") : "transparent";
+}
+
+function fitDraft(node, item, scale) {
+  if (!node || !item.autoFit || !item.text) return;
+  let high = item.fontSize * scale;
+  let low = Math.min(item.minimumFontSize || 4, item.fontSize) * scale;
+  node.style.fontSize = high + "px";
+  const fits = () => node.scrollWidth <= node.clientWidth + 1 && node.scrollHeight <= node.clientHeight + 1;
+  if (fits()) return;
+  for (let i = 0; i < 8; i++) {
+    const size = (low + high) / 2;
+    node.style.fontSize = size + "px";
+    if (fits()) low = size;
+    else high = size;
+  }
+  node.style.fontSize = low + "px";
 }
 
 function strokesToSvgPath(strokes) {
@@ -412,6 +285,7 @@ function drawingFromPagePoints(pagePoints) {
     width: Math.max(MIN_RECT_SIZE, maxX - minX),
     height: Math.max(MIN_RECT_SIZE, maxY - minY),
   };
+  Object.assign(rectangle, fitRectangle(rectangle));
   const strokes = [
     pagePoints.map((point) => ({
       x: clamp((point.x - rectangle.x) / rectangle.width, 0, 1),
@@ -453,10 +327,6 @@ function strokesToPngFile(strokes, filename) {
       resolve(new File([blob], filename, { type: "image/png" }));
     }, "image/png");
   });
-}
-
-function isAnnotationItem(item) {
-  return ["add_comment", "highlight", "add_signature"].includes(item.kind);
 }
 
 function itemLabel(item, vt) {
@@ -624,7 +494,7 @@ function SignaturePad({ strokes, onChange, vt }) {
     if (!canvas || !context) return;
     context.clearRect(0, 0, canvas.width, canvas.height);
     context.strokeStyle = "#111111";
-    context.lineWidth = 5;
+    context.lineWidth = 7;
     context.lineCap = "round";
     context.lineJoin = "round";
     for (const stroke of nextStrokes || []) {
@@ -657,6 +527,7 @@ function SignaturePad({ strokes, onChange, vt }) {
   function move(event) {
     if (!drawing.current) return;
     event.preventDefault();
+    if (activeStrokes.current.length > 512 || activeStrokes.current.at(-1)?.length >= 33000) return;
     const next = [...activeStrokes.current];
     next[next.length - 1] = [...next[next.length - 1], pointFor(event)];
     activeStrokes.current = next;
@@ -677,9 +548,9 @@ function SignaturePad({ strokes, onChange, vt }) {
       <p className="text-sm font-medium app-text">{vt.signaturePad}</p>
       <canvas
         ref={canvasRef}
-        width="900"
-        height="240"
-        className="mt-2 h-40 w-full touch-none rounded-2xl border bg-white cursor-crosshair"
+        width="1200"
+        height="360"
+        className="mt-2 h-auto aspect-[10/3] w-full touch-none rounded-2xl border bg-white cursor-crosshair"
         onPointerDown={start}
         onPointerMove={move}
         onPointerUp={finish}
@@ -697,1184 +568,15 @@ function SignaturePad({ strokes, onChange, vt }) {
   );
 }
 
-function actionFileExtension(filename = "") {
-  const value = String(filename || "");
-  const lastDot = value.lastIndexOf(".");
-  if (lastDot === -1) return "";
-  return value.slice(lastDot).toLowerCase();
-}
-
-const TEAM_SHARE_MAX_FILE_BYTES = 20 * 1024 * 1024;
-const TEAM_SHARE_MAX_RECIPIENTS = 50;
-const OFFICE_PRINT_EXTENSIONS = new Set([".docx", ".xlsx", ".pptx"]);
-const TEXT_PRINT_EXTENSIONS = new Set([".txt", ".csv", ".json", ".md"]);
-const IMAGE_PRINT_EXTENSIONS = new Set([".jpg", ".jpeg", ".png"]);
-const TEAM_SHARE_ALLOWED_EXTENSIONS = new Set([
-  ".pdf",
-  ".docx",
-  ".xlsx",
-  ".pptx",
-  ".txt",
-  ".csv",
-  ".md",
-  ".json",
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".mp3",
-  ".mp4",
-  ".mov",
-  ".mkv",
-]);
-const OUTPUT_ACTION_COPY = processedOutputActionTranslations;
-
-function actionFirstString(values = []) {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return "";
-}
-
-function sanitizeSharedFilename(value = "") {
-  const normalized = String(value || "")
-    .normalize("NFKC")
-    .replace(/[\\/\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "_")
-    .trim()
-    .slice(0, 180);
-
-  return normalized || "redocx-output";
-}
-
-function mimeTypeForFilename(filename = "") {
-  switch (actionFileExtension(filename)) {
-    case ".pdf":
-      return "application/pdf";
-    case ".docx":
-      return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-    case ".xlsx":
-      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-    case ".pptx":
-      return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-    case ".csv":
-      return "text/csv";
-    case ".json":
-      return "application/json";
-    case ".txt":
-    case ".md":
-      return "text/plain";
-    case ".jpg":
-    case ".jpeg":
-      return "image/jpeg";
-    case ".png":
-      return "image/png";
-    case ".zip":
-      return "application/zip";
-    default:
-      return "application/octet-stream";
-  }
-}
-
-function actionDownloadFilenameFromUrl(url = "") {
-  try {
-    return (
-      new URL(
-        String(url || ""),
-        typeof window !== "undefined" ? window.location.origin : "http://local",
-      ).searchParams.get("download_name") || ""
-    );
-  } catch {
-    return "";
-  }
-}
-
-function normalizeOutputArtifact({
-  artifactUrl = "",
-  storageKey = "",
-  filename = "",
-  contentType = "",
-} = {}) {
-  const normalizedStorageKey = actionFirstString([storageKey]);
-  const normalizedUrl =
-    normalizeAnalyzerArtifactUrl(actionFirstString([artifactUrl])) ||
-    buildAnalyzerArtifactUrl(normalizedStorageKey);
-
-  if (!normalizedUrl) return null;
-
-  const resolvedFilename = sanitizeSharedFilename(
-    actionFirstString([filename, actionDownloadFilenameFromUrl(normalizedUrl)]) ||
-      "redocx-output",
-  );
-
-  return {
-    url: normalizedUrl,
-    storageKey: normalizedStorageKey,
-    filename: resolvedFilename,
-    contentType: actionFirstString([
-      contentType,
-      mimeTypeForFilename(resolvedFilename),
-    ]),
-    key: `${normalizedUrl}|${resolvedFilename}`,
-  };
-}
-
-function textOutputKey(text = "") {
-  let hash = 2166136261;
-  const value = String(text || "");
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16);
-}
-
-function normalizeTextOutputArtifact(textContent = "", textFilename = "") {
-  const text = String(textContent || "");
-  if (!text.trim()) return null;
-  const filename = sanitizeSharedFilename(textFilename || "redocx-output.txt");
-  return {
-    url: "",
-    storageKey: "",
-    filename,
-    contentType: mimeTypeForFilename(filename) || "text/plain",
-    textContent: text,
-    key: `text:${filename}:${text.length}:${textOutputKey(text)}`,
-  };
-}
-
-function collectDownloadableArtifacts(value) {
-  const artifacts = [];
-  const seenObjects = new WeakSet();
-  const seenArtifacts = new Set();
-
-  function visit(node) {
-    if (!node || typeof node !== "object") return;
-    if (seenObjects.has(node)) return;
-    seenObjects.add(node);
-
-    if (Array.isArray(node)) {
-      node.forEach(visit);
-      return;
-    }
-
-    const artifact = normalizeOutputArtifact({
-      artifactUrl: actionFirstString([
-        node.download_url,
-        node.downloadUrl,
-        node.artifact_url,
-        node.artifactUrl,
-      ]),
-      storageKey: actionFirstString([node.storage_key, node.storageKey]),
-      filename: actionFirstString([
-        node.original_artifact_name,
-        node.artifact_name,
-        node.artifactName,
-        node.output_filename,
-        node.file_name,
-        node.filename,
-      ]),
-      contentType: actionFirstString([
-        node.content_type,
-        node.contentType,
-        node.mime_type,
-        node.mimeType,
-      ]),
-    });
-
-    if (artifact && !seenArtifacts.has(artifact.key)) {
-      seenArtifacts.add(artifact.key);
-      artifacts.push(artifact);
-    }
-
-    Object.values(node).forEach(visit);
-  }
-
-  visit(value);
-  return artifacts;
-}
-
-async function readArtifactFetchError(response) {
-  const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-  let payload = null;
-  if (contentType.includes("application/json")) {
-    payload = await response.json().catch(() => null);
-  } else {
-    await response.text().catch(() => "");
-  }
-  const error = new Error("OUTPUT_ARTIFACT_REQUEST_FAILED");
-  error.code = resolveErrorTranslationKey(payload, "OUTPUT_ARTIFACT_REQUEST_FAILED");
-  error.payload = payload;
-  error.status = response.status;
-  return error;
-}
-
-async function fetchArtifactAsFile(artifact, { signal } = {}) {
-  if (artifact?.textContent != null) {
-    if (typeof File === "undefined") {
-      throw Object.assign(new Error("BROWSER_FILE_PREPARE_UNAVAILABLE"), { code: "BROWSER_FILE_PREPARE_UNAVAILABLE" });
-    }
-    return new File(
-      [String(artifact.textContent)],
-      sanitizeSharedFilename(artifact.filename),
-      {
-        type: artifact.contentType || "text/plain;charset=utf-8",
-        lastModified: Date.now(),
-      },
-    );
-  }
-
-  if (!artifact?.url) throw Object.assign(new Error("OUTPUT_FILE_UNAVAILABLE"), { code: "OUTPUT_FILE_UNAVAILABLE" });
-
-  const response = await fetchReDOCXDownload(artifact.url, {
-    method: "GET",
-    credentials: "same-origin",
-    cache: "no-store",
-    headers: { Accept: "*/*" },
-    signal,
+function ArrowHead({item, metrics, scale}) {
+  const w = item.rectangle.width * metrics.width, h = item.rectangle.height * metrics.height;
+  const angle = Math.atan2(-h,w);
+  const head = Math.min(Math.max(item.strokeWidth*4,6)*scale, Math.hypot(w,h)*0.35);
+  return [-1,1].map(side => {
+    const direction = angle + side*28*Math.PI/180;
+    return <line key={side} x1="100" y1="0" x2={100*(1-head*Math.cos(direction)/w)} y2={-100*head*Math.sin(direction)/h}
+      stroke={item.strokeColorHex} strokeWidth={item.strokeWidth*scale} vectorEffect="non-scaling-stroke" opacity={item.opacity} />;
   });
-
-  if (!response.ok) throw await readArtifactFetchError(response);
-
-  const blob = await response.blob();
-  if (!blob.size) throw Object.assign(new Error("OUTPUT_FILE_EMPTY"), { code: "OUTPUT_FILE_EMPTY" });
-  if (typeof File === "undefined") {
-    throw Object.assign(new Error("BROWSER_FILE_PREPARE_UNAVAILABLE"), { code: "BROWSER_FILE_PREPARE_UNAVAILABLE" });
-  }
-
-  const responseType = String(blob.type || "").split(";", 1)[0].trim();
-  const resolvedType =
-    responseType && responseType !== "application/octet-stream"
-      ? responseType
-      : artifact.contentType || mimeTypeForFilename(artifact.filename);
-
-  return new File([blob], sanitizeSharedFilename(artifact.filename), {
-    type: resolvedType || "application/octet-stream",
-    lastModified: Date.now(),
-  });
-}
-
-function createShareClientMessageId(prefix = "share") {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `${prefix}:${crypto.randomUUID()}`;
-  }
-  return `${prefix}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
-}
-
-function escapeHtml(value = "") {
-  return String(value || "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#039;");
-}
-
-function renderPrintMessage(printWindow, title, message, { isError = false } = {}) {
-  const safeTitle = escapeHtml(title || "ReDOCX");
-  const safeMessage = escapeHtml(message || "");
-  const toneClass = isError ? "error" : "status";
-
-  printWindow.document.open();
-  printWindow.document.write(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${safeTitle}</title>
-    <style>
-      body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0b1220; color: #e5eefc; }
-      main { min-height: 100vh; display: grid; place-items: center; padding: 32px; box-sizing: border-box; }
-      .card { width: min(560px, 100%); border: 1px solid rgba(148,163,184,.28); border-radius: 18px; background: rgba(15,23,42,.96); padding: 24px; box-sizing: border-box; }
-      h1 { margin: 0 0 10px; font-size: 18px; }
-      p { margin: 0; line-height: 1.6; color: #cbd5e1; }
-      .error { color: #fecaca; }
-      .status { color: #bae6fd; }
-    </style>
-  </head>
-  <body><main><div class="card"><h1>${safeTitle}</h1><p class="${toneClass}">${safeMessage}</p></div></main></body>
-</html>`);
-  printWindow.document.close();
-}
-
-async function renderPrintableFile(printWindow, file, title, copy) {
-  const extension = actionFileExtension(file.name);
-  const contentType = String(file.type || "").split(";", 1)[0].toLowerCase();
-  const safeTitle = escapeHtml(title || file.name || copy.outputTitle);
-
-  if (extension === ".zip") throw Object.assign(new Error("PRINT_ARCHIVE_UNSUPPORTED"), { code: "PRINT_ARCHIVE_UNSUPPORTED" });
-
-  if (
-    TEXT_PRINT_EXTENSIONS.has(extension) ||
-    contentType.startsWith("text/") ||
-    contentType === "application/json"
-  ) {
-    const text = await file.text();
-    const safeText = escapeHtml(text);
-    printWindow.document.open();
-    printWindow.document.write(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${safeTitle}</title>
-    <style>
-      @page { margin: 16mm; }
-      body { margin: 0; background: white; color: #111827; font: 11pt/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-      pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-    </style>
-  </head>
-  <body><pre>${safeText}</pre><script>window.addEventListener("load",()=>setTimeout(()=>{window.focus();window.print();},100),{once:true});</script></body>
-</html>`);
-    printWindow.document.close();
-    return;
-  }
-
-  const isImage =
-    contentType.startsWith("image/") || IMAGE_PRINT_EXTENSIONS.has(extension);
-  const isPdf = contentType === "application/pdf" || extension === ".pdf";
-  if (!isImage && !isPdf) throw Object.assign(new Error("PRINT_UNSUPPORTED"), { code: "PRINT_UNSUPPORTED" });
-
-  const objectUrl = URL.createObjectURL(file);
-  const safeUrl = escapeHtml(objectUrl);
-  printWindow.document.open();
-  printWindow.document.write(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${safeTitle}</title>
-    <style>
-      html, body { margin: 0; width: 100%; min-height: 100%; background: white; }
-      .screen-note { position: fixed; z-index: 5; top: 12px; left: 50%; transform: translateX(-50%); padding: 8px 12px; border-radius: 999px; background: rgba(15,23,42,.92); color: white; font: 13px/1.4 ui-sans-serif, system-ui, sans-serif; }
-      iframe { display: block; width: 100vw; height: 100vh; border: 0; }
-      img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
-      @media print { .screen-note { display: none !important; } iframe { width: 100%; height: 100vh; } img { max-width: 100%; max-height: 100vh; object-fit: contain; } }
-    </style>
-  </head>
-  <body>
-    <div class="screen-note">${escapeHtml(copy.securePrintPreview)}</div>
-    ${
-      isImage
-        ? `<img id="print-image" src="${safeUrl}" alt="${safeTitle}" />`
-        : `<iframe id="print-document" src="${safeUrl}" title="${safeTitle}"></iframe>`
-    }
-    <script>
-      (() => {
-        let attempted = false;
-        const trigger = () => {
-          if (attempted) return;
-          attempted = true;
-          setTimeout(() => {
-            try {
-              const frame = document.getElementById("print-document");
-              if (frame && frame.contentWindow) {
-                frame.contentWindow.focus();
-                frame.contentWindow.print();
-                return;
-              }
-              window.focus();
-              window.print();
-            } catch (_) {
-              window.focus();
-              window.print();
-            }
-          }, 250);
-        };
-        const printable = document.getElementById("print-image") || document.getElementById("print-document");
-        if (printable) printable.addEventListener("load", trigger, { once: true });
-        setTimeout(trigger, 1800);
-      })();
-    </script>
-  </body>
-</html>`);
-  printWindow.document.close();
-  try {
-    printWindow.focus();
-  } catch {
-    // The preview remains usable even when focus is denied by the browser.
-  }
-
-  const revoke = () => URL.revokeObjectURL(objectUrl);
-  try {
-    printWindow.addEventListener("beforeunload", revoke, { once: true });
-  } catch {
-    // Timed cleanup below remains authoritative.
-  }
-  setTimeout(revoke, 10 * 60 * 1000);
-}
-
-function ProductionOutputActions({
-  result = null,
-  artifacts: artifactList = [],
-  artifactUrl = "",
-  storageKey = "",
-  filename = "",
-  contentType = "",
-  textContent = "",
-  textFilename = "",
-  title = "",
-  language: languageOverride = "",
-  account: accountOverride = null,
-  verifiedFile = null,
-}) {
-  const { language: contextLanguage } = useLanguage();
-  const accountContext = useAccount();
-  const language = languageOverride || contextLanguage || "en";
-  const account = accountOverride || accountContext;
-  const copy = OUTPUT_ACTION_COPY[language] || OUTPUT_ACTION_COPY.en;
-  const fileCacheRef = useRef(new Map());
-  const filePromiseCacheRef = useRef(new Map());
-  const directArtifact = useMemo(
-    () =>
-      normalizeOutputArtifact({ artifactUrl, storageKey, filename, contentType }) ||
-      normalizeTextOutputArtifact(textContent, textFilename),
-    [artifactUrl, storageKey, filename, contentType, textContent, textFilename],
-  );
-  const providedArtifacts = useMemo(() => {
-    if (!Array.isArray(artifactList)) return [];
-    const seen = new Set();
-    return artifactList
-      .map((item) =>
-        normalizeOutputArtifact({
-          artifactUrl: actionFirstString([
-            item?.url,
-            item?.download_url,
-            item?.downloadUrl,
-            item?.artifact_url,
-            item?.artifactUrl,
-          ]),
-          storageKey: actionFirstString([item?.storage_key, item?.storageKey]),
-          filename: actionFirstString([
-            item?.filename,
-            item?.file_name,
-            item?.original_artifact_name,
-            item?.artifact_name,
-          ]),
-          contentType: actionFirstString([
-            item?.contentType,
-            item?.mimeType,
-            item?.content_type,
-            item?.mime_type,
-          ]),
-        }),
-      )
-      .filter((artifact) => {
-        if (!artifact || seen.has(artifact.key)) return false;
-        seen.add(artifact.key);
-        return true;
-      });
-  }, [artifactList]);
-  const artifacts = useMemo(
-    () =>
-      directArtifact
-        ? [directArtifact]
-        : providedArtifacts.length
-          ? providedArtifacts
-          : collectDownloadableArtifacts(result),
-    [directArtifact, providedArtifacts, result],
-  );
-
-  const [shareMenuKey, setShareMenuKey] = useState("");
-  const [preparingShareKey, setPreparingShareKey] = useState("");
-  const [preparedShareKey, setPreparedShareKey] = useState("");
-  const [busyAction, setBusyAction] = useState("");
-  const [actionMessage, setActionMessage] = useState(null);
-
-  const [memberShareArtifact, setMemberShareArtifact] = useState(null);
-  const [shareOrganizations, setShareOrganizations] = useState([]);
-  const [shareOrganizationId, setShareOrganizationId] = useState("");
-  const [shareMembers, setShareMembers] = useState([]);
-  const [selectedMemberIds, setSelectedMemberIds] = useState([]);
-  const [shareUserId, setShareUserId] = useState("");
-  const [memberShareLoading, setMemberShareLoading] = useState(false);
-  const [memberShareBusy, setMemberShareBusy] = useState(false);
-  const [memberShareMessage, setMemberShareMessage] = useState(null);
-
-  const isSignedIn = Boolean(
-    account?.isSignedIn || account?.user?.id || account?.account?.user?.id,
-  );
-
-  async function prepareArtifactFile(artifact) {
-    const cached = fileCacheRef.current.get(artifact.key);
-    if (cached) return cached;
-
-    if (verifiedFile instanceof File) {
-      if (artifact.key !== directArtifact?.key) throw new Error("Verified output is unavailable for this artifact.");
-      fileCacheRef.current.set(artifact.key, verifiedFile);
-      return verifiedFile;
-    }
-    let pending = filePromiseCacheRef.current.get(artifact.key);
-    if (!pending) {
-      pending = fetchArtifactAsFile(artifact).then((file) => {
-        fileCacheRef.current.set(artifact.key, file);
-        return file;
-      });
-      filePromiseCacheRef.current.set(artifact.key, pending);
-    }
-
-    try {
-      return await pending;
-    } finally {
-      filePromiseCacheRef.current.delete(artifact.key);
-    }
-  }
-
-  async function openShareMenu(artifact) {
-    if (shareMenuKey === artifact.key) {
-      setShareMenuKey("");
-      setActionMessage(null);
-      return;
-    }
-
-    setShareMenuKey(artifact.key);
-    setPreparedShareKey(fileCacheRef.current.has(artifact.key) ? artifact.key : "");
-    setActionMessage(null);
-    if (fileCacheRef.current.has(artifact.key)) return;
-
-    setPreparingShareKey(artifact.key);
-    try {
-      await prepareArtifactFile(artifact);
-      setPreparedShareKey(artifact.key);
-    } catch (shareError) {
-      setActionMessage({
-        type: "error",
-        text: resolveErrorMessage(shareError, language, "OUTPUT_SHARE_PREPARE_FAILED"),
-      });
-    } finally {
-      setPreparingShareKey((current) => (current === artifact.key ? "" : current));
-    }
-  }
-
-  function shareToThirdPartyApps(artifact) {
-    const file = fileCacheRef.current.get(artifact.key);
-    if (!file) {
-      setActionMessage({ type: "error", text: copy.preparingShare });
-      return;
-    }
-
-    if (typeof navigator === "undefined" || typeof navigator.share !== "function") {
-      setActionMessage({ type: "error", text: copy.nativeShareUnsupported });
-      return;
-    }
-
-    const shareData = {
-      title,
-      text: copy.sharedFrom.replace("{filename}", file.name),
-      files: [file],
-    };
-
-    if (typeof navigator.canShare === "function" && !navigator.canShare(shareData)) {
-      setActionMessage({ type: "error", text: copy.nativeShareUnsupported });
-      return;
-    }
-
-    let sharePromise;
-    try {
-      // Invoke navigator.share synchronously from the click handler so transient
-      // user activation is preserved for browsers that enforce it strictly.
-      sharePromise = navigator.share(shareData);
-    } catch (shareError) {
-      setActionMessage({
-        type: "error",
-        text: copy.nativeShareUnsupported,
-      });
-      return;
-    }
-
-    setBusyAction(`external:${artifact.key}`);
-    setActionMessage(null);
-    Promise.resolve(sharePromise)
-      .then(() => {
-        setActionMessage({ type: "success", text: copy.fileShared });
-        setShareMenuKey("");
-      })
-      .catch((shareError) => {
-        if (shareError?.name !== "AbortError") {
-          setActionMessage({
-            type: "error",
-            text: copy.nativeShareUnsupported,
-          });
-        }
-      })
-      .finally(() => setBusyAction(""));
-  }
-
-  async function preparePrintableFile(artifact) {
-    const sourceFile = await prepareArtifactFile(artifact);
-    const extension = actionFileExtension(sourceFile.name);
-    if (extension === ".zip") throw Object.assign(new Error("PRINT_ARCHIVE_UNSUPPORTED"), { code: "PRINT_ARCHIVE_UNSUPPORTED" });
-    if (!OFFICE_PRINT_EXTENSIONS.has(extension)) return sourceFile;
-
-    const formData = new FormData();
-    formData.append("file", sourceFile, sourceFile.name);
-    formData.append("output_format", "pdf");
-    formData.append("system_language", language === "fr" ? "french" : "english");
-
-    const responseData = await postAnalyzerFeature("convert", formData);
-    const resultNode =
-      responseData?.analyzer_response?.result ||
-      responseData?.response?.result ||
-      responseData?.result ||
-      responseData?.data ||
-      responseData ||
-      {};
-    const preview = normalizeOutputArtifact({
-      artifactUrl: actionFirstString([
-        resultNode?.download_url,
-        resultNode?.downloadUrl,
-        responseData?.download_url,
-        responseData?.downloadUrl,
-      ]),
-      storageKey: actionFirstString([
-        resultNode?.storage_key,
-        resultNode?.storageKey,
-        responseData?.storage_key,
-        responseData?.storageKey,
-      ]),
-      filename:
-        actionFirstString([
-          resultNode?.filename,
-          resultNode?.file_name,
-          resultNode?.name,
-          actionDownloadFilenameFromUrl(resultNode?.download_url || resultNode?.downloadUrl),
-        ]) || `${getFileStem(sourceFile.name)}.pdf`,
-      contentType: actionFirstString([
-        resultNode?.content_type,
-        resultNode?.contentType,
-        "application/pdf",
-      ]),
-    });
-
-    if (!preview) throw Object.assign(new Error("PRINT_FAILED"), { code: "PRINT_FAILED" });
-    return fetchArtifactAsFile(preview);
-  }
-
-  function handlePrint(artifact) {
-    if (typeof window === "undefined") return;
-
-    const printWindow = window.open("", "_blank", "popup=yes,width=1100,height=800");
-    if (!printWindow) {
-      setActionMessage({ type: "error", text: copy.printPopupBlocked });
-      return;
-    }
-    try {
-      printWindow.opener = null;
-    } catch {
-      // Some browsers expose opener as read-only.
-    }
-
-    renderPrintMessage(printWindow, title, copy.printPreparing);
-    setBusyAction(`print:${artifact.key}`);
-    setActionMessage(null);
-
-    preparePrintableFile(artifact)
-      .then((file) => renderPrintableFile(printWindow, file, title, copy))
-      .catch((printError) => {
-        const message = resolveErrorMessage(printError, language, "PRINT_FAILED");
-        renderPrintMessage(printWindow, title, message, { isError: true });
-        setActionMessage({ type: "error", text: message });
-      })
-      .finally(() => setBusyAction(""));
-  }
-
-  async function loadMembersForOrganization(organizationId, currentUserId) {
-    setMemberShareLoading(true);
-    setMemberShareMessage(null);
-    setSelectedMemberIds([]);
-    try {
-      const organizationData = await getOrganization(organizationId);
-      const members = Array.isArray(organizationData?.members)
-        ? organizationData.members
-        : [];
-      setShareMembers(
-        members.filter(
-          (member) =>
-            member?.status === "active" &&
-            !member?.is_email_invitation &&
-            String(member?.user_id || "") !== String(currentUserId || ""),
-        ),
-      );
-    } catch (organizationError) {
-      setShareMembers([]);
-      setMemberShareMessage({
-        type: "error",
-        text:
-          resolveErrorMessage(organizationError, language, "ORGANIZATION_MEMBERS_LOAD_FAILED"),
-      });
-    } finally {
-      setMemberShareLoading(false);
-    }
-  }
-
-  async function openMemberShare(artifact) {
-    if (!isSignedIn) {
-      setActionMessage({ type: "error", text: copy.signInRequired });
-      return;
-    }
-
-    const preparedFile = fileCacheRef.current.get(artifact.key);
-    if (!preparedFile) {
-      setActionMessage({ type: "error", text: copy.preparingShare });
-      return;
-    }
-    if (preparedFile.size > TEAM_SHARE_MAX_FILE_BYTES) {
-      setActionMessage({ type: "error", text: copy.teamFileTooLarge });
-      return;
-    }
-    if (!TEAM_SHARE_ALLOWED_EXTENSIONS.has(actionFileExtension(preparedFile.name))) {
-      setActionMessage({ type: "error", text: copy.teamFileTypeUnsupported });
-      return;
-    }
-
-    setMemberShareArtifact(artifact);
-    setShareMenuKey("");
-    setShareOrganizations([]);
-    setShareOrganizationId("");
-    setShareMembers([]);
-    setSelectedMemberIds([]);
-    setMemberShareMessage(null);
-    setMemberShareLoading(true);
-
-    try {
-      const organizationsData = await getMyOrganizations();
-      const currentUserId = actionFirstString([
-        organizationsData?.user?.id,
-        account?.user?.id,
-        account?.account?.user?.id,
-      ]);
-      const organizations = (Array.isArray(organizationsData?.organizations)
-        ? organizationsData.organizations
-        : []
-      ).filter((organization) =>
-        ["business", "enterprise"].includes(
-          String(organization?.subscription?.plan || "").toLowerCase(),
-        ),
-      );
-
-      setShareUserId(currentUserId);
-      setShareOrganizations(organizations);
-
-      if (!organizations.length) {
-        setMemberShareMessage({ type: "error", text: copy.noOrganizations });
-        return;
-      }
-
-      const firstOrganizationId = String(organizations[0].id);
-      setShareOrganizationId(firstOrganizationId);
-      await loadMembersForOrganization(firstOrganizationId, currentUserId);
-    } catch (organizationsError) {
-      setMemberShareMessage({
-        type: "error",
-        text: resolveErrorMessage(organizationsError, language, "ORGANIZATION_MEMBERS_LOAD_FAILED"),
-      });
-    } finally {
-      setMemberShareLoading(false);
-    }
-  }
-
-  async function handleOrganizationChange(event) {
-    const nextOrganizationId = event.target.value;
-    setShareOrganizationId(nextOrganizationId);
-    await loadMembersForOrganization(nextOrganizationId, shareUserId);
-  }
-
-  function toggleShareMember(userId) {
-    const normalizedUserId = String(userId || "");
-    if (!normalizedUserId || memberShareBusy) return;
-
-    setSelectedMemberIds((current) => {
-      if (current.includes(normalizedUserId)) {
-        return current.filter((item) => item !== normalizedUserId);
-      }
-      if (current.length >= TEAM_SHARE_MAX_RECIPIENTS) {
-        setMemberShareMessage({ type: "error", text: copy.memberLimit });
-        return current;
-      }
-      setMemberShareMessage(null);
-      return [...current, normalizedUserId];
-    });
-  }
-
-  async function shareWithSelectedMembers() {
-    if (!memberShareArtifact || !shareOrganizationId) return;
-    if (!selectedMemberIds.length) {
-      setMemberShareMessage({ type: "error", text: copy.selectRecipients });
-      return;
-    }
-
-    const file = fileCacheRef.current.get(memberShareArtifact.key);
-    if (!file) {
-      setMemberShareMessage({ type: "error", text: copy.preparingShare });
-      return;
-    }
-    if (file.size > TEAM_SHARE_MAX_FILE_BYTES) {
-      setMemberShareMessage({ type: "error", text: copy.teamFileTooLarge });
-      return;
-    }
-    if (!TEAM_SHARE_ALLOWED_EXTENSIONS.has(actionFileExtension(file.name))) {
-      setMemberShareMessage({ type: "error", text: copy.teamFileTypeUnsupported });
-      return;
-    }
-
-    const recipientIds = [...selectedMemberIds];
-    const [firstRecipientId, ...remainingRecipientIds] = recipientIds;
-    setMemberShareBusy(true);
-    setMemberShareMessage(null);
-
-    try {
-      const conversationData = await createConversation(shareOrganizationId, {
-        type: "dm",
-        member_user_ids: [firstRecipientId],
-      });
-      const conversationId = conversationData?.conversation?.id;
-      if (!conversationId) {
-        throw Object.assign(new Error("SECURE_CONVERSATION_RESOLVE_FAILED"), { code: "SECURE_CONVERSATION_RESOLVE_FAILED" });
-      }
-
-      const uploadResult = await sendConversationAttachment(conversationId, file, {
-        caption: copy.sharedFrom.replace("{filename}", file.name),
-        clientMessageId: createShareClientMessageId("artifact-share"),
-      });
-      const sourceMessageId = uploadResult?.message?.id;
-      if (!sourceMessageId) {
-        throw Object.assign(new Error("SECURE_ATTACHMENT_REFERENCE_MISSING"), { code: "SECURE_ATTACHMENT_REFERENCE_MISSING" });
-      }
-
-      if (!remainingRecipientIds.length) {
-        setSelectedMemberIds([]);
-        setMemberShareMessage({ type: "success", text: copy.shareSuccess });
-        return;
-      }
-
-      let forwardResult;
-      try {
-        forwardResult = await forwardConversationMessage(
-          shareOrganizationId,
-          sourceMessageId,
-          remainingRecipientIds,
-          { clientMessageId: createShareClientMessageId("artifact-forward") },
-        );
-      } catch (forwardError) {
-        setSelectedMemberIds(remainingRecipientIds);
-        setMemberShareMessage({
-          type: "warning",
-          text: copy.shareOneOfMany
-            .replace("{total}", String(recipientIds.length))
-            .replace("{error}", resolveErrorMessage(forwardError, language, "DELIVERY_CONFIRMATION_FAILED")),
-        });
-        return;
-      }
-
-      const failures = Array.isArray(forwardResult?.failures)
-        ? forwardResult.failures
-        : [];
-      if (failures.length) {
-        const failedIds = failures
-          .map((failure) => String(failure?.recipient_user_id || ""))
-          .filter(Boolean);
-        const deliveredCount = Math.max(
-          1,
-          1 + Number(forwardResult?.delivered_count || 0),
-        );
-        setSelectedMemberIds(failedIds);
-        setMemberShareMessage({
-          type: "warning",
-          text: copy.shareManyOfMany
-            .replace("{delivered}", String(deliveredCount))
-            .replace("{total}", String(recipientIds.length)),
-        });
-        return;
-      }
-
-      setSelectedMemberIds([]);
-      setMemberShareMessage({ type: "success", text: copy.shareSuccess });
-    } catch (memberError) {
-      setMemberShareMessage({
-        type: "error",
-        text: resolveErrorMessage(memberError, language, "SECURE_SHARE_FAILED"),
-      });
-    } finally {
-      setMemberShareBusy(false);
-    }
-  }
-
-  if (!artifacts.length) return null;
-
-  return (
-    <div className="mt-3 space-y-2" aria-label={copy.outputActions}>
-      {artifacts.map((artifact, index) => {
-        const isPreparingShare = preparingShareKey === artifact.key;
-        const isPrepared =
-          preparedShareKey === artifact.key || fileCacheRef.current.has(artifact.key);
-        const isPrinting = busyAction === `print:${artifact.key}`;
-        const isExternalSharing = busyAction === `external:${artifact.key}`;
-
-        return (
-          <div
-            key={artifact.key}
-            className="rounded-2xl border border-[var(--app-border)] bg-[var(--app-surface)] p-3"
-          >
-            {artifacts.length > 1 ? (
-              <p
-                className="mb-2 truncate text-xs font-medium app-text-muted"
-                title={artifact.filename}
-              >
-                {index + 1}. {artifact.filename}
-              </p>
-            ) : null}
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => handlePrint(artifact)}
-                disabled={Boolean(busyAction)}
-                className="inline-flex items-center gap-2 rounded-xl border border-[var(--app-border)] bg-[var(--app-surface-strong)] px-3 py-2 text-xs font-semibold app-text-muted transition hover:border-[var(--app-accent-border)] hover:text-[var(--app-text)] disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {isPrinting ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Printer className="h-4 w-4" />
-                )}
-                {copy.print}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => openShareMenu(artifact)}
-                disabled={Boolean(busyAction)}
-                aria-expanded={shareMenuKey === artifact.key}
-                className="inline-flex items-center gap-2 rounded-xl border border-[var(--app-border)] bg-[var(--app-surface-strong)] px-3 py-2 text-xs font-semibold app-text-muted transition hover:border-[var(--app-accent-border)] hover:text-[var(--app-text)] disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {isPreparingShare ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Share2 className="h-4 w-4" />
-                )}
-                {copy.share}
-                <ChevronDown className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
-            {shareMenuKey === artifact.key ? (
-              <div className="mt-2 grid gap-2 rounded-xl border border-[var(--app-border)] bg-[var(--app-panel)] p-2 sm:grid-cols-2">
-                <button
-                  type="button"
-                  onClick={() => shareToThirdPartyApps(artifact)}
-                  disabled={!isPrepared || isExternalSharing}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)] px-3 py-2 text-xs font-medium app-text-muted transition hover:border-[var(--app-accent-border)] hover:text-[var(--app-text)] disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  {isExternalSharing ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Share2 className="h-4 w-4" />
-                  )}
-                  {isPreparingShare ? copy.preparingShare : copy.shareToApps}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openMemberShare(artifact)}
-                  disabled={!isPrepared || !isSignedIn}
-                  title={!isSignedIn ? copy.signInRequired : undefined}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)] px-3 py-2 text-xs font-medium app-text-muted transition hover:border-[var(--app-accent-border)] hover:text-[var(--app-text)] disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  <Users className="h-4 w-4" />
-                  {copy.shareToMembers}
-                </button>
-              </div>
-            ) : null}
-          </div>
-        );
-      })}
-
-      {actionMessage ? (
-        <p
-          className={`rounded-xl border px-3 py-2 text-xs leading-5 ${
-            actionMessage.type === "error"
-              ? "border-red-400/20 bg-red-400/10 text-red-100"
-              : "border-emerald-400/20 bg-emerald-400/10 text-emerald-100"
-          }`}
-          role={actionMessage.type === "error" ? "alert" : "status"}
-        >
-          {actionMessage.text}
-        </p>
-      ) : null}
-
-      {memberShareArtifact ? (
-        <div className="rounded-2xl border border-[var(--app-accent-border)] bg-[var(--app-panel)] p-4">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h3 className="text-sm font-semibold text-[var(--app-text)]">
-                {copy.memberShareTitle}
-              </h3>
-              <p
-                className="mt-1 truncate text-xs app-text-soft"
-                title={memberShareArtifact.filename}
-              >
-                {memberShareArtifact.filename}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (memberShareBusy) return;
-                setMemberShareArtifact(null);
-                setMemberShareMessage(null);
-                setSelectedMemberIds([]);
-              }}
-              disabled={memberShareBusy}
-              aria-label={copy.close}
-              className="rounded-lg p-1.5 app-text-soft transition hover:bg-[var(--app-surface)] hover:text-[var(--app-text)] disabled:opacity-60"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          {shareOrganizations.length ? (
-            <label className="mt-3 block">
-              <span className="mb-1 block text-xs font-medium app-text-muted">
-                {copy.organization}
-              </span>
-              <select
-                value={shareOrganizationId}
-                onChange={handleOrganizationChange}
-                disabled={memberShareBusy || memberShareLoading}
-                className="w-full rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)] px-3 py-2 text-sm text-[var(--app-text)] outline-none focus:border-[var(--app-accent-border)] disabled:opacity-60"
-              >
-                {shareOrganizations.map((organization) => (
-                  <option key={organization.id} value={String(organization.id)}>
-                    {organization.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-
-          <div className="mt-3">
-            <div className="mb-2 flex items-center justify-between gap-3">
-              <span className="text-xs font-medium app-text-muted">{copy.recipients}</span>
-              <span className="text-[11px] app-text-soft">
-                {selectedMemberIds.length}/{TEAM_SHARE_MAX_RECIPIENTS}
-              </span>
-            </div>
-
-            {memberShareLoading ? (
-              <div className="flex items-center gap-2 rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)] px-3 py-3 text-xs app-text-soft">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {copy.preparingShare}
-              </div>
-            ) : shareMembers.length ? (
-              <div className="max-h-52 space-y-2 overflow-y-auto pr-1">
-                {shareMembers.map((member) => {
-                  const memberUserId = String(member.user_id || "");
-                  const checked = selectedMemberIds.includes(memberUserId);
-                  const label =
-                    actionFirstString([member.name, member.email]) || copy.organizationMember;
-                  return (
-                    <label
-                      key={memberUserId}
-                      className="flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)] px-3 py-2.5 text-sm transition hover:border-[var(--app-accent-border)]"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => toggleShareMember(memberUserId)}
-                        disabled={memberShareBusy}
-                        className="h-4 w-4"
-                      />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate font-medium text-[var(--app-text)]">
-                          {label}
-                        </span>
-                        {member.email && member.email !== label ? (
-                          <span className="block truncate text-xs app-text-soft">
-                            {member.email}
-                          </span>
-                        ) : null}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            ) : shareOrganizations.length && !memberShareMessage ? (
-              <p className="rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)] px-3 py-3 text-xs app-text-soft">
-                {copy.noMembers}
-              </p>
-            ) : null}
-          </div>
-
-          {memberShareMessage ? (
-            <p
-              className={`mt-3 rounded-xl border px-3 py-2 text-xs leading-5 ${
-                memberShareMessage.type === "success"
-                  ? "border-emerald-400/20 bg-emerald-400/10 text-emerald-100"
-                  : memberShareMessage.type === "warning"
-                    ? "border-amber-400/20 bg-amber-400/10 text-amber-100"
-                    : "border-red-400/20 bg-red-400/10 text-red-100"
-              }`}
-              role={memberShareMessage.type === "error" ? "alert" : "status"}
-            >
-              {memberShareMessage.text}
-            </p>
-          ) : null}
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={shareWithSelectedMembers}
-              disabled={
-                memberShareBusy ||
-                memberShareLoading ||
-                !selectedMemberIds.length ||
-                !shareOrganizationId
-              }
-              className="inline-flex items-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-xs font-semibold text-[var(--app-button-text)] transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {memberShareBusy ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Users className="h-4 w-4" />
-              )}
-              {memberShareBusy ? copy.sharing : copy.shareSelected}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (memberShareBusy) return;
-                setMemberShareArtifact(null);
-                setMemberShareMessage(null);
-                setSelectedMemberIds([]);
-              }}
-              disabled={memberShareBusy}
-              className="rounded-xl border border-[var(--app-border)] bg-[var(--app-surface)] px-3 py-2 text-xs font-medium app-text-muted transition hover:text-[var(--app-text)] disabled:opacity-60"
-            >
-              {copy.cancel}
-            </button>
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function SourceTextRun({ run, onEdit, vt }) {
-  return (
-    <button
-      type="button"
-      title={`${vt.inlineEdit}: ${run.text}`}
-      aria-label={`${vt.detectedText}: ${run.text}`}
-      className="absolute z-10 border border-transparent bg-blue-400/0 transition hover:border-blue-500 hover:bg-blue-400/15 focus:border-blue-500 focus:bg-blue-400/15 focus:outline-none"
-      style={{
-        left: `${run.rectangle.x * 100}%`,
-        top: `${run.rectangle.y * 100}%`,
-        width: `${run.rectangle.width * 100}%`,
-        height: `${run.rectangle.height * 100}%`,
-      }}
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={(event) => {
-        event.stopPropagation();
-        onEdit(run);
-      }}
-    />
-  );
 }
 
 function OverlayItem({
@@ -1897,29 +599,39 @@ function OverlayItem({
     top: `${item.rectangle.y * 100}%`,
     width: `${item.rectangle.width * 100}%`,
     height: `${item.rectangle.height * 100}%`,
-    zIndex: isAnnotationItem(item) ? 40 : 30,
+    zIndex: layer(item),
+    ...(item.kind === "add_text" || item.kind === "replace_text" ? {
+      backgroundColor: alphaColor(item.backgroundColorHex, item.backgroundOpacity),
+      outline: item.borderColorHex && item.borderWidth > 0
+        ? (item.borderWidth * pageMetrics.width / pageMetrics.pdfWidth) + "px solid " + alphaColor(item.borderColorHex, item.opacity) : undefined,
+    } : {}),
   };
   const pagePointScale = pageMetrics?.pdfWidth
     ? pageMetrics.width / pageMetrics.pdfWidth
     : 1;
-  const textSize = Math.max(1, (item.fontSize || 12) * pagePointScale);
   const textStyle = textItemStyle(item, pageMetrics);
 
   return (
     <div
-      role="button"
-      tabIndex={interactive ? 0 : -1}
+      role={editing ? "group" : "button"}
+      tabIndex={interactive && !editing ? 0 : -1}
       aria-label={itemLabel(item, vt)}
       className={`absolute overflow-hidden select-none ${
         interactive && !editing ? "cursor-move" : editing ? "cursor-text" : "pointer-events-none"
       } ${selected ? "ring-2 ring-blue-500 ring-offset-1" : ""}`}
-      style={style}
+      style={{...style, overflow: ["draw","add_shape","add_comment"].includes(item.kind) ? "visible" : "hidden"}}
       onPointerDown={(event) => {
         if (!interactive || editing) return;
         onSelect(item.id);
         onMoveStart(event, item);
       }}
       onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || !interactive || editing || event.isComposing) return;
+        if (event.key === "Enter" && item.kind === "add_text") {
+          event.preventDefault();
+          onStartTextEdit(item.id);
+          return;
+        }
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           onSelect(item.id);
@@ -1950,14 +662,18 @@ function OverlayItem({
         editing ? (
           <textarea
             autoFocus
+            maxLength={100000}
             value={item.text}
             aria-label={item.kind === "replace_text" ? vt.replacementText : vt.insertedText}
             className="h-full w-full resize-none overflow-hidden outline-none"
+            ref={node => fitDraft(node, item, pagePointScale)}
             style={textStyle}
             onPointerDown={(event) => event.stopPropagation()}
             onChange={(event) => onChangeText(item.id, event.target.value)}
             onBlur={onFinishTextEdit}
             onKeyDown={(event) => {
+              event.stopPropagation();
+              if (event.nativeEvent.isComposing) return;
               if (event.key === "Escape" || ((event.ctrlKey || event.metaKey) && event.key === "Enter")) {
                 event.preventDefault();
                 event.currentTarget.blur();
@@ -1967,6 +683,7 @@ function OverlayItem({
         ) : (
           <div
             className="h-full w-full overflow-hidden"
+            ref={node => fitDraft(node, item, pagePointScale)}
             style={textStyle}
             title={vt.inlineEdit}
             onDoubleClick={(event) => {
@@ -2002,7 +719,7 @@ function OverlayItem({
               points={stroke.map((point) => `${point.x},${point.y}`).join(" ")}
               fill="none"
               stroke={item.colorHex || "#111111"}
-              strokeWidth={(item.strokeWidth || 2) / 500}
+              vectorEffect="non-scaling-stroke" strokeWidth={(item.strokeWidth || 2) * pagePointScale}
               strokeLinecap="round"
               strokeLinejoin="round"
             />
@@ -2034,13 +751,13 @@ function OverlayItem({
         <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="h-full w-full overflow-visible">
           {item.shapeType === "rectangle" ? (
             <rect
-              x="1"
-              y="1"
-              width="98"
-              height="98"
+              x="0"
+              y="0"
+              width="100"
+              height="100"
               fill={item.fillColorHex || "none"}
               stroke={item.strokeColorHex}
-              strokeWidth={item.strokeWidth}
+              strokeWidth={item.strokeWidth * pagePointScale}
               vectorEffect="non-scaling-stroke"
               opacity={item.opacity}
             />
@@ -2049,41 +766,29 @@ function OverlayItem({
             <ellipse
               cx="50"
               cy="50"
-              rx="49"
-              ry="49"
+              rx="50"
+              ry="50"
               fill={item.fillColorHex || "none"}
               stroke={item.strokeColorHex}
-              strokeWidth={item.strokeWidth}
+              strokeWidth={item.strokeWidth * pagePointScale}
               vectorEffect="non-scaling-stroke"
               opacity={item.opacity}
             />
           ) : null}
           {item.shapeType === "line" || item.shapeType === "arrow" ? (
             <>
-              <defs>
-                <marker
-                  id={`arrow-${item.id}`}
-                  markerWidth="8"
-                  markerHeight="8"
-                  refX="7"
-                  refY="4"
-                  orient="auto"
-                  markerUnits="strokeWidth"
-                >
-                  <path d="M 0 0 L 8 4 L 0 8 z" fill={item.strokeColorHex} />
-                </marker>
-              </defs>
               <line
-                x1="2"
-                y1="98"
-                x2="98"
-                y2="2"
+                x1="0"
+                y1="100"
+                x2="100"
+                y2="0"
                 stroke={item.strokeColorHex}
-                strokeWidth={item.strokeWidth}
+                strokeWidth={item.strokeWidth * pagePointScale}
                 vectorEffect="non-scaling-stroke"
-                markerEnd={item.shapeType === "arrow" ? `url(#arrow-${item.id})` : undefined}
+
                 opacity={item.opacity}
               />
+              {item.shapeType === "arrow" && <ArrowHead item={item} metrics={pageMetrics} scale={pagePointScale} />}
             </>
           ) : null}
         </svg>
@@ -2092,31 +797,32 @@ function OverlayItem({
         <div
           title={item.comment || vt.commentText}
           className="flex h-[18px] w-[18px] items-center justify-center rounded-sm border border-amber-500/70 text-amber-950"
-          style={{ backgroundColor: item.colorHex, opacity: item.opacity }}
+          style={{ backgroundColor: item.colorHex, opacity: item.opacity, width:18*pagePointScale, height:18*pagePointScale }}
         >
           <MessageSquareText className="h-3 w-3 shrink-0" />
         </div>
       ) : null}
       {item.kind === "add_signature" && item.signatureType === "typed" ? (
         <div
-          className="flex h-full w-full items-center justify-center overflow-hidden px-1 text-center italic text-slate-900"
+          ref={node => fitDraft(node, {autoFit:true, text:item.typedName, fontSize:clamp(item.rectangle.height*pageMetrics.pdfHeight*.45,8,144)}, pagePointScale)}
+          className="h-full w-full overflow-hidden text-center italic text-slate-900"
           style={{
             fontFamily: "Helvetica, Arial, sans-serif",
-            fontSize: `${Math.max(9, textSize * 1.2)}px`,
+            fontSize: `${clamp(item.rectangle.height * pageMetrics.pdfHeight * .45, 8, 144) * pagePointScale}px`,
           }}
         >
           {item.typedName || vt.signatureAddition}
         </div>
       ) : null}
       {item.kind === "add_signature" && item.signatureType === "drawn" ? (
-        <svg viewBox="0 0 1 1" preserveAspectRatio="none" className="h-full w-full overflow-visible">
+        <svg viewBox="0 0 1200 360" preserveAspectRatio="xMidYMid meet" className="h-full w-full">
           {(item.signatureStrokes || []).map((stroke, index) => (
             <polyline
               key={`${item.id}-signature-${index}`}
-              points={stroke.map((point) => `${point.x},${point.y}`).join(" ")}
+              points={stroke.map((point) => `${point.x * 1200},${point.y * 360}`).join(" ")}
               fill="none"
               stroke="#111111"
-              strokeWidth="0.012"
+              strokeWidth="7"
               strokeLinecap="round"
               strokeLinejoin="round"
             />
@@ -2200,7 +906,7 @@ function EditInspector({
 
       {["remove_text", "remove_image", "remove_signature", "whiteout"].includes(item.kind) ? (
         <p className="mt-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-3 text-xs text-amber-100">
-          {vt.removeInstruction}
+          {item.kind === "remove_signature" ? vt.signatureHint : vt.removeInstruction}
         </p>
       ) : null}
 
@@ -2813,6 +1519,7 @@ function EditInspector({
         <button
           type="button"
           onClick={onDuplicate}
+          disabled={layer(item) === 10}
           className="inline-flex items-center justify-center gap-2 rounded-2xl border app-surface px-3 py-3 text-sm font-semibold app-text"
         >
           <Plus className="h-4 w-4" />
@@ -3055,11 +1762,18 @@ async function serializeItems(items, vt) {
 }
 
 export default function EditPdfPage() {
+  const {user, entitlement, authChecked} = useAccount();
+  const owner = JSON.stringify([authChecked, user?.id ?? user?.sub ?? user?.user_id ?? "guest",
+    user?.organization_id ?? user?.org_id ?? entitlement?.organization_id ?? ""]);
+  return <EditWorkspace key={owner} sourceOwnerKey={owner} />;
+}
+
+function EditWorkspace({sourceOwnerKey}) {
   const router = useRouter();
   const { language } = useLanguage();
   const { user, authChecked } = useAccount();
   const t = useMemo(() => copy[language] || copy.en, [language]);
-  const vt = useMemo(() => ({ ...(VISUAL_COPY[language] || VISUAL_COPY.en), ...sourceCopy(language) }), [language]);
+  const vt = useMemo(() => ({ ...(VISUAL_COPY[language] || VISUAL_COPY.en), ...sourceCopy(language), ...(editCopy[language] || editCopy.en) }), [language]);
 
   const fileInputRef = useRef(null);
   const imageInputRef = useRef(null);
@@ -3079,7 +1793,10 @@ export default function EditPdfPage() {
   const renderedPageRef = useRef(null);
   const sourceCacheRef = useRef(new Map());
   const editSourceRef = useRef(null);
-  const sourceOwnerKey = String(user?.id || user?.sub || user?.user_id || (user ? "authenticated" : "guest"));
+  const receipt = useRef(null);
+  const [ocrLanguage, setOcrLanguage] = useState("auto");
+  const [retryDocument, setRetryDocument] = useState(0);
+  const [languages, setLanguages] = useState([]);
 
   const [file, setFile] = useState(null);
   const [pdfDocument, setPdfDocument] = useState(null);
@@ -3088,11 +1805,10 @@ export default function EditPdfPage() {
   const [pageInput, setPageInput] = useState("1");
   const [zoom, setZoom] = useState(1);
   const [pageMetrics, setPageMetrics] = useState(null);
-  const [pageTextRuns, setPageTextRuns] = useState([]);
   const [pdfLoading, setPdfLoading] = useState(false);
   const [pdfError, setPdfError] = useState("");
 
-  const [tool, setTool] = useState("edit_text");
+  const [tool, setTool] = useState("select");
   const [sourceProfile, setSourceProfile] = useState(null);
   const [sourceLoading, setSourceLoading] = useState(false);
   const [sourceError, setSourceError] = useState("");
@@ -3109,7 +1825,6 @@ export default function EditPdfPage() {
   const [draftStroke, setDraftStroke] = useState([]);
 
   const [outputFilename, setOutputFilename] = useState("edited-document.pdf");
-  const [generatePreview, setGeneratePreview] = useState(true);
   const [busy, setBusy] = useState(false);
   const [busyStage, setBusyStage] = useState("");
   const [error, setError] = useState("");
@@ -3117,6 +1832,9 @@ export default function EditPdfPage() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [reviewed, setReviewed] = useState(false);
   const [reviewedFile, setReviewedFile] = useState(null);
+  const authenticated = Boolean(user);
+  const needsSource = tool === "edit_text" || items.some(item => item.page_number === currentPage && SOURCE_TEXT_KINDS.has(item.kind));
+  useEditLeaveGuard(items.length > 0 && !reviewed, vt.unsavedLeaveConfirm);
 
   const isRenderedPageReady = useCallback(() => {
     return (
@@ -3133,8 +1851,12 @@ export default function EditPdfPage() {
     [busy, isRenderedPageReady],
   );
 
-  const pageRendered = isRenderedPageReady();
-  const pageReady = canEditRenderedPage();
+  // React Compiler can memoize calls that only read refs. Render the toolbar
+  // from committed state. Events also check live refs to reject late input.
+  const pageRendered = Boolean(pageMetrics && !pdfLoading && !pdfError &&
+    pageMetrics.document === pdfDocument && pageMetrics.pageNumber === currentPage &&
+    pageMetrics.file === file && pageMetrics.zoom === zoom);
+  const pageReady = pageRendered && !busy;
 
   const invalidateRenderedPage = useCallback(() => {
     pageRenderRevisionRef.current += 1;
@@ -3150,7 +1872,6 @@ export default function EditPdfPage() {
     interactionRef.current = null;
     setPdfError("");
     setPageMetrics(null);
-    setPageTextRuns([]);
     setDraftRectangle(null);
     setDraftStroke([]);
   }, []);
@@ -3160,12 +1881,12 @@ export default function EditPdfPage() {
     [items, selectedId],
   );
   const selectedLayerItems = selectedItem
-    ? items.filter((item) => item.page_number === selectedItem.page_number && isAnnotationItem(item) === isAnnotationItem(selectedItem))
+    ? items.filter(item => item.page_number === selectedItem.page_number && layer(item) === layer(selectedItem) && layer(item) >= 30)
     : [];
   const selectedLayerPosition = selectedLayerItems.findIndex((item) => item.id === selectedId);
   const currentPageItems = useMemo(
     () => items.filter((item) => item.page_number === currentPage && !SOURCE_TEXT_KINDS.has(item.kind))
-      .sort((first, second) => Number(isAnnotationItem(first)) - Number(isAnnotationItem(second))),
+      .sort((first, second) => layer(first) - layer(second)),
     [items, currentPage],
   );
 
@@ -3181,7 +1902,7 @@ export default function EditPdfPage() {
     sourceCacheRef.current.clear();
     editSourceRef.current = null;
     setActiveSourceId(null);
-  }, [file, sourceOwnerKey]);
+  }, [file, sourceOwnerKey, ocrLanguage]);
 
   useEffect(() => {
     setReviewed(false);
@@ -3194,7 +1915,7 @@ export default function EditPdfPage() {
     let cancelled = false;
     let removeFonts = () => {};
     setSourceProfile(null); setSourceError(""); setActiveSourceId(null); setFocusedSourceId(null);
-    if (!file || !pdfDocument || loadedDocumentRef.current?.file !== file) {
+    if (!needsSource || !file || !pdfDocument || loadedDocumentRef.current?.file !== file) {
       setSourceLoading(false);
       return () => controller.abort();
     }
@@ -3210,7 +1931,9 @@ export default function EditPdfPage() {
             if (id) form.append("edit_session_id", id);
             else { form.append("file", file); form.append("reuse_source", "true"); }
             form.append("page_number", String(currentPage));
-            return postAnalyzerFeature("pdf/edit/inspect", form, Boolean(user), { signal: controller.signal });
+            form.append("binary_profile", "true");
+            form.append("ocr_lang", ocrLanguage);
+            return postAnalyzerFeature("pdf/edit/inspect", form, authenticated, { signal: controller.signal });
           };
           try { profile = await inspect(token); }
           catch (caught) {
@@ -3219,7 +1942,7 @@ export default function EditPdfPage() {
             profile = await inspect(null); // Safe: inspection consumes no processing credit.
           }
           if (cancelled || controller.signal.aborted) return;
-          if (profile.page_number !== currentPage || profile.page_count !== pdfDocument.numPages ||
+          if (profile.source_checksum_sha256 !== loadedDocumentRef.current?.checksum || profile.page_number !== currentPage || profile.page_count !== pdfDocument.numPages ||
             !/^[a-f0-9]{64}$/.test(profile.source_checksum_sha256) || !Array.isArray(profile.blocks)) {
             throw Object.assign(new Error("SOURCE_DOCUMENT_CHANGED"), { code: "SOURCE_DOCUMENT_CHANGED" });
           }
@@ -3235,33 +1958,28 @@ export default function EditPdfPage() {
           }
           sourceCacheRef.current.set(currentPage, profile);
           // Cache only a small number of pages; fonts and backing images can be large.
-          while (sourceCacheRef.current.size > 3) sourceCacheRef.current.delete(sourceCacheRef.current.keys().next().value);
+          while (sourceCacheRef.current.size > 1 && (sourceCacheRef.current.size > 3 ||
+            Array.from(sourceCacheRef.current.values()).reduce((total,page) => total + (page.transferBytes || 24 * 1024 ** 2),0) > 32 * 1024 ** 2)) {
+            sourceCacheRef.current.delete(sourceCacheRef.current.keys().next().value);
+          }
         }
         const release = await installSourceFonts(profile, controller.signal);
         if (cancelled) { release(); return; }
-        removeFonts = release;
-        setSourceProfile(profile);
+        const background = profile.backgroundBlob ? URL.createObjectURL(profile.backgroundBlob) : profile.background;
+        removeFonts = () => { release(); if (profile.backgroundBlob) URL.revokeObjectURL(background); };
+        setLanguages(profile.ocr_languages || []);
+        setSourceProfile({...profile, background});
       } catch (caught) {
         if (!cancelled && caught?.name !== "AbortError") {
-          setSourceError(sourceErrorMessage(caught, language, resolveErrorMessage(caught, language, "PREVIEW_UNAVAILABLE")));
+          setSourceError(editFailure(caught, vt, sourceErrorMessage(caught, language, resolveErrorMessage(caught, language, "PREVIEW_UNAVAILABLE"))));
         }
       } finally {
         if (!cancelled) setSourceLoading(false);
       }
     }
-    void readSource();
-    return () => { cancelled = true; controller.abort(); removeFonts(); };
-  }, [file, pdfDocument, currentPage, sourceRetry, language, sourceOwnerKey]);
-
-  useEffect(() => {
-    function warnBeforeUnload(event) {
-      if (!itemsRef.current.length || response) return;
-      event.preventDefault();
-      event.returnValue = "";
-    }
-    window.addEventListener("beforeunload", warnBeforeUnload);
-    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
-  }, [response]);
+    const timer = window.setTimeout(readSource, 250);
+    return () => { window.clearTimeout(timer); cancelled = true; controller.abort(); removeFonts(); };
+  }, [file, pdfDocument, currentPage, sourceRetry, language, sourceOwnerKey, needsSource, ocrLanguage, vt, authenticated]);
 
   useEffect(
     () => () => {
@@ -3300,6 +2018,9 @@ export default function EditPdfPage() {
   );
 
   function updateSelected(patch) {
+    if (selectedItem?.kind === "add_signature" && ["signatureType","signatureImageFile","signatureStrokes","typedName"].some(key => key in patch)) {
+      patch = {...patch, consentAccepted:false};
+    }
     if (!canEditRenderedPage() || !selectedId || selectedItem?.page_number !== currentPage) return;
     commitItems((current) =>
       current.map((item) =>
@@ -3321,7 +2042,7 @@ export default function EditPdfPage() {
       const pageNumber = current[index].page_number;
       const layerIndices = current
         .map((item, itemIndex) =>
-          item.page_number === pageNumber && isAnnotationItem(item) === isAnnotationItem(current[index]) ? itemIndex : -1,
+          item.page_number === pageNumber && layer(item) === layer(current[index]) && layer(item) >= 30 ? itemIndex : -1,
         )
         .filter((itemIndex) => itemIndex >= 0);
       const layerPosition = layerIndices.indexOf(index);
@@ -3354,10 +2075,16 @@ export default function EditPdfPage() {
 
   function selectItemOnRenderedPage(itemId) {
     if (!canEditRenderedPage() || !itemsRef.current.some((item) => item.id === itemId && item.page_number === currentPage)) return;
+    setFocusedSourceId(null);
     setSelectedId(itemId);
   }
 
   function finishInlineTextEdit() {
+    const blank = itemsRef.current.find(item => item.kind === "source_insert" && !item.text.trim());
+    if (blank) {
+      setItemsWithoutHistory(current => current.filter(item => item.id !== blank.id));
+      setSelectedId(previous => previous === blank.id ? null : previous);
+    }
     const snapshot = inlineEditSnapshotRef.current;
     inlineEditSnapshotRef.current = null;
     setInlineEditingId(null);
@@ -3386,6 +2113,10 @@ export default function EditPdfPage() {
       kind: isInserted ? "source_insert" : "source_text", page_number: currentPage,
       rectangle: existing?.rectangle || block.rectangle, sourceBlock:block,
       sourceChecksum:sourceProfile.source_checksum_sha256, text };
+    if (next.sourceFormat && !supportedSourceFormat(block,text)) {
+      delete next.sourceFormat;
+      setError(vt.complex);
+    }
     setItemsWithoutHistory((current) => existing ? current.map((candidate) => candidate.id === existing.id ? next : candidate) : [...current,next]);
     setSelectedId(next.id);
   }
@@ -3394,7 +2125,7 @@ export default function EditPdfPage() {
     if (!canEditRenderedPage() || !sourceProfile || sourceProfile.rotation) return;
     const targetId = selectedItem?.kind === "source_text" && selectedItem.page_number === currentPage ? selectedItem.sourceBlock.id : focusedSourceId;
     const block = sourceProfile.blocks.find((candidate) => candidate.id === targetId);
-    if (!block?.editable || block.source_kind !== "native" || Math.abs(Number(block.angle) || 0) > 0.1) return;
+    if (!supportedSourceFormat(block, selectedItem?.text ?? block?.text)) return;
     const existing = itemsRef.current.find((candidate) => candidate.kind === "source_text" && candidate.sourceBlock.id === block.id);
     const format = patch === null ? {} : { ...(existing?.sourceFormat || {}), ...patch };
     for (const key of ["font_scale", "line_spacing_scale", "width_scale", "height_scale"]) {
@@ -3423,8 +2154,10 @@ export default function EditPdfPage() {
 
   function duplicateSelected() {
     if (!canEditRenderedPage() || !selectedItem || selectedItem.page_number !== currentPage) return;
+    if (layer(selectedItem) < 30) return;
     const duplicate = {
       ...selectedItem,
+      ...(selectedItem.kind === "add_signature" ? {consentAccepted:false} : {}),
       // A duplicate copies the replacement text; it must not delete the same
       // original text twice or erase content at the duplicate's destination.
       kind: selectedItem.kind === "replace_text" ? "add_text" : selectedItem.kind,
@@ -3517,7 +2250,15 @@ export default function EditPdfPage() {
           deleteSelected();
         }
       }
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !editingField) {
+        const interaction = interactionRef.current;
+        interactionRef.current = null;
+        if (interaction?.snapshot) {
+          itemsRef.current = interaction.snapshot;
+          editRevisionRef.current++;
+          setItems(interaction.snapshot);
+          setResponse(null);
+        }
         setTool("select");
         setDraftRectangle(null);
         setDraftStroke([]);
@@ -3539,7 +2280,6 @@ export default function EditPdfPage() {
         setPdfDocument(null);
         setPageCount(0);
         setPageMetrics(null);
-        setPageTextRuns([]);
         return;
       }
       setPdfLoading(true);
@@ -3547,6 +2287,9 @@ export default function EditPdfPage() {
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (cancelled) return;
+        const digest = await crypto.subtle.digest("SHA-256", bytes);
+        if (cancelled) return;
+        const checksum = Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2,"0")).join("");
         pdfSession = createEditPdfDocumentSession(bytes, {
           onWorkerError(caught) {
             if (cancelled) return;
@@ -3556,7 +2299,6 @@ export default function EditPdfPage() {
             setPdfError(resolveErrorMessage(caught, language, "PREVIEW_UNAVAILABLE"));
             setPdfDocument(null);
             setPageCount(0);
-            setPageTextRuns([]);
             setPdfLoading(false);
           },
         });
@@ -3565,17 +2307,20 @@ export default function EditPdfPage() {
           await pdfSession.destroy();
           return;
         }
-        loadedDocumentRef.current = { file, document: documentProxy };
+        if (documentProxy.numPages > 1000) {
+          setPdfError(vt.pageLimit);
+          await pdfSession.destroy();
+          return;
+        }
+        loadedDocumentRef.current = { file, document: documentProxy, checksum };
         setPdfDocument(documentProxy);
         setPageCount(documentProxy.numPages);
         setCurrentPage(1);
-        setPageTextRuns([]);
       } catch (caught) {
         if (!cancelled) {
           setPdfError(resolveErrorMessage(caught, language, "PREVIEW_UNAVAILABLE"));
           setPdfDocument(null);
           setPageCount(0);
-          setPageTextRuns([]);
         }
       } finally {
         if (!cancelled) setPdfLoading(false);
@@ -3588,7 +2333,7 @@ export default function EditPdfPage() {
       renderTaskRef.current?.cancel?.();
       void pdfSession?.destroy();
     };
-  }, [file, vt.renderFailed, invalidateRenderedPage]);
+  }, [file, language, vt.pageLimit, invalidateRenderedPage, retryDocument]);
 
   useEffect(() => {
     let cancelled = false;
@@ -3597,7 +2342,6 @@ export default function EditPdfPage() {
     const canvas = canvasRef.current;
     renderedPageRef.current = null;
     setPageMetrics(null);
-    setPageTextRuns([]);
     const isLatestRender = () =>
       !cancelled && revision === pageRenderRevisionRef.current &&
       canvas === canvasRef.current &&
@@ -3630,15 +2374,6 @@ export default function EditPdfPage() {
         renderTaskRef.current = renderTask;
         await renderTask.promise;
         if (isLatestRender()) {
-          let textRuns = [];
-          try {
-            const textContent = await page.getTextContent({ disableNormalization: true });
-            textRuns = normalizedTextRuns(textContent, viewport);
-          } catch {
-            // Scanned/image-only pages support overlays, but source text
-            // correction requires selectable text or a separate OCR workflow.
-          }
-          if (!isLatestRender()) return;
           canvas.width = bufferCanvas.width;
           canvas.height = bufferCanvas.height;
           canvas.style.width = `${viewport.width}px`;
@@ -3649,12 +2384,12 @@ export default function EditPdfPage() {
             canvas, revision,
           };
           setPageMetrics({
+            document:pdfDocument, pageNumber:currentPage, file, zoom,
             width: viewport.width,
             height: viewport.height,
             pdfWidth: unitViewport.width,
             pdfHeight: unitViewport.height,
           });
-          setPageTextRuns(textRuns);
         }
       } catch (caught) {
         if (isLatestRender() && caught?.name !== "RenderingCancelledException") {
@@ -3670,7 +2405,7 @@ export default function EditPdfPage() {
         renderedPageRef.current = null;
       }
     };
-  }, [file, pdfDocument, currentPage, zoom, pdfLoading, vt.renderFailed]);
+  }, [file, pdfDocument, currentPage, zoom, pdfLoading, language]);
 
   async function validateImage(nextFile) {
     if (!nextFile) return null;
@@ -3679,15 +2414,17 @@ export default function EditPdfPage() {
       FILE_SECURITY_POLICY.pdfEditImage,
     );
     if (securityError) {
-      setError(securityError);
+      setError(language === "fr" ? vt.assetError : securityError);
       return null;
     }
     setError("");
-    return nextFile;
+    const type = getFileExtension(nextFile.name).toLowerCase() === ".png" ? "image/png" : "image/jpeg";
+    return nextFile.type === type ? nextFile : new File([nextFile],nextFile.name,{type,lastModified:nextFile.lastModified});
   }
 
   async function handlePickedPdfFile(nextFile) {
     if (!nextFile || busy || submitControllerRef.current) return;
+    if (fileInputRef.current) fileInputRef.current.value = "";
     const pickRevision = ++filePickRevisionRef.current;
     const securityError = await validateBrowserUpload(
       nextFile,
@@ -3695,7 +2432,7 @@ export default function EditPdfPage() {
     );
     if (pickRevision !== filePickRevisionRef.current || submitControllerRef.current) return;
     if (securityError) {
-      setError(securityError);
+      setError(language === "fr" ? vt.sourceError : securityError);
       return;
     }
     setError("");
@@ -3709,7 +2446,11 @@ export default function EditPdfPage() {
     setFuture([]);
     setSelectedId(null);
     setInlineEditingId(null);
-    setPageTextRuns([]);
+    setTool("select");
+    setOcrLanguage("auto");
+    setLanguages([]);
+    setZoom(1);
+    receipt.current = null;
     setFile(nextFile);
     setOutputFilename(
       normalizePdfFilename(
@@ -3735,7 +2476,6 @@ export default function EditPdfPage() {
     setFuture([]);
     setSelectedId(null);
     setInlineEditingId(null);
-    setPageTextRuns([]);
     setResponse(null);
     setPdfError("");
     if (fileInputRef.current) fileInputRef.current.value = "";
@@ -3764,25 +2504,25 @@ export default function EditPdfPage() {
     setTool("add_image");
   }
 
-  function createCorrectionFromTextRun(run) {
-    if (!canEditRenderedPage() || !run) return;
-    const rectangle = fitRectangle({
-      x: run.rectangle.x - 0.002,
-      y: run.rectangle.y - 0.002,
-      width: run.rectangle.width + 0.004,
-      height: run.rectangle.height + 0.004,
-    });
-    const item = makeItem("replace_text", currentPage, rectangle, null, {
-      text: run.text,
-      fontSize: run.fontSize,
-      fontFamily: run.fontFamily,
-      bold: run.bold,
-      italic: run.italic,
-    });
-    commitItems((current) => [...current, item]);
-    setSelectedId(item.id);
-    setTool("select");
-    startInlineTextEdit(item.id);
+  function placeCentred() {
+    if (!canEditRenderedPage() || ["pan","select","draw","edit_text"].includes(tool)) return;
+    if (tool === "add_image" && !pendingImageRef.current) return;
+    const item = makeItem(tool, currentPage, {x:.32,y:.43,width:.36,height:.14}, pendingImageRef.current);
+    pendingImageRef.current = null;
+    commitItems(current => [...current,item]);
+    setSelectedId(item.id); setTool("select");
+    if (tool === "add_text") startInlineTextEdit(item.id);
+  }
+
+  function restoreDraft({rows,output,language:storedOcr}) {
+    if (submitControllerRef.current || rows.some(item => item.page_number < 1 || item.page_number > pageCount)) return;
+    finishInlineTextEdit();
+    commitItems(rows);
+    setOcrLanguage(storedOcr || "auto");
+    setOutputFilename(normalizePdfFilename(output,"edited-document.pdf"));
+    setTool(rows.some(item => SOURCE_TEXT_KINDS.has(item.kind)) ? "edit_text" : "select");
+    setSelectedId(null); setFocusedSourceId(null);
+    if (rows.length) goToPage(rows[0].page_number);
   }
 
   function beginPageInteraction(event) {
@@ -3790,14 +2530,14 @@ export default function EditPdfPage() {
       !canEditRenderedPage() ||
       !overlayRef.current ||
       event.target !== overlayRef.current ||
-      tool === "select"
+      tool === "select" || tool === "pan" || interactionRef.current || event.isPrimary === false || event.button !== 0
     )
       return;
     event.preventDefault();
     if (tool === "edit_text") {
       if (!sourceProfile || sourceLoading) return;
       const point = normalizedPoint(event, overlayRef.current);
-      const available = sourceProfile.blocks.filter((block) => block.editable);
+      const available = sourceProfile.blocks.filter(block => block.can_insert);
       const reference = [...available].sort((first, second) =>
         (Math.abs(first.rectangle.y-point.y)+Math.abs(first.rectangle.x-point.x)) -
         (Math.abs(second.rectangle.y-point.y)+Math.abs(second.rectangle.x-point.x)))[0];
@@ -3814,6 +2554,7 @@ export default function EditPdfPage() {
     overlayRef.current.setPointerCapture(event.pointerId);
     const point = normalizedPoint(event, overlayRef.current);
     interactionRef.current = {
+      pointerId:event.pointerId,
       type: tool === "draw" ? "draw-new" : "rect-new",
       renderRevision: pageRenderRevisionRef.current,
       start: point,
@@ -3825,11 +2566,13 @@ export default function EditPdfPage() {
   }
 
   function beginItemInteraction(event, item, mode) {
+    if (interactionRef.current || event.isPrimary === false || event.button !== 0) return;
     if (!canEditRenderedPage() || item.page_number !== currentPage) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture?.(event.pointerId);
     const point = normalizedPoint(event, overlayRef.current);
     interactionRef.current = {
+      pointerId:event.pointerId,
       type: mode,
       renderRevision: pageRenderRevisionRef.current,
       itemId: item.id,
@@ -3840,6 +2583,7 @@ export default function EditPdfPage() {
   }
 
   function movePageInteraction(event) {
+    if (event.pointerId !== undefined && interactionRef.current?.pointerId !== event.pointerId) return;
     const interaction = interactionRef.current;
     if (!interaction || !overlayRef.current) return;
     if (!canEditRenderedPage() || interaction.renderRevision !== pageRenderRevisionRef.current) {
@@ -3854,6 +2598,9 @@ export default function EditPdfPage() {
       return;
     }
     if (interaction.type === "draw-new") {
+      if (interaction.points?.length >= 33000) {
+        cancelPageInteraction(event); setError(vt.limit); return;
+      }
       const points = [...(interaction.points || []), point];
       interaction.points = points;
       interaction.last = point;
@@ -3894,6 +2641,7 @@ export default function EditPdfPage() {
   }
 
   function finishPageInteraction(event) {
+    if (event.pointerId !== undefined && interactionRef.current?.pointerId !== event.pointerId) return;
     const interaction = interactionRef.current;
     if (!interaction) return;
     if (!canEditRenderedPage() || interaction.renderRevision !== pageRenderRevisionRef.current) {
@@ -3916,23 +2664,12 @@ export default function EditPdfPage() {
         return;
       }
       const assetFile = tool === "add_image" ? pendingImageRef.current : null;
-      const properties =
-        tool === "replace_text"
-          ? textDefaultsForRectangle(pageTextRuns, rectangle)
-          : {};
-      const item = makeItem(
-        tool,
-        currentPage,
-        rectangle,
-        assetFile,
-        properties,
-      );
+      const item = makeItem(tool, currentPage, rectangle, assetFile);
       pendingImageRef.current = null;
       commitItems((current) => [...current, item]);
       setSelectedId(item.id);
       setTool("select");
       if (
-        tool === "replace_text" ||
         tool === "add_text" ||
         tool === "add_comment"
       ) {
@@ -3972,10 +2709,11 @@ export default function EditPdfPage() {
       return;
     }
 
-    if (interaction.snapshot) pushHistory(interaction.snapshot);
+    if (interaction.snapshot && interaction.snapshot !== itemsRef.current) pushHistory(interaction.snapshot);
   }
 
   function cancelPageInteraction(event) {
+    if (event.pointerId !== undefined && interactionRef.current?.pointerId !== event.pointerId) return;
     const interaction = interactionRef.current;
     if (!interaction) return;
     interactionRef.current = null;
@@ -4047,7 +2785,9 @@ export default function EditPdfPage() {
     event.preventDefault();
     if (!canEditRenderedPage() || submitControllerRef.current) return;
     setError("");
-    setResponse(null);
+    const regenerate = event.nativeEvent?.submitter?.value === "regenerate";
+    if (response?.result && !regenerate) { setPreviewOpen(true); return; }
+    if (regenerate && !window.confirm(vt.confirmRegenerate)) return;
     if (!file) {
       setError(t.noFile);
       return;
@@ -4073,6 +2813,7 @@ export default function EditPdfPage() {
       return;
     }
 
+    if (regenerate) { receipt.current = null; editRevisionRef.current++; }
     setBusy(true);
     setBusyStage(vt.preparingRequest);
     const controller = new AbortController();
@@ -4082,7 +2823,9 @@ export default function EditPdfPage() {
     try {
       const operations = await serializeItems(submittedItems, vt);
       if (!operations.length) throw Object.assign(new Error("SOURCE_TEXT_UNCHANGED"), { code:"SOURCE_TEXT_UNCHANGED" });
+      const json = validateEditPayload(operations, vt);
       const formData = new FormData();
+      formData.append("ocr_lang", ocrLanguage);
       const source = editSourceRef.current;
       const reuseSource = source?.file === file && source.owner === sourceOwnerKey && source.expires > Date.now();
       if (reuseSource) {
@@ -4090,12 +2833,7 @@ export default function EditPdfPage() {
       } else {
         formData.append("file", file);
       }
-      formData.append(
-        "operations_json",
-        JSON.stringify(
-          operations.map(({ _assetFile, ...operation }) => operation),
-        ),
-      );
+      formData.append("operations_json", json);
       for (const operation of operations) {
         if (operation._assetFile) {
           formData.append(
@@ -4112,17 +2850,17 @@ export default function EditPdfPage() {
       formData.append("generate_preview", "true");
       formData.append("system_language", systemLanguageFor(language));
       setBusyStage(vt.secureProcessing);
-      const nextResponse = await postAnalyzerFeature(
-        FEATURE_PATH,
-        formData,
-        Boolean(user),
-        {
-          signal: controller.signal,
-        },
-      );
+      const nextResponse = await submitEdit({
+        form:formData, authenticated:Boolean(user), controller, receipt, revision:submittedRevision,
+        stage:setBusyStage, copy:vt,
+      });
       if (controller.signal.aborted || editRevisionRef.current !== submittedRevision) return;
       if (
-        (reuseSource && nextResponse?.result?.source_checksum_sha256 !== source.checksum) ||
+        nextResponse?.result?.source_checksum_sha256 !== loadedDocumentRef.current?.checksum ||
+        !/^[a-f0-9]{64}$/.test(nextResponse?.result?.source_checksum_sha256 || "") ||
+        !/^[a-f0-9]{64}$/.test(nextResponse?.result?.output_checksum_sha256 || "") ||
+        nextResponse?.result?.operations_requested !== operations.length ||
+        nextResponse?.result?.page_count !== pageCount ||
         nextResponse?.result?.operations_applied !== operations.length ||
         nextResponse?.result?.operation_results?.length !== operations.length ||
         nextResponse.result.operation_results.some((entry, index) =>
@@ -4145,11 +2883,8 @@ export default function EditPdfPage() {
         // Never silently repeat a quota-bearing final edit request.
         editSourceRef.current = null;
       }
-      setError(
-        caught?.name === "AbortError"
-          ? vt.processingCancelled
-          : sourceErrorMessage(caught, language, resolveErrorMessage(caught, language, "PROCESSING_FAILED")),
-      );
+      const local = Object.values(vt).includes(caught?.message) ? caught.message : null;
+      setError(editFailure(caught, vt, local || sourceErrorMessage(caught, language, resolveErrorMessage(caught, language, "PROCESSING_FAILED"))));
     } finally {
       if (submitControllerRef.current === controller) submitControllerRef.current = null;
       setBusy(false);
@@ -4163,11 +2898,6 @@ export default function EditPdfPage() {
       result?.pdf_artifact?.download_url ||
       result?.file?.download_url,
   );
-  const previewUrl = normalizeArtifactUrl(
-    result?.preview?.download_url || result?.preview_pdf?.download_url,
-  );
-  const inlinePreviewUrl = inlineArtifactUrl(previewUrl || outputUrl);
-
   function downloadReviewedFile(verifiedFile) {
     const url = URL.createObjectURL(verifiedFile);
     const link = document.createElement("a");
@@ -4180,12 +2910,11 @@ export default function EditPdfPage() {
 
   const selectedSourceBlock = SOURCE_TEXT_KINDS.has(selectedItem?.kind)
     ? selectedItem.sourceBlock
-    : sourceProfile?.blocks.find((block) => block.id === focusedSourceId);
+    : selectedItem ? null : sourceProfile?.blocks.find((block) => block.id === focusedSourceId);
 
   function navigateBack() {
     if (busy) return;
-    if (items.length && !response && !window.confirm(vt.unsavedLeaveConfirm))
-      return;
+    if (items.length && !reviewed && !window.confirm(vt.unsavedLeaveConfirm)) return;
     router.back();
   }
 
@@ -4223,6 +2952,7 @@ export default function EditPdfPage() {
 
         {!file ? (
           <section className="mx-auto max-w-3xl rounded-3xl border app-surface-strong p-6">
+            {error ? <p role="alert" className="rounded-xl border border-red-500 p-3">{error}</p> : null}
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -4236,6 +2966,8 @@ export default function EditPdfPage() {
           </section>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-6">
+            <EditPdfDrafts file={file} owner={sourceOwnerKey} items={items} output={outputFilename} language={ocrLanguage}
+              onRestore={restoreDraft} copy={vt} disabled={busy || !pageReady} />
             <section className="rounded-3xl border app-surface-strong p-4 md:p-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
@@ -4314,7 +3046,8 @@ export default function EditPdfPage() {
                             key={id}
                             type="button"
                             onClick={() => chooseTool(id)}
-                            disabled={busy || !pageReady || (id === "edit_text" && (!sourceProfile || sourceLoading))}
+                            aria-pressed={tool === id}
+                            disabled={busy || !pageReady}
                             className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm font-semibold transition disabled:opacity-50 ${
                               tool === id
                                 ? "border-blue-400 bg-blue-500/15 text-blue-100"
@@ -4329,7 +3062,22 @@ export default function EditPdfPage() {
                     </fieldset>
                   ))}
                 </div>
-                {tool !== "edit_text" ? (
+                <p className="mt-3 text-sm app-text-muted">{vt.previewHint}</p>
+                <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+                  {!["select","draw","edit_text","pan"].includes(tool) && <button type="button"
+                    onClick={placeCentred} disabled={!pageReady} className="rounded-lg border px-3 py-2">{vt.place}</button>}
+                  {tool === "select" && <span>{vt.moveHint}</span>}
+                  {["remove_image","remove_text","whiteout","remove_signature"].includes(tool) && <span>{vt.removalHint}</span>}
+                  {tool === "remove_signature" && <span>{vt.signatureHint}</span>}
+                  {(tool === "edit_text" || tool === "remove_text") && languages.length > 0 &&
+                    <label>{vt.ocrLanguage} <select className="rounded border app-surface p-2" value={ocrLanguage}
+                      disabled={busy || items.some(item => SOURCE_TEXT_KINDS.has(item.kind) || item.kind === "remove_text")}
+                      onChange={event => { setOcrLanguage(event.target.value); editRevisionRef.current++; setResponse(null); }}>
+                      <option value="auto">{vt.auto}</option>
+                      {languages.map(code => <option key={code} value={code}>{code}</option>)}
+                    </select></label>}
+                </div>
+                {tool !== "edit_text" && tool !== "pan" ? (
                   <p className="mt-3 text-sm app-text-muted">
                     {toolInstruction(tool, vt)}
                   </p>
@@ -4355,7 +3103,7 @@ export default function EditPdfPage() {
                         type="button"
                         onClick={() => goToPage(currentPage - 1)}
                         disabled={currentPage <= 1}
-                        title={vt.previousPage}
+                        aria-label={vt.previousPage} title={vt.previousPage}
                         className="rounded-xl border app-surface p-2 app-text disabled:opacity-35"
                       >
                         <ChevronLeft className="h-4 w-4" />
@@ -4385,7 +3133,7 @@ export default function EditPdfPage() {
                         type="button"
                         onClick={() => goToPage(currentPage + 1)}
                         disabled={!pageCount || currentPage >= pageCount}
-                        title={vt.nextPage}
+                        aria-label={vt.nextPage} title={vt.nextPage}
                         className="rounded-xl border app-surface p-2 app-text disabled:opacity-35"
                       >
                         <ChevronRight className="h-4 w-4" />
@@ -4397,7 +3145,7 @@ export default function EditPdfPage() {
                         onClick={() =>
                           changeZoom(-0.1)
                         }
-                        title={vt.zoomOut}
+                        aria-label={vt.zoomOut} title={vt.zoomOut}
                         className="rounded-xl border app-surface p-2 app-text"
                       >
                         <ZoomOut className="h-4 w-4" />
@@ -4410,7 +3158,7 @@ export default function EditPdfPage() {
                         onClick={() =>
                           changeZoom(0.1)
                         }
-                        title={vt.zoomIn}
+                        aria-label={vt.zoomIn} title={vt.zoomIn}
                         className="rounded-xl border app-surface p-2 app-text"
                       >
                         <ZoomIn className="h-4 w-4" />
@@ -4418,7 +3166,7 @@ export default function EditPdfPage() {
                     </div>
                   </div>
 
-                  <div className="h-[650px] overflow-auto bg-slate-950/25 p-5">
+                  <div className="h-[min(75dvh,760px)] min-h-[320px] overflow-auto bg-slate-950/25 p-3 md:p-5">
                     {pdfLoading ? (
                       <div className="flex h-full items-center justify-center gap-3 text-sm app-text-muted">
                         <Loader2 className="h-5 w-5 animate-spin" />
@@ -4428,6 +3176,9 @@ export default function EditPdfPage() {
                       <div className="mx-auto mt-16 max-w-xl rounded-2xl border border-red-400/30 bg-red-400/10 p-5 text-sm text-red-200">
                         <AlertTriangle className="mr-2 inline h-4 w-4" />
                         {pdfError}
+                        <button type="button" className="ml-3 rounded-lg border px-3 py-2" onClick={() => {
+                          setPdfError(""); setRetryDocument(n => n + 1);
+                        }}>{vt.retryPage}</button>
                       </div>
                     ) : (
                       <div
@@ -4460,7 +3211,8 @@ export default function EditPdfPage() {
                         {pageMetrics ? (
                           <div
                             ref={overlayRef}
-                            className={`absolute inset-0 touch-none ${
+                            style={{touchAction: tool === "pan" ? "auto" : "none"}}
+                            className={`absolute inset-0 ${
                               tool === "select"
                                 ? "cursor-default"
                                 : "cursor-crosshair"
@@ -4469,6 +3221,7 @@ export default function EditPdfPage() {
                             onPointerMove={movePageInteraction}
                             onPointerUp={finishPageInteraction}
                             onPointerCancel={cancelPageInteraction}
+                            onLostPointerCapture={cancelPageInteraction}
                           >
                             {sourceProfile ? sourceProfile.blocks.map((block) => {
                               const changed = items.find((item) => item.kind === "source_text" && item.sourceBlock.id === block.id);
@@ -4549,7 +3302,7 @@ export default function EditPdfPage() {
                   <fieldset disabled={!pageReady} className="min-w-0 border-0 p-0">
                     {tool === "edit_text" || selectedSourceBlock ? <SourceTextInspector block={selectedSourceBlock} copy={vt}
                       format={selectedItem?.sourceFormat || {}}
-                      canFormat={Boolean(tool === "edit_text" && selectedSourceBlock?.editable && selectedSourceBlock.source_kind === "native" && !sourceProfile?.rotation && Math.abs(Number(selectedSourceBlock.angle) || 0) <= 0.1 && selectedItem?.kind !== "source_insert")}
+                      canFormat={tool === "edit_text" && selectedItem?.kind !== "source_insert" && supportedSourceFormat(selectedSourceBlock,selectedItem?.text ?? selectedSourceBlock?.text)}
                       onFormat={updateSourceFormat}
                       changed={SOURCE_TEXT_KINDS.has(selectedItem?.kind)} onRestore={deleteSelected} /> : <EditInspector
                       fontOptions={Array.from(new Set([...FONT_OPTIONS.map((option) => option.value), ...(sourceProfile?.font_families || []), ...(sourceProfile?.fonts || []).map((font) => font.name)])).map((value) => ({value, label:FONT_OPTIONS.find((option) => option.value === value)?.label || value}))}
@@ -4588,7 +3341,7 @@ export default function EditPdfPage() {
                             onClick={() => {
                               goToPage(item.page_number);
                               setSelectedId(item.id);
-                              setTool("select");
+                              setTool(SOURCE_TEXT_KINDS.has(item.kind) ? "edit_text" : "select");
                             }}
                             className={`flex w-full items-center justify-between gap-3 rounded-2xl border p-3 text-left ${
                               selectedId === item.id
@@ -4670,7 +3423,7 @@ export default function EditPdfPage() {
                 <div className="mt-4 flex gap-2">
                   <button
                     type="submit"
-                    disabled={busy || !pageReady}
+                    disabled={busy || !pageReady || !items.length}
                     className="inline-flex min-w-0 flex-1 items-center justify-center gap-2 rounded-2xl bg-[var(--app-button-bg)] px-5 py-4 text-sm font-semibold text-[var(--app-button-text)] disabled:opacity-60"
                   >
                     {busy ? (
@@ -4714,6 +3467,10 @@ export default function EditPdfPage() {
                   <button type="button" onClick={() => setPreviewOpen(true)}
                     className="rounded-xl bg-[var(--app-button-bg)] px-4 py-2 text-sm font-semibold text-[var(--app-button-text)]">{vt.previewTitle}</button>
                 </div>
+                {!reviewed && <button type="submit" value="regenerate" disabled={busy || !pageReady}
+                  className="mt-3 rounded-lg border px-3 py-2 text-sm">{vt.regenerate}</button>}
+                {reviewed && reviewedFile ? <button type="button" onClick={() => downloadReviewedFile(reviewedFile)}
+                  className="my-3 inline-flex items-center gap-2 rounded-xl border px-4 py-2"><Download className="h-4 w-4"/>{vt.downloadAgain}</button> : null}
                 {reviewed && reviewedFile ? <ProductionOutputActions
                   key={result.output_checksum_sha256}
                   verifiedFile={reviewedFile}
@@ -4728,7 +3485,7 @@ export default function EditPdfPage() {
           </form>
         )}
 
-        <EditPdfReview open={previewOpen} result={result} copy={vt} onClose={() => setPreviewOpen(false)} onDownload={downloadReviewedFile} />
+        <EditPdfReview verifiedFile={reviewedFile} open={previewOpen} result={result} copy={vt} onClose={() => setPreviewOpen(false)} onDownload={downloadReviewedFile} />
         <input
           ref={fileInputRef}
           type="file"

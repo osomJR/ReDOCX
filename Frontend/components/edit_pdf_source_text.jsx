@@ -43,7 +43,7 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
   const originalHeight = rectangle.height * pageMetrics.height;
   const localWidth = inserted ? rectangle.width * pageMetrics.width : (format.width_scale ? Math.min(block.layout_width * scale * format.width_scale, pageMetrics.width * (1 - (block.origin?.x ?? rectangle.x))) : block.layout_width * scale);
   const limitHeight = inserted ? rectangle.height * pageMetrics.height : (format.height_scale ? Math.min(block.max_height * scale * format.height_scale, pageMetrics.height * (1 - rectangle.y)) : block.max_height * scale);
-  const height = Math.min(limitHeight, Math.max(originalHeight, draftHeight || 0));
+
 
   useLayoutEffect(() => {
     setBaseline(baselineOffset(family, fontSize, lineHeight));
@@ -67,6 +67,12 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
           Object.assign(span.style, sourceFontAppearance(runFont));
           span.style.fontSize = `${run.font_size * scale * fontScale}px`;
           span.style.color = format.color_hex || run.color;
+          span.style.opacity = String(run.opacity ?? 1);
+          if (run.horizontal_scale && Math.abs(run.horizontal_scale - horizontalScale) > 0.005) {
+            span.style.display = "inline-block";
+            span.style.transformOrigin = "left center";
+            span.style.transform = "scaleX(" + (run.horizontal_scale / horizontalScale) + ")";
+          }
           if (run.baseline_shift) { span.style.position = "relative"; span.style.top = `${run.baseline_shift * scale * fontScale}px`; }
           return span;
         }));
@@ -82,7 +88,7 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
     if (frame && bounds.width && bounds.height) setInkBounds({
       left:bounds.left-frame.left,top:bounds.top-frame.top,right:bounds.right-frame.left,bottom:bounds.bottom-frame.top,
     });
-  }, [value, active, localWidth, fontSize, lineHeight, format.color_hex]);
+  }, [value, active, localWidth, fontSize, lineHeight, format.color_hex, block, fontScale, horizontalScale, inserted, profile.fonts, scale]);
 
   useLayoutEffect(() => {
     if (!active || !editorRef.current) return;
@@ -133,8 +139,12 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
   const maskWidth = Math.max(x+rectangle.width*pageMetrics.width,...corners.map((point) => point.x))-maskX;
   const maskHeight = Math.max(y+originalHeight,...corners.map((point) => point.y))-maskY;
   const overflow = draftHeight > limitHeight + 1;
-  const supported = new Set((profile.fonts || []).filter((candidate) => block.spans?.some((run) => run.font_key === candidate.key) || candidate.key === block.font_key).flatMap((candidate) => candidate.codepoints || []));
-  const missingGlyph = supported.size > 0 && Array.from(value).some((character) => character !== "\n" && !supported.has(character.codePointAt(0)));
+  const fonts = (profile.fonts || []).filter(font => block.spans?.some(run => run.font_key === font.key) || font.key === block.font_key);
+  const missingGlyph = fonts.length > 0 && Array.from(new Set(value)).some(character => {
+    if (/\s/u.test(character)) return false;
+    const point = character.codePointAt(0);
+    return !fonts.some(font => font.coverage?.some(([a, b]) => point >= a && point <= b) || font.codepoints?.includes(point));
+  });
   return (
     <div data-source-editor="true" className="absolute z-20"
       onPointerDown={(event) => event.stopPropagation()}
@@ -145,15 +155,15 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
           width:line.width*pageMetrics.width, height:line.height*pageMetrics.height,
           backgroundImage:`url("${profile.background}")`, backgroundSize:`${pageMetrics.width}px ${pageMetrics.height}px`,
           backgroundPosition:`${-line.x*pageMetrics.width}px ${-line.y*pageMetrics.height}px`, backgroundRepeat:"no-repeat" }} />)}
-      <div ref={editorRef} role="textbox" aria-multiline="true" aria-label={copy.directText}
+      <div ref={editorRef} tabIndex={enabled ? 0 : -1} role="textbox" aria-multiline="true" aria-label={copy.directText}
         contentEditable={active && enabled ? "plaintext-only" : false} suppressContentEditableWarning
         spellCheck={false} data-placeholder={inserted ? copy.insertPlaceholder : undefined}
         className="absolute cursor-text outline-none focus:ring-1 focus:ring-blue-500/60 empty:before:content-[attr(data-placeholder)] empty:before:text-slate-400"
         style={{ left: originX-maskX, top: originY-baseline-maskY, width: localWidth/horizontalScale,
           minHeight: lineHeight, maxHeight: limitHeight, color: format.color_hex || block.color,
           pointerEvents: enabled ? "auto" : "none",
-          fontFamily: family, ...sourceFontAppearance(font), fontSize, lineHeight: `${lineHeight}px`,
-          textAlign:block.alignment || "left", textIndent:(block.first_indent || 0)*scale/horizontalScale,
+          opacity: inserted ? block.spans?.[0]?.opacity ?? 1 : 1, fontFamily: family, ...sourceFontAppearance(font), fontSize, lineHeight: `${lineHeight}px`,
+          textAlign:inserted ? "left" : block.alignment || "left", textIndent:(inserted ? 0 : block.first_indent || 0)*scale/horizontalScale,
           whiteSpace: "pre-wrap", overflowWrap: "anywhere", padding: 0, margin: 0,
           transform: angle || horizontalScale !== 1 ? `rotate(${angle}deg) scaleX(${horizontalScale})` : undefined,
           transformOrigin: `0 ${baseline}px`, boxSizing: "border-box" }}
@@ -172,6 +182,8 @@ export default function SourceTextBlock({ block, item, profile, pageMetrics, act
         }}
         onBlur={onFinish}
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (!active && enabled && event.key === "Enter") {event.preventDefault();onBegin(block,item);return;}
           if (event.key === "Escape" || ((event.ctrlKey || event.metaKey) && event.key === "Enter")) {
             event.preventDefault(); event.currentTarget.blur();
           }

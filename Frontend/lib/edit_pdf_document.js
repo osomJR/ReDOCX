@@ -1,8 +1,8 @@
 // This worker belongs only to Edit PDF. Keep the API, reviewed worker and
 // published asset in sync when reviewing a future pdfjs-dist update.
-export const EDIT_PDF_PDFJS_VERSION = "6.1.200";
+export const EDIT_PDF_PDFJS_VERSION = "6.5.438";
 export const EDIT_PDF_WORKER_URL =
-  "/redocx-edit-pdf/pdf.worker-6.1.200-unicode-8eb8165cad1fe12b.mjs";
+  "/redocx-edit-pdf/pdf.worker-6.5.438-unicode-4024f31c664b8261.mjs";
 
 const WORKER_CLEANUP_TIMEOUT_MS = 1000;
 
@@ -88,7 +88,12 @@ export function createEditPdfDocumentSession(data, { onWorkerError } = {}) {
     workerPort.addEventListener("error", handleWorkerError);
     workerPort.addEventListener("messageerror", handleWorkerError);
     pdfWorker = pdfjs.PDFWorker.create({ port: workerPort });
-    loadingTask = pdfjs.getDocument({ data, worker: pdfWorker });
+    const assets = new URL("/redocx-edit-pdf/" + EDIT_PDF_PDFJS_VERSION + "/", window.location.origin).href;
+    loadingTask = pdfjs.getDocument({
+      data, worker:pdfWorker, cMapUrl:assets + "cmaps/", cMapPacked:true,
+      standardFontDataUrl:assets + "standard_fonts/", wasmUrl:assets + "wasm/",
+      iccUrl:assets + "iccs/", isEvalSupported:false,
+    });
     const documentProxy = await loadingTask.promise;
     if (disposed) throw abortedError();
     opened = true;

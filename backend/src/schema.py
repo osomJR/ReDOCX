@@ -2452,6 +2452,8 @@ class PdfEditOperationResult(BaseModel):
     source_page_number: Optional[int] = Field(default=None, ge=1)
     source_kind: Optional[Literal["native", "ocr"]] = None
     font_substituted: Optional[bool] = None
+    requested_font: Optional[str] = None
+    rendered_fonts: Optional[List[str]] = None
     status: Literal["applied"] = "applied"
     verification: NonEmptyStr
     targets_changed: int = Field(..., ge=1)

@@ -135,6 +135,8 @@ def validate_manifest(feature, raw, user):
         if not isinstance(field,str) or field not in FIELDS[feature] | {METADATA_FIELD} or not isinstance(name,str) or not 1 <= len(name) <= 512 or any(ord(c)<32 for c in name) or not isinstance(mime,str) or len(mime)>200 or not re.fullmatch(r'[A-Za-z0-9!#$&^_.+/-]*',mime) or type(size) is not int or size<=0:
             raise error(400,'invalid_staged_upload','Invalid file metadata.')
         counts[field] = counts.get(field,0)+1
+        if field == "edit_assets" and counts[field] > 25:
+            raise error(400, "invalid_staged_upload", "Edit PDF accepts at most 25 assets.")
         if field in ('file', METADATA_FIELD) and counts[field]>1:
             raise error(400,'invalid_staged_upload','Only one file is allowed in this field.')
         suffix = Path(name).suffix.lower()

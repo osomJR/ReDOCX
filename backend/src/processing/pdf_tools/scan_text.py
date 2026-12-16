@@ -7,6 +7,10 @@ generated PDF. Handwriting, stamps and artwork remain image content.
 from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
+import re
+from .edit_safety import checkpoint, verify_region
 from functools import lru_cache
 from io import StringIO
 import csv
@@ -31,8 +35,23 @@ class ScanTextError(ValueError):
     pass
 
 
+_preferred = ContextVar("edit_ocr_language", default="auto")
+
+
+@contextmanager
+def ocr_language(language):
+    if language != "auto" and (not re.fullmatch(r"[a-z]{3}(?:_[a-zA-Z]{3,8})?", language)
+                               or language not in installed_languages()):
+        raise ScanTextError("The selected OCR language is unavailable.")
+    token = _preferred.set(language)
+    try:
+        yield
+    finally:
+        _preferred.reset(token)
+
+
 @lru_cache(maxsize=1)
-def _languages() -> str:
+def installed_languages() -> tuple[str, ...]:
     binary = shutil.which("tesseract")
     if not binary:
         raise ScanTextError("OCR is unavailable: install Tesseract to edit scanned text.")
@@ -41,7 +60,14 @@ def _languages() -> str:
                                 text=True, check=True, timeout=5)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ScanTextError("OCR language data is unavailable.") from exc
-    available = set(result.stdout.splitlines()[1:])
+    return tuple(sorted(code for code in result.stdout.splitlines()[1:]
+                        if re.fullmatch(r"[a-z]{3}(?:_[a-zA-Z]{3,8})?", code) and code != "osd"))
+
+
+def _languages() -> str:
+    if _preferred.get() != "auto":
+        return _preferred.get()
+    available = installed_languages()
     requested = os.getenv("REDOCX_EDIT_OCR_LANGUAGES", "eng+fra").split("+")
     chosen = [language for language in requested if language in available]
     if not chosen:
@@ -52,7 +78,10 @@ def _languages() -> str:
 def needs_ocr(page: fitz.Page) -> bool:
     area = max(1, page.cropbox.get_area())
     # Logos and small photographs do not trigger recognition of a native page.
-    if any(fitz.Rect(image["bbox"]).get_area() > area * 0.08 for image in page.get_image_info()):
+    images = page.get_image_info()
+    # Small cards and partial scans may occupy only a few percent of a sheet.
+    threshold = .005 if not page.get_text().strip() else .08
+    if any(fitz.Rect(image["bbox"]).get_area() > area * threshold for image in images):
         return True
     return not page.get_text().strip() and len(page.get_drawings()) > 500
 
@@ -60,6 +89,7 @@ def needs_ocr(page: fitz.Page) -> bool:
 def recognize_lines(page: fitz.Page, checksum: str, native_rects: list[fitz.Rect]) -> list[dict]:
     if not needs_ocr(page):
         return []
+    checkpoint()
     language = _languages()
     key = (checksum, page.number, language, tuple(tuple(rect) for rect in native_rects))
     with _LOCK:
@@ -76,10 +106,14 @@ def recognize_lines(page: fitz.Page, checksum: str, native_rects: list[fitz.Rect
     rotation = page.rotation
     try:
         page.set_rotation(0)
-        scale = min(3.0, (MAX_PIXELS / max(1, page.rect.get_area())) ** 0.5)
+        # Choose a denser raster when a small scan sits on a large sheet.
+        images = page.get_image_info()
+        small = len(images) == 1 and fitz.Rect(images[0]["bbox"]).get_area() < page.rect.get_area() * .25
+        scale = min(5.0 if small else 3.0, (MAX_PIXELS / max(1, page.rect.get_area())) ** 0.5)
         if scale < 0.5:
             raise ScanTextError("The scanned page is too large for safe OCR.")
-        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False, annots=False)
+        clip = (fitz.Rect(images[0]["bbox"]) & page.rect) if small else page.rect
+        pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale), clip=clip, alpha=False, annots=False)
         environment = {**os.environ, "OMP_THREAD_LIMIT": "1"}
         try:
             result = subprocess.run([shutil.which("tesseract"), "stdin", "stdout", "-l", language,
@@ -98,6 +132,8 @@ def recognize_lines(page: fitz.Page, checksum: str, native_rects: list[fitz.Rect
             if confidence < 35:
                 continue
             x, y, width, height = (float(row[field]) / scale for field in ("left", "top", "width", "height"))
+            x += pix.x / scale
+            y += pix.y / scale
             rect = fitz.Rect(x, y, x + width, y + height)
             if rect.is_empty or not page.rect.contains(rect):
                 continue
@@ -125,6 +161,37 @@ def recognize_lines(page: fitz.Page, checksum: str, native_rects: list[fitz.Rect
         _SLOTS.release()
 
 
+def draft_background(pixmap, words, scale):
+    """Repair display pixels only. Publishing still verifies real PDF redaction."""
+    if not words:
+        return pixmap.tobytes("png")
+    try:
+        import cv2
+    except ImportError as exc:
+        raise ScanTextError("Scanned editing requires opencv-python-headless.") from exc
+    from io import BytesIO
+    rgb = np.frombuffer(pixmap.samples, np.uint8).reshape(pixmap.height, pixmap.width, 3).copy()
+    # Limit inpainting to local patches. Avoid creating hundreds of temporary
+    # image XObjects and redaction annotations during a page inspection.
+    cost = 0
+    for word in words:
+        x0,y0,x1,y1 = tuple((word * fitz.Matrix(scale,scale)).irect)
+        left,top = max(0,x0-4),max(0,y0-4)
+        right,bottom = min(pixmap.width,x1+4),min(pixmap.height,y1+4)
+        crop = rgb[top:bottom,left:right]
+        if not crop.size:
+            continue
+        cost += crop.shape[0]*crop.shape[1]
+        if cost > MAX_PIXELS:
+            raise ScanTextError("The scan exceeds the draft repair budget.")
+        mask = np.zeros(crop.shape[:2],np.uint8)
+        mask[max(0,y0-top):y1-top,max(0,x0-left):x1-left] = 255
+        crop[:] = cv2.inpaint(crop,mask,3,cv2.INPAINT_TELEA)
+    output = BytesIO()
+    Image.fromarray(rgb).save(output,format="PNG")
+    return output.getvalue()
+
+
 def erase_scan_words(page: fitz.Page, rectangles: list[fitz.Rect]) -> None:
     """Remove selected scan pixels and restore their local paper background.
 
@@ -134,6 +201,8 @@ def erase_scan_words(page: fitz.Page, rectangles: list[fitz.Rect]) -> None:
     """
     if not rectangles:
         return
+    if len(rectangles) > 1024:
+        raise ScanTextError("Too many words to repair in one selection.")
     try:
         import cv2
     except ImportError as exc:
@@ -164,6 +233,14 @@ def erase_scan_words(page: fitz.Page, rectangles: list[fitz.Rect]) -> None:
         data = BytesIO()
         image.save(data, format="PNG")
         patches.append((rect, data.getvalue()))
+    if len(patches) != len(rectangles):
+        raise ScanTextError("Some scanned words could not be removed safely.")
+    checkpoint()
+    with verify_region(page, rectangles):
+        _apply_repairs(page, patches)
+
+
+def _apply_repairs(page, patches):
     for rect, _data in patches:
         page.add_redact_annot(rect, fill=None, cross_out=False)
     page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_PIXELS,

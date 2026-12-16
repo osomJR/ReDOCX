@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import contextmanager, nullcontext
+from backend import pdf_edit_sessions as edit_sessions
+from backend.src.processing.pdf_tools.edit_safety import EditCancelled, reporting
+from backend.src.processing.pdf_tools.scan_text import installed_languages, ocr_language, ScanTextError
+from backend.src.validation import validate_edit_pdf_request
 import hashlib
 import html
 import json
@@ -868,7 +873,7 @@ def _run_request(
             )
     except (VaultIntegrityError, VaultStorageUnavailable) as exc:
         raise _vault_http_error(exc) from exc
-    except SourceTextError:
+    except (SourceTextError, EditCancelled):
         # Edit PDF returns this scoped, actionable error without changing the
         # shared public-error taxonomy used by the other product features.
         raise
@@ -1245,6 +1250,8 @@ def _parse_edit_operations(
             continue
 
         reference = str(item.get(field) or "")
+        if item.get("operation_id") and reference != "asset:" + str(item["operation_id"]):
+            raise _bad_request("The image reference does not match the operation.")
         if not reference.startswith("asset:") or reference not in resolved_assets:
             raise _bad_request(
                 "Every added image or drawn/uploaded signature must include its uploaded image file."
@@ -1257,7 +1264,7 @@ def _parse_edit_operations(
     try:
         return TypeAdapter(list[PdfEditOperation]).validate_python(loaded)
     except (ValidationError, TypeError, ValueError) as exc:
-        raise _bad_request(f"Invalid PDF edit operations: {exc}") from exc
+        raise _bad_request("Invalid PDF edit operation. Check the text, signature consent, placement and size limits.") from exc
 
 
 def _parse_esignature_request(payload_json: str) -> ESignatureRequest:
@@ -4239,9 +4246,16 @@ def split_pdf_route(
 
 
 
+def _edit_organization_id(user):
+    # The Auth0 adapter exposes signed organization claims inside claims.
+    claims = getattr(user, "claims", {}) or {}
+    org = _user_organization_id(user) or claims.get("org_id") or claims.get("organization_id")
+    return (str(org).strip() or None) if org else None
+
+
 def _edit_source_owner(user, request, response=None):
     if user is not None:
-        return ("user:" + str(user.user_id), _user_organization_id(user))
+        return ("user:" + str(user.user_id), _edit_organization_id(user))
     try:
         return (_anonymous_artifact_owner_id(request, response), None)
     except HTTPException:
@@ -4253,6 +4267,53 @@ def _edit_session_expired():
                         status_code=409, headers={"Cache-Control": "private, no-store"})
 
 
+@router.api_route("/pdf/edit/jobs", methods=["PUT", "GET", "DELETE"])
+def edit_receipt(http_request: Request,
+                 edit_key: str = Header(..., alias="X-ReDOCX-Edit-Key", pattern=r"^[a-f0-9]{32}$"),
+                 current_user: AuthenticatedUser | None = Depends(get_current_user_optional)):
+    # This endpoint has no processing path. It only reserves a receipt, reads
+    # its state or records cancellation for the current principal.
+    result = JSONResponse({}, headers={"Cache-Control": "private, no-store"})
+    try:
+        owner = _edit_source_owner(current_user, http_request, result if http_request.method == "PUT" else None)
+        data = edit_sessions.status(owner, edit_key, http_request.method)
+        if http_request.method == "PUT":
+            data["staging_enabled"] = bucket_enabled()
+        result.body = result.render(data)
+        result.headers["content-length"] = str(len(result.body))
+        return result
+    except (EditSessionExpired, edit_sessions.JobConflict):
+        return JSONResponse({"detail": {"error": "EDIT_RECEIPT_UNAVAILABLE"}}, status_code=409,
+                            headers={"Cache-Control":"private, no-store"})
+
+
+def _edit_profile_response(profile, binary, cookies):
+    headers = {"Cache-Control": "private, no-store", "Pragma": "no-cache"}
+    if not binary:
+        response = JSONResponse(profile, headers=headers)
+    else:
+        # Version 1 = big endian header length, JSON header and raw PNG/font
+        # buffers in header order. The worker streams without a base64 copy.
+        parts = [profile.pop("background")]
+        for font in profile["fonts"]:
+            parts.append(font.pop("data") or b"")
+        profile["part_lengths"] = [len(part) for part in parts]
+        header = json.dumps(profile, ensure_ascii=False, separators=(",", ":")).encode()
+        if len(header) > 8 * 1024 * 1024 or sum(map(len, parts)) > 24 * 1024 * 1024:
+            raise SourceTextError("SOURCE_RESOURCE_LIMIT", "The page exceeds safe inspection limits.")
+
+        def chunks():
+            yield len(header).to_bytes(4, "big")
+            for part in [header, *parts]:
+                for offset in range(0, len(part), 65536):
+                    yield part[offset:offset + 65536]
+
+        response = StreamingResponse(chunks(), media_type="application/vnd.redocx.edit-profile-v1", headers=headers)
+    for cookie in cookies.headers.getlist("set-cookie"):
+        response.headers.append("set-cookie", cookie)
+    return response
+
+
 @router.post("/pdf/edit/inspect")
 def inspect_edit_pdf_route(
     http_request: Request,
@@ -4261,7 +4322,9 @@ def inspect_edit_pdf_route(
     page_number: int = Form(1, ge=1),
     edit_session_id: str | None = Form(None, max_length=64),
     reuse_source: bool = Form(False),
-) -> JSONResponse:
+    binary_profile: bool = Form(False),
+    ocr_lang: str = Form("auto", max_length=16),
+) -> Response:
     """Read typography; optionally reuse the already scanned source."""
     if (file is None) == (edit_session_id is None):
         raise _bad_request("Provide exactly one PDF or editing session reference.")
@@ -4270,22 +4333,28 @@ def inspect_edit_pdf_route(
     peer = str(getattr(http_request.client, "host", "unknown"))
     identity = f"user:{current_user.user_id}" if current_user is not None else f"peer:{peer}"
     try:
-        with source_profile_lease(identity):
+        reference = {}
+        cookies = Response()
+        with source_profile_lease(identity), ocr_language(ocr_lang):
             if edit_session_id:
-                saved_path = resolve_edit_source(_edit_source_owner(current_user, http_request), edit_session_id)
+                saved_path, reference = edit_sessions.renew(_edit_source_owner(current_user, http_request), edit_session_id)
             else:
                 saved_path = _save_upload_to_disk(file, subdir="edit_inspection", default_name="document.pdf")
             with upload_processing_session({"source": str(saved_path)}):
-                profile = inspect_source_page(saved_path, page_number)
-            result = JSONResponse(profile, headers={"Cache-Control": "private, no-store", "Pragma": "no-cache"})
+                profile = inspect_source_page(saved_path, page_number, binary=binary_profile)
+            try:
+                profile["ocr_languages"] = installed_languages()
+            except ScanTextError:
+                profile["ocr_languages"] = []
+            profile["staging_enabled"] = bucket_enabled()
             if reuse_source and not edit_session_id:
-                reference = remember_edit_source(_edit_source_owner(current_user, http_request, result), saved_path)
-                if reference:
-                    keep_source = True
-                    # Preserve any guest cookie set above while updating JSON.
-                    result.body = result.render({**profile, **reference})
-                    result.headers["content-length"] = str(len(result.body))
+                reference = remember_edit_source(_edit_source_owner(current_user, http_request, cookies), saved_path)
+            result = _edit_profile_response({**profile, **reference}, binary_profile, cookies)
+            keep_source = bool(reference) or keep_source
             return result
+    except ScanTextError as exc:
+        return JSONResponse({"detail": {"error":"SOURCE_OCR_UNAVAILABLE","message":str(exc)}},
+                            status_code=422, headers={"Cache-Control":"private, no-store"})
     except EditSessionExpired:
         return _edit_session_expired()
     except SourceTextError as exc:
@@ -4300,7 +4369,12 @@ def inspect_edit_pdf_route(
             saved_path.unlink(missing_ok=True)
 
 
-@router.post("/pdf/edit", response_model=AnalyzerResponse, dependencies=[Depends(rate_limit_for_feature(FeatureType.edit_pdf))])
+# Reuse the *same* trial / entitlement guard after session and payload checks.
+# Its generator releases any paid lease on success, exception or cancellation.
+_edit_guard = contextmanager(rate_limit_for_feature(FeatureType.edit_pdf))
+
+
+@router.post("/pdf/edit", response_model=AnalyzerResponse)
 def edit_pdf_route(
     http_request: Request,
     http_response: Response,
@@ -4308,6 +4382,8 @@ def edit_pdf_route(
     file: UploadFile | None = File(None),
     edit_assets: list[UploadFile] = File(default=[]),
     operations_json: str = Form(...),
+    ocr_lang: str = Form("auto", max_length=16),
+    edit_key: str | None = Header(None, alias="X-ReDOCX-Edit-Key", pattern=r"^[a-f0-9]{32}$"),
     edit_session_id: str | None = Form(None, max_length=64),
     output_filename: str = Form("edited-document.pdf"),
     generate_preview: bool = Form(True),
@@ -4318,7 +4394,11 @@ def edit_pdf_route(
     asset_paths: dict[str, str] = {}
     operation_succeeded = False
     session_path: Path | None = None
-    # Retain the existing processing dependency, quota, and validation path.
+    receipt = None
+    input_payload = None
+    http_response.headers["Cache-Control"] = "private, no-store"
+    if len(operations_json.encode("utf-8")) > MAX_PDF_EDIT_OPERATIONS_JSON_BYTES or len(edit_assets) > 25:
+        raise _bad_request("Edit PDF request exceeds the operation or asset limits.")
     try:
         if edit_session_id:
             session_path = resolve_edit_source(_edit_source_owner(current_user, http_request), edit_session_id)
@@ -4342,14 +4422,25 @@ def edit_pdf_route(
             policy=_policy_for_action(FeatureType.edit_pdf),
             system_language=system_language,
         )
-        response = _run_request(
-            request,
-            **_artifact_owner_kwargs(
-                current_user,
-                request=http_request,
-                response=http_response,
-            ),
-        )
+        validate_edit_pdf_request(request)
+        if edit_key:
+            owner = _edit_source_owner(current_user, http_request)
+            source_digest = input_payload.metadata.checksum_sha256 or sha256_file(Path(input_payload.storage_key))
+            fingerprint = hashlib.sha256(json.dumps([
+                source_digest, operations_json, output_filename, generate_preview, system_language.value, ocr_lang,
+                [(key, sha256_file(Path(path))) for key, path in sorted(asset_paths.items())],
+            ], separators=(",", ":")).encode()).hexdigest()
+            receipt = edit_sessions.Receipt(owner, edit_key, fingerprint)
+            if receipt.replay is not None:
+                operation_succeeded = True
+                return AnalyzerResponse.model_validate(receipt.replay)
+        with ocr_language(ocr_lang), (reporting(receipt.progress) if receipt else nullcontext()):
+            if receipt:
+                receipt.progress("checking")
+            with _edit_guard(http_request, http_response, current_user):
+                ownership = _artifact_owner_kwargs(current_user, request=http_request, response=http_response)
+                ownership["artifact_owner_organization_id"] = _edit_organization_id(current_user)
+                response = _run_request(request, **ownership)
         preview = getattr(response.result, "preview", None)
         preview_filename = getattr(preview, "filename", None)
         resolved_output_filename = getattr(response.result, "filename", output_filename)
@@ -4365,8 +4456,16 @@ def edit_pdf_route(
                 preview,
                 _safe_download_filename(preview_filename),
             )
+        if receipt:
+            receipt.finish(response.model_dump_json())
         operation_succeeded = True
         return response
+    except (EditCancelled, edit_sessions.JobConflict) as exc:
+        code = "EDIT_CANCELLED" if isinstance(exc, EditCancelled) else "EDIT_RECEIPT_UNAVAILABLE"
+        return JSONResponse({"detail":{"error":code}}, status_code=409, headers={"Cache-Control":"private, no-store"})
+    except ScanTextError as exc:
+        return JSONResponse({"detail":{"error":"SOURCE_OCR_UNAVAILABLE","message":str(exc)}},
+                            status_code=422, headers={"Cache-Control":"private, no-store"})
     except EditSessionExpired:
         return _edit_session_expired()
     except SourceTextError as exc:
@@ -4378,10 +4477,14 @@ def edit_pdf_route(
     except HTTPException:
         raise
     except (ValidationError, TypeError, ValueError) as exc:
-        raise _bad_request(f"Invalid PDF edit request: {exc}") from exc
+        # ValidationError may include PDF text, file locations and signatures.
+        raise _bad_request("Invalid PDF edit request. Check the selected pages, text, images and operation limits.") from exc
     finally:
+        if receipt and not operation_succeeded:
+            receipt.finish()
+        source_path = session_path or getattr(input_payload, "storage_key", None)
         mark_upload_paths_processed(
-            [*asset_paths.values(), *([session_path] if session_path is not None else [])],
+            [*asset_paths.values(), *([source_path] if source_path is not None else [])],
             success=operation_succeeded,
         )
 
@@ -5816,6 +5919,8 @@ def download_artifact(
         )
         # Mandatory fail-closed ownership: a file without metadata is never served.
         if owner is None or owner.owner_user_id != requesting_user_id:
+            raise HTTPException(status_code=404, detail="Artifact not found.")
+        if owner.feature == FeatureType.edit_pdf.value and owner.organization_id != _edit_organization_id(current_user):
             raise HTTPException(status_code=404, detail="Artifact not found.")
         if owner.feature == REVIEW_ARTIFACT_FEATURE or (
             owner.feature == REVIEW_EXPORT_FEATURE

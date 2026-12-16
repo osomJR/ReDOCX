@@ -2711,10 +2711,10 @@ export const editPdfPageTranslations = {
     highlightHelp:
       "Add a real PDF highlight annotation over the selected area.",
     whiteoutHelp:
-      "Permanently remove all content in the selected area and replace it with white.",
+      "Remove selected page content and fill the region with white. Metadata and other hidden data may remain.",
     add_signatureHelp: "Add a typed, hand-drawn, or uploaded visual signature.",
     remove_signatureHelp:
-      "Remove signature fields, annotations, and flattened signature content in the selected area.",
+      "Select a complete unsigned signature field or ReDOCX signature. Use Whiteout for a flattened mark.",
     pageNumber: "Page number",
     positionPreset: "Quick position",
     top: "Top",
@@ -2840,11 +2840,11 @@ export const editPdfPageTranslations = {
       "Dessinez dans la zone prévue ; le dessin sera ajusté à la zone sélectionnée.",
     highlightHelp: "Ajoutez une véritable annotation de surlignage PDF.",
     whiteoutHelp:
-      "Supprimez définitivement tout le contenu de la zone et remplacez-le par du blanc.",
+      "Effacez la zone et remplissez-la de blanc. Des métadonnées ou des données cachées peuvent subsister.",
     add_signatureHelp:
       "Ajoutez une signature visuelle typée, dessinée ou importée.",
     remove_signatureHelp:
-      "Supprimez les champs, annotations et contenus de signature dans la zone sélectionnée.",
+      "Sélectionnez un champ de signature vide ou une signature ReDOCX entière. Utilisez le masquage blanc pour une marque aplatie.",
     pageNumber: "Page",
     fieldValue: "Field value",
     positionPreset: "Position rapide",

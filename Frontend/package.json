@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/prepare-edit-pdf.mjs",
+    "prebuild": "node scripts/prepare-edit-pdf.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
@@ -14,8 +16,8 @@
     "@livekit/components-styles": "^1.2.0",
     "livekit-client": "^2.19.0",
     "lucide-react": "^0.577.0",
-    "next": "^16.1.7",
-    "pdfjs-dist": "6.1.200",
+    "next": "16.5.2",
+    "pdfjs-dist": "6.5.438",
     "react": "19.2.3",
     "react-dom": "19.2.3"
   },
@@ -23,7 +25,7 @@
     "@tailwindcss/postcss": "^4",
     "babel-plugin-react-compiler": "1.0.0",
     "eslint": "^9",
-    "eslint-config-next": "16.1.6",
+    "eslint-config-next": "16.5.2",
     "tailwindcss": "^4"
   }
 }

@@ -190,16 +190,16 @@ export async function installSourceFonts(profile, signal) {
   const installed = [];
   try {
     for (const font of profile.fonts || []) {
-      if (!font.data) continue;
+      if (!font.data) { profile.draft_font_fallback = true; continue; }
       if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
       if (!/^[a-f0-9]{24}$/.test(font.key) || font.data.length > 12 * 1024 * 1024) {
         throw Object.assign(new Error("SOURCE_FONT_UNAVAILABLE"), { code: "SOURCE_FONT_UNAVAILABLE" });
       }
-      const bytes = Uint8Array.from(atob(font.data), (character) => character.charCodeAt(0));
+      const bytes = font.data instanceof Uint8Array ? font.data : Uint8Array.from(atob(font.data), (character) => character.charCodeAt(0));
       const face = new FontFace(`ReDOCXSource_${font.key}`, bytes);
       try {
         await face.load();
-      } catch (error) {
+      } catch {
         if (signal?.aborted) throw new DOMException("Cancelled", "AbortError");
         // A browser's font sanitizer may reject an otherwise usable PDF
         // program. Keep the page editable and disclose the draft fallback;
@@ -277,8 +277,9 @@ export function sourceStyledRuns(block, value) {
     for (let b = b0; b < b1 && work < 2_000_000; b += 1) {
       const current = new Map();
       for (const a of indices.get(next[b]) || []) {
-        if (a < a0 || a >= a1) continue;
         work += 1;
+        if (work > 2_000_000) break;
+        if (a < a0 || a >= a1) continue;
         const length = (previous.get(a - 1) || 0) + 1;
         current.set(a, length);
         if (length > best) { best = length; startA = a - length + 1; startB = b - length + 1; }
@@ -295,7 +296,7 @@ export function sourceStyledRuns(block, value) {
   next.forEach((character, index) => {
     const style = assigned[index] || inherited;
     inherited = style;
-    const key = JSON.stringify([style.font_key, style.font_size, style.color, style.baseline_shift, style.horizontal_scale]);
+    const key = JSON.stringify([style.font_key, style.font_size, style.color, style.baseline_shift, style.horizontal_scale, style.opacity]);
     if (runs.length && runs[runs.length - 1]._key === key) runs[runs.length - 1].text += character;
     else runs.push({ ...style, text: character, _key: key });
   });

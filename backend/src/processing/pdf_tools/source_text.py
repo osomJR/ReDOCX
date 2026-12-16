@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from difflib import SequenceMatcher
+from .edit_safety import checkpoint
 from hashlib import sha256
 from io import BytesIO
 from math import atan2, degrees, hypot, isfinite
@@ -25,7 +25,7 @@ import unicodedata
 
 import fitz
 from .edit_fonts import FontProgram as SourceFont, font_program, installed_font, font_for_character, available_families, recover_embedded_cmap
-from .scan_text import recognize_lines, erase_scan_words, ScanTextError
+from .scan_text import recognize_lines, erase_scan_words, ScanTextError, draft_background
 from fontTools.ttLib import TTFont, TTLibError
 
 
@@ -173,8 +173,14 @@ def _fonts(page: fitz.Page) -> dict[str, SourceFont]:
     candidates: dict[str, list[SourceFont]] = defaultdict(list)
     total = 0
     seen = set()
+    resources = set()
     traces = page.get_texttrace()
     for xref, extension, kind, name, _reference, *_ in page.get_fonts(full=True):
+        if (xref, name) in resources:
+            continue
+        resources.add((xref,name))
+        if len(resources) > 512:
+            raise SourceTextError("SOURCE_RESOURCE_LIMIT", "Too many font resources on the page.")
         try:
             _base, ext, _kind, buffer = page.parent.extract_font(xref)
             program = font_program(buffer, ext, re.sub(r"^[A-Z]{6}\+", "", name)) if buffer else None
@@ -216,13 +222,23 @@ def source_blocks(page: fitz.Page, checksum: str, warnings: list[str] | None = N
     flags = fitz.TEXTFLAGS_RAWDICT & ~fitz.TEXT_PRESERVE_IMAGES
     raw = page.get_text("rawdict", flags=flags)
     raw_blocks = []
-    protected = [fitz.Rect(link["from"]) for link in page.get_links()]
+    # MuPDF exposes links in displayed page coordinates, unlike text.
+    links = [{**link, "from": fitz.Rect(link["from"]) * page.derotation_matrix} for link in page.get_links()]
+    protected = [link["from"] for link in links]
     protected += [widget.rect for widget in page.widgets() or []]
     protected += [annotation.rect for annotation in page.annots() or []]
     for raw_block in raw["blocks"]:
         if raw_block.get("type") != 0:
             continue
-        if any(fitz.Rect(raw_block["bbox"]).intersects(rect) for rect in protected):
+        lines = raw_block["lines"]
+        # Keep list entries, rows and unusually spaced baselines independent.
+        hard_break = any(
+            re.match(r"^\s*(?:[•●▪◦‣–-]|\(?\d{1,4}[.)]|[A-Za-z][.)])\s+",
+                     "".join(c["c"] for span in line["spans"] for c in span["chars"]))
+            for line in lines
+        ) or any(abs(a["bbox"][1] - b["bbox"][1]) > 1.6 * max(1, a["bbox"][3] - a["bbox"][1])
+                 for a, b in zip(lines, lines[1:]))
+        if hard_break or any(fitz.Rect(raw_block["bbox"]).intersects(rect) for rect in protected):
             # Protect only the line with the link/form/annotation. A linked
             # email address must not lock the user's separate name/address lines.
             raw_blocks.extend({**raw_block, "bbox":line["bbox"], "lines":[line]}
@@ -381,7 +397,15 @@ def source_blocks(page: fitz.Page, checksum: str, warnings: list[str] | None = N
                                   not bool(reason), reason, display, display_origin,
                                   degrees(atan2(rotated_direction.y, rotated_direction.x)),
                                   [fitz.Rect(line["bbox"]) for line in lines]))
-        blocks[-1].links = [dict(link) for link in page.get_links() if fitz.Rect(link["from"]).intersects(rect)]
+        owned = [link for link in links if link["from"].intersects(rect)]
+        blocks[-1].links = owned
+        # Rewriting an entire linked label is safe. Expanding a partial link,
+        # changing its destination or remapping multiple actions is ambiguous.
+        if owned and (len(owned) != 1 or owned[0]["kind"] != fitz.LINK_URI or
+                      not re.match(r"^(?:https?://|mailto:)", owned[0].get("uri", ""), re.I) or
+                      any(not owned[0]["from"].contains((fitz.Rect(box).tl + fitz.Rect(box).br) / 2)
+                          for char, box in characters if char.strip())):
+            blocks[-1].editable, blocks[-1].reason = False, "SOURCE_PROTECTED_OBJECT"
         block_traces = [trace for trace in traces if fitz.Rect(trace["bbox"]).intersects(rect)
                         and trace.get("font") in {span["font"] for line in lines for span in line["spans"]}]
         blocks[-1].hidden_text = bool(block_traces) and all(
@@ -478,6 +502,13 @@ def _character_style(style: SourceStyle, character: str) -> SourceStyle:
 
 def _ocr_blocks(page: fitz.Page, checksum: str, lines: list[dict]) -> list[SourceBlock]:
     result = []
+    artwork = []
+    for drawing in page.get_drawings():
+        padding = max(.25, (drawing.get("width") or 0) / 2)
+        box = fitz.Rect(drawing["rect"]) + (-padding, -padding, padding, padding)
+        if drawing.get("fill") is not None and box.contains(fitz.Rect(0,0,page.cropbox.width,page.cropbox.height)):
+            continue
+        artwork.append(box)
     for index, line in enumerate(lines):
         ink = fitz.Rect(line["rect"])
         text = line["text"]
@@ -496,7 +527,8 @@ def _ocr_blocks(page: fitz.Page, checksum: str, lines: list[dict]) -> list[Sourc
         words = [fitz.Rect(word["rect"]) + (-.35, -.35, .35, .35) for word in line["words"]]
         protected = any(widget.rect.intersects(rectangle) for widget in page.widgets() or [])
         protected |= any(annotation.rect.intersects(rectangle) for annotation in page.annots() or [])
-        protected |= any(fitz.Rect(link["from"]).intersects(rectangle) for link in page.get_links())
+        protected |= any((fitz.Rect(link["from"]) * page.derotation_matrix).intersects(rectangle) for link in page.get_links())
+        protected |= any(box.intersects(word) for box in artwork for word in words)
         reason = "SOURCE_PROTECTED_OBJECT" if protected else ("SOURCE_OCR_LOW_CONFIDENCE" if any(word["confidence"] < 65 for word in line["words"]) else "")
         resolved_styles = []
         for character in text:
@@ -521,7 +553,10 @@ def _shaped_text(block, text, styles, origin, width, height, page):
     from tempfile import TemporaryDirectory
     from html import escape
     from .edit import _UnicodeStory
-    if abs(block.direction[1]) > 0.001:
+    if any(abs(style.horizontal_scale - 1) > 0.01 or abs(style.baseline_shift) > 0.01
+           or style.opacity < 0.999 for style in styles):
+        raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "This text needs a combination of shaping and positioning that cannot be preserved.")
+    if abs(block.direction[1]) > 0.001 or block.direction[0] < 0.999:
         raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "Complex-script text at this angle needs an independent text box.")
     with TemporaryDirectory(prefix="redocx-source-fonts-") as directory:
         faces = []
@@ -563,14 +598,40 @@ def _styled_text(block: SourceBlock, text: str) -> list[SourceStyle]:
         return [_character_style(block.styles[0], char) for char in text]
     if len(block.text)+len(text) > 20_000:
         raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "This mixed-style paragraph is too large to rewrite faithfully.")
-    result: list[SourceStyle] = []
-    matcher = SequenceMatcher(a=block.text, b=text, autojunk=True)
-    for tag, start, end, new_start, new_end in matcher.get_opcodes():
-        if tag == "equal":
-            result.extend(block.styles[start:end])
-        elif tag in {"insert", "replace"}:
-            inherited = block.styles[max(0, min(start - 1, len(block.styles)-1))]
-            result.extend([inherited] * (new_end-new_start))
+    # Match the editor's bounded longest-match search, including tie order.
+    indices = defaultdict(list)
+    for i, char in enumerate(block.text):
+        indices[char].append(i)
+    assigned = [None] * len(text)
+    pending = [(0, len(block.text), 0, len(text))]
+    work = 0
+    while pending:
+        a0, a1, b0, b1 = pending.pop()
+        best, start_a, start_b, previous = 0, a0, b0, {}
+        for b in range(b0, b1):
+            current = {}
+            for a in indices[text[b]]:
+                work += 1
+                if work > 2_000_000:
+                    raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "Split this mixed-style text into smaller edits.")
+                if not a0 <= a < a1:
+                    continue
+                length = previous.get(a - 1, 0) + 1
+                current[a] = length
+                if length > best:
+                    best, start_a, start_b = length, a-length+1, b-length+1
+            previous = current
+        if best:
+            assigned[start_b:start_b+best] = block.styles[start_a:start_a+best]
+            if a0 < start_a and b0 < start_b:
+                pending.append((a0, start_a, b0, start_b))
+            if start_a+best < a1 and start_b+best < b1:
+                pending.append((start_a+best, a1, start_b+best, b1))
+    inherited = next((item for item in assigned if item), block.styles[0])
+    result = []
+    for item in assigned:
+        inherited = item or inherited
+        result.append(inherited)
     return [_character_style(style, char) for char, style in zip(text, result)]
 
 
@@ -664,6 +725,7 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
     plans: dict[int, SourcePlan] = {}
     edited: set[tuple[int, str]] = set()
     for index, operation in enumerate(operations):
+        checkpoint()
         kind = _value(operation)
         if kind not in SOURCE_OPERATIONS:
             continue
@@ -687,7 +749,7 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
         )
         layout_block = block
         if has_format and (kind != "edit_source_text" or block.source_kind != "native" or pdf[number].rotation
-                           or abs(block.direction[1]) > 0.001 or block.direction[0] < 0.999 or _complex_text(text)):
+                           or abs(block.direction[1]) > 0.001 or block.direction[0] < 0.999 or _complex_text(block.text) or _complex_text(text)):
             raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "Custom source formatting is available for horizontal native text only. Preserve the original style for this paragraph.")
         if kind == "edit_source_text":
             key = (number, block.id)
@@ -726,7 +788,10 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
             style = block.styles[0]
             origin = fitz.Point(unrotated.x0, unrotated.y0 + style.size*style.font.font.ascender)
             width, height = unrotated.width, unrotated.height
-            styles = [style] * len(text)
+            if abs(block.direction[1]) > .001 or block.direction[0] < .999:
+                raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "Choose a horizontal source style for insertion.")
+            styles = [_character_style(style, char) for char in text]
+            layout_block = replace(block, first_indent=0, line_offsets=[], alignment="left")
         shaped_pdf = None
         if _complex_text(text):
             shaped_pdf, bounds = _shaped_text(layout_block, text, styles, origin, width, height, pdf[number])
@@ -740,10 +805,27 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
                        for char in other.characters]
         if runs and any(bounds.intersects(fitz.Rect(char[1])) for char in other_chars):
             raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The edited text would overlap existing document content.")
-        if runs and any(bounds.intersects(other.rect) for other in pages[number].values()
+        if runs and any(any(bounds.intersects(word) for word in other.scan_words) for other in pages[number].values()
                         if other.source_kind == "ocr" and (other is not block or kind == "insert_source_text")):
             raise SourceTextError("SOURCE_TEXT_OVERFLOW", "The edited text would overlap recognized scanned content.")
         if runs:
+            page = pdf[number]
+            prior = block.rect + (-0.5, -0.5, 0.5, 0.5) if kind == "edit_source_text" else fitz.Rect()
+            artwork = []
+            for picture in page.get_image_info():
+                box = fitz.Rect(picture["bbox"])
+                # A scan or existing full-page background is the writing surface.
+                if box.get_area() < .85 * page_bounds.get_area() and not (block.source_kind == "ocr" and box.contains(block.rect)):
+                    artwork.append(box)
+            for drawing in page.get_drawings():
+                pad = max(.2, (drawing.get("width") or 0)/2)
+                box = fitz.Rect(drawing["rect"]) + (-pad,-pad,pad,pad)
+                if drawing.get("fill") is None and box.contains(bounds):
+                    continue
+                if box.get_area() < .85 * page_bounds.get_area():
+                    artwork.append(box)
+            if any(bounds.intersects(box) and not prior.contains(box & bounds) for box in artwork):
+                raise SourceTextError("SOURCE_PROTECTED_OBJECT", "The text would extend over an image or graphic.")
             for widget in pdf[number].widgets() or []:
                 if bounds.intersects(widget.rect):
                     raise SourceTextError("SOURCE_PROTECTED_OBJECT", "The edited text would overlap a form field.")
@@ -752,7 +834,7 @@ def prepare_source_operations(pdf: fitz.Document, operations: list[Any], checksu
                     raise SourceTextError("SOURCE_PROTECTED_OBJECT", "The edited text would overlap an annotation.")
             owned_links = {link.get("xref") for link in block.links} if kind == "edit_source_text" else set()
             for link in pdf[number].get_links():
-                if link.get("xref") not in owned_links and bounds.intersects(fitz.Rect(link["from"])):
+                if link.get("xref") not in owned_links and bounds.intersects(fitz.Rect(link["from"]) * pdf[number].derotation_matrix):
                     raise SourceTextError("SOURCE_PROTECTED_OBJECT", "The edited text would overlap a link.")
         plans[index] = SourcePlan(operation, block, text, runs, bounds, shaped_pdf=shaped_pdf)
     # Preflight all edits together before mutating any source content.
@@ -794,7 +876,9 @@ def _characters(page: fitz.Page) -> Counter:
 
 def _removal_bands(block: SourceBlock, others: list | None = None) -> list[fitz.Rect]:
     """Find an owned point in each glyph; never bridge unrelated table cells."""
-    other_boxes = [box for _char, rect in (others or []) if (box := fitz.Rect(rect)).intersects(block.rect)]
+    x0, y0, x1, y1 = block.rect
+    other_boxes = [fitz.Rect(r) for _, r in (others or []) if
+                   r[0] < x1 and r[1] < y1 and r[2] > x0 and r[3] > y0 and r[0] < r[2] and r[1] < r[3]]
     patches = []
     for char, bounds in block.characters:
         box = fitz.Rect(bounds)
@@ -884,7 +968,14 @@ def _verify_inserted_characters(before, after, expected):
     # Spaces may be inferred by PDF readers from the new adjacent positions.
     old = Counter({key: count for key, count in before.items() if not key[0].isspace()})
     new = Counter({key: count for key, count in after.items() if not key[0].isspace()})
-    if old - new or _meaningful_characters(char for char, _ in (new - old).elements()) != _meaningful_characters(expected):
+    inserted = "".join(char for char, _ in (new - old).elements())
+    def ordered(value):
+        return "".join(ch for ch in unicodedata.normalize("NFD", value)
+                       if not ch.isspace() and ch not in {"\u200c", "\u200d"})
+    # Native text is emitted in reading order. For complex scripts the
+    # shaping engine may present glyphs in visual order after bidi processing.
+    if (old - new or _meaningful_characters(inserted) != _meaningful_characters(expected)
+            or (not _complex_text(expected) and ordered(inserted) != ordered(expected))):
         raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "The edited text could not be verified without changing nearby characters. The original was preserved.")
 
 
@@ -894,7 +985,10 @@ def insert_source_text(page: fitz.Page, plan: SourcePlan) -> dict[str, Any]:
     before_glyphs = Counter(_text_glyphs(page))
     if plan.shaped_pdf:
         with fitz.open(stream=plan.shaped_pdf, filetype="pdf") as rendered:
+            reference = Counter(_text_glyphs(rendered[0], reject_missing=True))
             page.show_pdf_page(page.rect, rendered, 0, keep_proportion=False, overlay=True)
+            if Counter(_text_glyphs(page)) - before_glyphs != reference:
+                raise SourceTextError("SOURCE_COMPLEX_LAYOUT", "The shaped text could not be copied faithfully.")
     registered: set[str] = set()
     for run in ([] if plan.shaped_pdf else plan.runs):
         # A reopened PDF may already contain our previous font resources. Never
@@ -930,22 +1024,32 @@ def insert_source_text(page: fitz.Page, plan: SourcePlan) -> dict[str, Any]:
     if any(glyph_id == 0 and not chr(codepoint).isspace() and unicodedata.category(chr(codepoint)) != "Cf"
            for _style, glyph_id, codepoint, _origin, _bounds in new_glyphs):
         raise SourceTextError("SOURCE_FONT_MISSING_GLYPH", "The edited text contains an unavailable glyph. The original was preserved.")
-    if plan.text.strip():
+    if plan.text.strip() and _value(plan.operation) == "edit_source_text":
         for original_link in plan.block.links:
             link = {key: value for key, value in original_link.items() if key not in {"xref", "id"}}
             link["from"] = plan.bounds
-            if str(link.get("uri", "")).startswith("mailto:") and re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", plan.text.strip()):
-                link["uri"] = "mailto:" + plan.text.strip()
             page.insert_link(link)
     return {"operation_id": getattr(plan.operation,"operation_id",None), "operation": _value(plan.operation),
             "page_number": int(plan.operation.page_number), "status": "applied",
             "source_kind":plan.block.source_kind,
-            "font_substituted":any(style.font.substituted for style in _styled_text(plan.block, plan.text)),
+            "requested_font":plan.block.styles[0].font.source_name or plan.block.styles[0].font.name,
+            "rendered_fonts":sorted({run.style.font.name for run in plan.runs}),
+            "font_substituted":any(run.style.font.substituted for run in plan.runs),
             "targets_changed": max(1,plan.removed,len(plan.runs)),
-            "verification": "OCR text replaced in selected image regions; output review required" if plan.block.source_kind == "ocr" else "styled source text replaced; font substitutions disclosed in source profile; layout preflight passed"}
+            "verification": "styled text inserted and verified" if _value(plan.operation) == "insert_source_text" else "OCR text replaced in selected image regions; output review required" if plan.block.source_kind == "ocr" else "styled source text replaced; font substitutions disclosed in source profile; layout preflight passed"}
 
 
-def inspect_source_page(source_path: str | Path, page_number: int) -> dict[str, Any]:
+def _ranges(points):
+    groups = []
+    for code in sorted(points):
+        if groups and groups[-1][1] == code - 1:
+            groups[-1][1] = code
+        else:
+            groups.append([code, code])
+    return groups
+
+
+def inspect_source_page(source_path: str | Path, page_number: int, *, binary=False, native_only=False) -> dict[str, Any]:
     checksum = document_checksum(source_path)
     with fitz.open(source_path) as pdf:
         if pdf.is_encrypted or pdf.needs_pass or pdf.xref_get_key(-1,"Encrypt")[0] != "null":
@@ -959,7 +1063,12 @@ def inspect_source_page(source_path: str | Path, page_number: int) -> dict[str, 
         page = pdf[page_number-1]
         warnings: list[str] = []
         blocks = source_blocks(page,checksum,warnings)
+        if native_only:
+            warnings.append("SOURCE_OCR_UNAVAILABLE")
+            blocks = [block for block in blocks if block.source_kind != "ocr"]
         fonts = {style.font.key: style.font for block in blocks for style in block.styles}
+        if sum(len(font.buffer) for font in fonts.values() if font.browser_embeddable) > MAX_PAGE_FONT_BYTES:
+            raise SourceTextError("SOURCE_RESOURCE_LIMIT", "This page exceeds the font transfer limit.")
         response_blocks = []
         for block in blocks:
             style = block.styles[0]
@@ -970,7 +1079,7 @@ def inspect_source_page(source_path: str | Path, page_number: int) -> dict[str, 
                 else:
                     spans.append({"_key": item_style.key, "text": char, "font_key": item_style.font.key,
                                   "font_size": item_style.size, "color": f"#{item_style.color:06x}",
-                                  "baseline_shift":item_style.baseline_shift,"horizontal_scale":item_style.horizontal_scale})
+                                  "opacity":item_style.opacity,"baseline_shift":item_style.baseline_shift,"horizontal_scale":item_style.horizontal_scale})
             for span in spans:
                 span.pop("_key")
             response_blocks.append({"id":block.id,"text":block.text,"text_sha256":sha256(block.text.encode()).hexdigest(),
@@ -982,6 +1091,9 @@ def inspect_source_page(source_path: str | Path, page_number: int) -> dict[str, 
                 "max_height":block.max_height,"baseline_offset":(block.origin.y-block.rect.y0),
                 "angle":block.display_angle,"horizontal_scale":style.horizontal_scale,
                 "alignment":block.alignment,"first_indent":block.first_indent,
+                "can_format":block.editable and block.source_kind == "native" and not page.rotation
+                    and block.direction[0] >= .999 and abs(block.direction[1]) <= .001 and not _complex_text(block.text),
+                "can_insert":block.editable and not page.rotation and block.direction[0] >= .999 and abs(block.direction[1]) <= .001,
                 "editable":block.editable,"reason":block.reason,"spans":spans,
                 "source_kind":block.source_kind,"ocr_confidence":block.ocr_confidence,
                 "font_substituted":any(item.font.substituted for item in block.styles)})
@@ -1005,16 +1117,19 @@ def inspect_source_page(source_path: str | Path, page_number: int) -> dict[str, 
                 for patch in _removal_bands(block, others):
                     backing.add_redact_annot(patch,fill=None,cross_out=False)
             backing.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE,graphics=fitz.PDF_REDACT_LINE_ART_NONE,text=fitz.PDF_REDACT_TEXT_REMOVE)
-            try:
-                erase_scan_words(backing, [rect for block in blocks if block.editable and block.source_kind == "ocr" for rect in block.scan_words])
-            except ScanTextError as exc:
-                raise SourceTextError("SOURCE_OCR_UNAVAILABLE", str(exc)) from exc
             backing.set_rotation(rotation)
             scale = min(2.0, (MAX_BACKGROUND_PIXELS / max(1,page.rect.get_area())) ** 0.5)
             if scale < 0.1:
                 raise SourceTextError("SOURCE_RESOURCE_LIMIT", "The page dimensions are too large to edit safely.")
             pixmap = backing.get_pixmap(matrix=fitz.Matrix(scale,scale),alpha=False)
-            data = pixmap.tobytes("png")
+            words = [rect * backing.rotation_matrix for block in blocks if block.editable
+                     and block.source_kind == "ocr" for rect in block.scan_words]
+            try:
+                data = draft_background(pixmap, words, scale)
+            except ScanTextError as exc:
+                if not any(block.source_kind == "native" and block.editable for block in blocks):
+                    raise SourceTextError("SOURCE_OCR_UNAVAILABLE", str(exc)) from exc
+                return inspect_source_page(source_path, page_number, binary=binary, native_only=True)
             if len(data) > 8*1024*1024:
                 raise SourceTextError("SOURCE_RESOURCE_LIMIT", "The source background is too large to preview safely.")
         return {"source_checksum_sha256":checksum,"page_number":page_number,"page_count":len(pdf),
@@ -1023,8 +1138,8 @@ def inspect_source_page(source_path: str | Path, page_number: int) -> dict[str, 
                 "warnings":warnings,
                 "has_ocr":any(block.source_kind == "ocr" for block in blocks),
                 "has_font_substitutions":any(style.font.substituted for block in blocks for style in block.styles),
-                "blocks":response_blocks,"background":"data:image/png;base64,"+base64.b64encode(data).decode(),
+                "blocks":response_blocks,"background":data if binary else "data:image/png;base64,"+base64.b64encode(data).decode(),
                 "fonts":[{"key":font.key,"name":font.name,"extension":font.extension,
                           "ascender":font.font.ascender,"descender":font.font.descender,
-                          "codepoints":sorted(font.codepoints),"source_name":font.source_name,"substituted":font.substituted,"data":base64.b64encode(font.buffer).decode() if font.browser_embeddable else ""}
+                          **({"coverage":_ranges(font.codepoints)} if binary else {"codepoints":sorted(font.codepoints)}),"source_name":font.source_name,"substituted":font.substituted,"data":(font.buffer if binary else base64.b64encode(font.buffer).decode()) if font.browser_embeddable else ""}
                          for font in fonts.values()]}

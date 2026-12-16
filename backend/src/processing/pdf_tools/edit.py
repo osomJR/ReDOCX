@@ -36,6 +36,7 @@ import shutil
 import unicodedata
 import uuid
 
+from .edit_safety import MAX_OUTPUT_BYTES, checkpoint, preflight, verify_addition, verify_region, EditCancelled
 from .edit_fonts import installed_font, font_program
 from .scan_text import erase_scan_words, recognize_lines, needs_ocr, ScanTextError
 
@@ -150,6 +151,7 @@ class PyMuPDFEditBackend:
             raise ValueError(f"Edit PDF accepts at most {MAX_EDIT_OPERATIONS} operations.")
 
         output_name = _normalize_pdf_filename(output_filename, default="edited-document.pdf")
+        checkpoint("checking")
         source_checksum_sha256 = _sha256_file(source)
         operations_requested = len(operations)
         operations_applied = 0
@@ -159,6 +161,7 @@ class PyMuPDFEditBackend:
             source_page_count = int(pdf.page_count)
             if source_page_count < 1:
                 raise ValueError("The source PDF has no pages.")
+            preflight(pdf, operations)
             # A full rewrite invalidates certificate signatures. Refuse signed
             # inputs rather than silently producing a document with broken trust.
             if _has_certificate_signature(pdf):
@@ -175,11 +178,13 @@ class PyMuPDFEditBackend:
             source_renders = {index: _render_digest(pdf[index]) for index in range(source_page_count) if index not in touched_pages}
             # Resolve the original text and font programs once, before any
             # destructive operation. Every changed paragraph is preflighted.
+            checkpoint("editing")
             source_plans = prepare_source_operations(pdf, list(operations), source_checksum_sha256)
             evidence: dict[int, dict[str, Any]] = {}
             # Destructive edits target the uploaded document. Apply them first
             # so layer reordering cannot erase newly inserted content.
             for index, operation in enumerate(operations):
+                checkpoint()
                 if _operation_value(operation) == "edit_source_text":
                     page = pdf[int(operation.page_number) - 1]
                     rotation = page.rotation
@@ -188,12 +193,14 @@ class PyMuPDFEditBackend:
                         remove_source_text(page, source_plans[index], _guard_destructive_region)
                     finally:
                         page.set_rotation(rotation)
+                    del page
                     continue
                 if _operation_value(operation) in {"remove_text", "remove_image", "remove_signature", "whiteout", "replace_text"}:
                     evidence[index] = self._apply_operation(pdf, operation, asset_resolver=asset_resolver, removal_phase=True)
             # Source text is the document's content layer. Insert its verified
             # replacement before applying new images / shapes / annotations.
             for index, plan in source_plans.items():
+                checkpoint()
                 page = pdf[int(plan.operation.page_number) - 1]
                 rotation = page.rotation
                 try:
@@ -203,7 +210,10 @@ class PyMuPDFEditBackend:
                         page = pdf.reload_page(page)
                 finally:
                     page.set_rotation(rotation)
+                # reload_page requires sole ownership of the underlying page.
+                del page
             for index, operation in enumerate(operations):
+                checkpoint()
                 if _operation_value(operation) in SOURCE_OPERATIONS:
                     continue
                 if _operation_value(operation) in {"remove_text", "remove_image", "remove_signature", "whiteout"}:
@@ -214,6 +224,7 @@ class PyMuPDFEditBackend:
                 evidence[index] = result
             operations_applied = len(evidence)
             operation_results = tuple(evidence[index] for index in range(len(operations)))
+            checkpoint("verifying")
             expected_snapshots = [_page_snapshot_digest(page) for page in pdf]
             if any(expected_snapshots[index] != source_snapshots[index] for index in range(source_page_count) if index not in touched_pages):
                 raise RuntimeError("Edit verification failed: an operation changed an untouched page.")
@@ -227,6 +238,8 @@ class PyMuPDFEditBackend:
                 # can normalize unrelated content streams more aggressively than
                 # an edit operation requires.
                 pdf.save(output_path, garbage=4, deflate=True, clean=False)
+                if output_path.stat().st_size > MAX_OUTPUT_BYTES:
+                    raise ValueError("The edited PDF exceeds the 250 MiB review limit. Reduce image sizes or split the document.")
                 output_checksum_sha256 = _verify_edited_pdf(
                     output_path,
                     expected_page_count=source_page_count,
@@ -235,24 +248,7 @@ class PyMuPDFEditBackend:
                     expected_renders=expected_renders,
                 )
 
-                preview_artifact: Optional[PdfPreviewArtifact] = None
-                if generate_preview:
-                    preview_path = Path(workdir) / f"{Path(output_name).stem}-preview.pdf"
-                    _write_preview_pdf(
-                        pdf,
-                        preview_path=preview_path,
-                        complete_document_path=output_path,
-                    )
-                    preview_artifact = _preview_artifact_from_path(
-                        preview_path,
-                        page_count=int(pdf.page_count),
-                        preview_stage="edited",
-                        storage_backend=self.storage_backend,
-                        artifacts_dir=self.preview_artifacts_dir,
-                        owner_user_id=owner_user_id,
-                        organization_id=organization_id,
-                    )
-
+                checkpoint("publishing")
                 persisted_path, storage_key, download_url = _persist_or_copy(
                     output_path,
                     output_name=output_name,
@@ -262,7 +258,16 @@ class PyMuPDFEditBackend:
                     organization_id=organization_id,
                     feature="edit_pdf",
                 )
+                if owner_user_id and _sha256_file(persisted_path) != output_checksum_sha256:
+                    raise RuntimeError("The saved PDF did not match the verified output.")
 
+        # The reviewed and downloadable PDF share one verified immutable object.
+        preview_artifact = PdfPreviewArtifact(
+            file_name=f"{Path(output_name).stem}-preview.pdf", file_extension="pdf",
+            file_size_mb=_get_file_size_mb(persisted_path), file_path=str(persisted_path),
+            page_count=source_page_count, preview_stage="edited",
+            storage_key=storage_key, download_url=download_url,
+        ) if generate_preview else None
         return EditedPdfArtifact(
             file_name=output_name,
             file_extension="pdf",
@@ -341,17 +346,18 @@ class PyMuPDFEditBackend:
                     remove_graphics=False,
                 )
             elif op == "add_shape":
-                self._add_shape(page, rect, operation)
+                self._add_shape(page, rect, operation, page_rotation=original_rotation)
             elif op == "add_comment":
-                self._add_comment(page, rect, operation)
+                self._add_comment(page, rect, operation, page_rotation=original_rotation)
             elif op == "draw":
-                self._draw(page, rect, operation, asset_resolver=asset_resolver)
+                self._draw(page, rect, operation, asset_resolver=asset_resolver, page_rotation=original_rotation)
             elif op == "highlight":
                 self._highlight(page, rect, operation)
             elif op == "whiteout":
                 _guard_destructive_region(page, rect, include_annotations=True)
-                self._redact(page, rect, remove_text=True, remove_images=True,
-                             remove_graphics=True, fill=(1, 1, 1), image_pixels=True)
+                with verify_region(page, [rect], white=True):
+                    self._redact(page, rect, remove_text=True, remove_images=True,
+                                 remove_graphics=True, fill=(1, 1, 1), image_pixels=True)
             elif op == "add_signature":
                 self._add_signature(page, rect, operation, asset_resolver=asset_resolver, page_rotation=original_rotation)
             elif op == "remove_signature":
@@ -360,6 +366,8 @@ class PyMuPDFEditBackend:
                 raise ValueError(f"Unsupported edit operation: {op}")
             page = pdf.reload_page(page)
             after = _page_snapshot(page)
+            if not removal_phase:
+                verify_addition(page, op, operation, before, after, rect)
             if before == after:
                 raise ValueError(f"{op}: no_target_found or no content changed in the selected region.")
             if op != "remove_signature" and before["widgets"] != after["widgets"]:
@@ -385,7 +393,10 @@ class PyMuPDFEditBackend:
                 else "selected signature removed; unrelated form fields preserved" if op == "remove_signature"
                 else "selected content redacted and white fill created" if op == "whiteout"
                 else "inserted text and properties serialized" if op in {"add_text", "replace_text"}
-                else "content change verified"
+                else "annotation type and position verified" if op in {"add_comment", "highlight"}
+                else "signature appearance and position verified" if op == "add_signature"
+                else "image placement verified" if op == "add_image"
+                else "drawing placement verified"
             ),
         }
 
@@ -599,7 +610,7 @@ class PyMuPDFEditBackend:
                 stroke_opacity=opacity,
             )
 
-    def _add_shape(self, page: fitz.Page, rect: fitz.Rect, operation: Any) -> None:
+    def _add_shape(self, page: fitz.Page, rect: fitz.Rect, operation: Any, *, page_rotation: int = 0) -> None:
         shape_type = _enum_value(getattr(operation, "shape_type", "rectangle")).strip().lower()
         stroke = _hex_to_rgb01(
             str(getattr(operation, "stroke_color_hex", "#111111") or "#111111")
@@ -621,8 +632,8 @@ class PyMuPDFEditBackend:
             page.draw_oval(rect, fill=fill, fill_opacity=opacity, **common)
             return
 
-        start = fitz.Point(rect.x0, rect.y1)
-        end = fitz.Point(rect.x1, rect.y0)
+        start = _point_in_rect(rect, (0, 1), page_rotation)
+        end = _point_in_rect(rect, (1, 0), page_rotation)
         if shape_type == "line":
             page.draw_line(start, end, **common)
             return
@@ -640,7 +651,7 @@ class PyMuPDFEditBackend:
         raise ValueError(f"Unsupported PDF shape type: {shape_type}")
 
     @staticmethod
-    def _add_comment(page: fitz.Page, rect: fitz.Rect, operation: Any) -> None:
+    def _add_comment(page: fitz.Page, rect: fitz.Rect, operation: Any, *, page_rotation: int = 0) -> None:
         comment = str(getattr(operation, "comment", "") or "").strip()
         if not comment:
             raise ValueError("add_comment operation requires comment.")
@@ -649,7 +660,11 @@ class PyMuPDFEditBackend:
             str(getattr(operation, "color_hex", "#FACC15") or "#FACC15")
         )
         opacity = max(0.05, min(float(getattr(operation, "opacity", 1.0) or 1.0), 1.0))
-        annotation = page.add_text_annot(rect.tl, comment)
+        offset = _point_in_rect(rect, (0, 0), page_rotation)
+        # Text annotations have a fixed 18 pt no-rotate icon.
+        offset.x = min(max(0, offset.x - (18 if page_rotation in (180, 270) else 0)), max(0, page.rect.width - 20))
+        offset.y = min(max(0, offset.y - (18 if page_rotation in (90, 180) else 0)), max(0, page.rect.height - 20))
+        annotation = page.add_text_annot(offset, comment)
         annotation.set_info(
             title=author,
             subject="ReDOCX document comment",
@@ -666,6 +681,7 @@ class PyMuPDFEditBackend:
         operation: Any,
         *,
         asset_resolver: Optional[AssetResolver],
+        page_rotation: int = 0,
     ) -> None:
         stroke_width = float(getattr(operation, "stroke_width", 2) or 2)
         color = _hex_to_rgb01(str(getattr(operation, "stroke_color_hex", "#111111") or "#111111"))
@@ -676,7 +692,7 @@ class PyMuPDFEditBackend:
         if strokes_key:
             strokes_path = _resolve_asset_path(strokes_key, asset_resolver=asset_resolver)
             strokes = json.loads(strokes_path.read_text(encoding="utf-8"))
-            _draw_strokes(page, rect, strokes, color=color, width=stroke_width)
+            _draw_strokes(page, rect, strokes, color=color, width=stroke_width, rotation=page_rotation)
             return
 
         if path_svg:
@@ -687,7 +703,7 @@ class PyMuPDFEditBackend:
                 rect,
                 path_svg,
                 color=color,
-                width=stroke_width,
+                width=stroke_width, rotation=page_rotation,
             ):
                 raise ValueError(
                     "draw path_svg must contain only normalized M/L path commands."
@@ -762,6 +778,8 @@ class PyMuPDFEditBackend:
         images = _image_instances(page)
         targets = [item for item in chars if fitz.Rect(item[1]).intersects(rect)] if remove_text else []
         image_targets = [item for item in images if fitz.Rect(item[0]).intersects(rect)] if remove_images else []
+        if any(item[0].strip() and not (rect + (-0.5,-0.5,0.5,0.5)).contains(fitz.Rect(item[1])) for item in targets):
+            raise ValueError("Select the entire text, including the full height of each character.")
         if remove_text and not remove_images and needs_ocr(page):
             native_rects = [fitz.Rect(trace["bbox"]) for trace in page.get_texttrace()
                             if trace.get("type") != 3 and float(trace.get("opacity", 1)) > 0]
@@ -774,6 +792,9 @@ class PyMuPDFEditBackend:
             words = [fitz.Rect(word["rect"]) + (-.35, -.35, .35, .35)
                      for line in lines for word in line["words"] if fitz.Rect(word["rect"]).intersects(rect)]
             if words:
+                if any(word["confidence"] < 65 for line in lines for word in line["words"]
+                       if fitz.Rect(word["rect"]).intersects(rect)):
+                    raise ValueError("OCR confidence is too low for automatic removal. Use explicit Whiteout.")
                 if any(not rect.contains(word) for word in words):
                     raise ValueError("Remove text requires selecting each recognized word completely.")
                 # Remove any original searchable OCR layer as well as the
@@ -820,42 +841,39 @@ class PyMuPDFEditBackend:
 
     def _remove_signature(self, page: fitz.Page, rect: fitz.Rect, operation: Any) -> int:
         field_id = str(getattr(operation, "field_id", "") or "").strip()
-        if _removal_mode(operation) == "remove_redocx_annotation":
-            removed = _remove_redocx_annotations(page, rect, signature_only=True)
-            if not removed:
-                raise ValueError("no_target_found: no ReDOCX signature annotation in this region.")
-            return removed
+        annotation_only = _removal_mode(operation) == "remove_redocx_annotation"
         widgets = [widget for widget in (page.widgets() or [])
                    if widget.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE
                    and (not field_id or widget.field_name == field_id)
                    and widget.rect.intersects(rect)]
+        if annotation_only:
+            widgets = []
         annotations = [] if field_id else [annotation for annotation in (page.annots() or [])
                        if annotation.rect.intersects(rect) and _is_signature_annotation(annotation)]
-        if not widgets and not annotations and not field_id:
-            # A flattened visual signature has no signature object to delete.
-            # The user's explicitly selected region is removed as page content;
-            # certificate-signed documents were rejected before any mutation.
-            _guard_destructive_region(page, rect, include_annotations=True)
-            pix = page.get_pixmap(clip=rect, alpha=False, annots=False)
-            pixels = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            from PIL import ImageStat
-            if max(ImageStat.Stat(pixels).stddev) < 1:
-                raise ValueError("no_target_found: the selected signature region is blank.")
-            erase_scan_words(page, [rect])
-            return 1
+        if not widgets and not annotations:
+            raise ValueError("no_target_found: select an entire unsigned signature field or ReDOCX signature. Flattened marks require explicit Whiteout.")
         if len(widgets) + len(annotations) != 1:
             raise ValueError("Select exactly one signature field or visual signature before removing it.")
         if any(not rect.contains(target.rect) for target in [*widgets, *annotations]):
             raise ValueError("Select the entire signature before removing it.")
         before = _page_snapshot(page)
         content_before = [page.parent.xref_stream(xref) for xref in page.get_contents()]
-        names = {widget.field_name for widget in widgets}
+        expected_widgets = list(before["widgets"])
+        expected_annots = list(before["annotations"])
+        for widget in widgets:
+            expected_widgets.remove((widget.field_name, widget.field_type, _stable_value(tuple(widget.rect)),
+                                     str(widget.field_value), widget.field_flags))
+        for annotation in annotations:
+            expected_annots.remove(_stable_value({"type": annotation.type, "rect":tuple(annotation.rect),
+                                   "info":annotation.info,"opacity":annotation.opacity,"colors":annotation.colors,
+                                   "vertices":annotation.vertices}))
         for widget in widgets:
             page.delete_widget(widget)
         for annotation in annotations:
             page.delete_annot(annotation)
         after = _page_snapshot(page)
-        expected_widgets = [item for item in before["widgets"] if item[0] not in names or item[1] != fitz.PDF_WIDGET_TYPE_SIGNATURE]
+        if after["annotations"] != expected_annots:
+            raise RuntimeError("Unrelated annotations changed during signature removal.")
         content_after = [page.parent.xref_stream(xref) for xref in page.get_contents()]
         if after["widgets"] != expected_widgets or content_before != content_after or before["links"] != after["links"]:
             raise RuntimeError("Signature removal verification failed: unrelated content changed.")
@@ -906,7 +924,7 @@ class PyMuPDFEditBackend:
                 raise ValueError("typed signature requires typed_name.")
             self._add_text(page, rect, SimpleNamespace(
                 text=typed_name, font_family="Helvetica", font_style="italic",
-                font_size=min(144, max(8, rect.height * 0.45)),
+                font_size=min(144, max(8, (rect.width if page_rotation % 180 else rect.height) * 0.45)),
                 minimum_font_size=4, padding=0, auto_fit=True,
                 text_alignment="center", color_hex="#111111",
             ), page_rotation=page_rotation)
@@ -1038,12 +1056,14 @@ def _remove_redocx_annotations(
         if not annotation.rect.intersects(rect):
             continue
         info = annotation.info or {}
-        marker = " ".join(
-            str(info.get(key) or "")
-            for key in ("title", "subject", "content")
-        ).lower()
-        if info.get("subject") not in {"ReDOCX edit annotation", "ReDOCX document comment", "ReDOCX visual signature v1"}:
+        subject = info.get("subject")
+        if not (_is_signature_annotation(annotation)
+                or (subject == "ReDOCX edit annotation" and annotation.type[0] == fitz.PDF_ANNOT_HIGHLIGHT
+                    and info.get("title") == "ReDOCX PDF Editor")
+                or (subject == "ReDOCX document comment" and annotation.type[0] == fitz.PDF_ANNOT_TEXT)):
             continue
+        if not rect.contains(annotation.rect):
+            raise ValueError("Select the complete annotation before removing it.")
         if signature_only and not _is_signature_annotation(annotation):
             continue
         page.delete_annot(annotation)
@@ -1053,7 +1073,7 @@ def _remove_redocx_annotations(
 
 def _is_signature_annotation(annotation: fitz.Annot) -> bool:
     info = annotation.info or {}
-    return info.get("title") == "ReDOCX PDF Editor" and info.get("subject") == "ReDOCX visual signature v1"
+    return annotation.type[0] == fitz.PDF_ANNOT_STAMP and info.get("title") == "ReDOCX PDF Editor" and info.get("subject") == "ReDOCX visual signature v1"
 
 
 def _require_pdf_path(value: str | Path) -> Path:
@@ -1102,6 +1122,7 @@ def _verify_edited_pdf(path: Path, *, expected_page_count: int,
                     "Edited PDF verification failed because the page count changed."
                 )
             for page_number in range(verified.page_count):
+                checkpoint()
                 page = verified.load_page(page_number)
                 if page.rect.is_empty or page.rect.width <= 0 or page.rect.height <= 0:
                     raise RuntimeError(
@@ -1113,7 +1134,7 @@ def _verify_edited_pdf(path: Path, *, expected_page_count: int,
                     raise RuntimeError("Edited PDF verification failed: saved content differs from verified edits.")
                 if expected_renders is not None and page_number in expected_renders and _render_digest(page) != expected_renders[page_number]:
                     raise RuntimeError("Edited PDF verification failed: saved appearance differs from verified edits.")
-    except RuntimeError:
+    except (RuntimeError, EditCancelled):
         raise
     except Exception as exc:
         raise RuntimeError("The edited PDF could not be reopened for verification.") from exc
@@ -1779,17 +1800,19 @@ def _page_snapshot(page: fitz.Page) -> dict:
 def _page_snapshot_digest(page: fitz.Page) -> str:
     # Keep only a digest per page, not every glyph and drawing in the document.
     import json
+    checkpoint()
     snapshot = _stable_value(_page_snapshot(page))
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=True, default=str).encode()).hexdigest()
 
 
 def _render_digest(page: fitz.Page) -> str:
+    checkpoint()
     # Fixed rendering policy for both comparisons. Bound dimensions as well as
     # area; very large engineering pages can still be compared at lower scale.
     width, height = page.rect.width, page.rect.height
     if not all(math.isfinite(v) and v > 0 for v in (width, height)):
         raise ValueError("PDF page has invalid dimensions.")
-    scale = min(1.0, (8_000_000 / width / height) ** 0.5, 8192 / width, 8192 / height)
+    scale = min(2.0, (8_000_000 / width / height) ** 0.5, 8192 / width, 8192 / height)
     if scale < 0.02:
         raise ValueError("PDF page is too large to verify safely.")
     pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=True, annots=True)
@@ -2029,6 +2052,7 @@ def _draw_strokes(
     *,
     color: tuple[float, float, float],
     width: float,
+    rotation: int = 0,
 ) -> None:
     """Draw strokes shaped like [[{'x':0,'y':0}, ...], ...] inside rect."""
     if isinstance(strokes, dict):
@@ -2040,10 +2064,11 @@ def _draw_strokes(
     for stroke in strokes:
         if not isinstance(stroke, list) or len(stroke) < 2:
             continue
-        points = [_point_in_rect(rect, item) for item in stroke]
-        for start, end in zip(points, points[1:]):
-            page.draw_line(start, end, color=color, width=width, overlay=True)
-            segments_drawn += 1
+        segments_drawn += len(stroke) - 1
+        if segments_drawn > MAX_DRAW_PATH_TOKENS // 2:
+            raise ValueError("Too many freehand points.")
+        points = [_point_in_rect(rect, item, rotation) for item in stroke]
+        page.draw_polyline(points, color=color, width=width, lineCap=1, lineJoin=1, overlay=True)
 
     if segments_drawn == 0:
         raise ValueError("strokes JSON must contain at least one drawable stroke.")
@@ -2087,7 +2112,7 @@ def _draw_arrow_head(
         page.draw_line(end, right, **kwargs)
 
 
-def _point_in_rect(rect: fitz.Rect, item: Any) -> fitz.Point:
+def _point_in_rect(rect: fitz.Rect, item: Any, rotation: int = 0) -> fitz.Point:
     if isinstance(item, dict):
         x = float(item.get("x", 0))
         y = float(item.get("y", 0))
@@ -2098,6 +2123,7 @@ def _point_in_rect(rect: fitz.Rect, item: Any) -> fitz.Point:
         raise ValueError("Stroke point must be {'x','y'} or [x,y].")
     if not math.isfinite(x) or not math.isfinite(y) or not 0 <= x <= 1 or not 0 <= y <= 1:
         raise ValueError("Stroke point coordinates must be finite values from 0 to 1.")
+    x, y = {0: (x,y), 90: (y,1-x), 180: (1-x,1-y), 270: (1-y,x)}[rotation % 360]
     return fitz.Point(rect.x0 + x * rect.width, rect.y0 + y * rect.height)
 
 
@@ -2108,6 +2134,7 @@ def _draw_simple_svg_path(
     *,
     color: tuple[float, float, float],
     width: float,
+    rotation: int = 0,
 ) -> bool:
     if len(path_text) > MAX_DRAW_PATH_CHARACTERS:
         return False
@@ -2121,7 +2148,7 @@ def _draw_simple_svg_path(
     # Reject unsupported SVG commands instead of silently drawing a different
     # shape. The browser drawing pad emits only absolute M/L commands.
     remainder = re.sub(r"[MLml]|-?(?:\d+(?:\.\d*)?|\.\d+)|[\s,]+", "", d)
-    if remainder:
+    if remainder or tokens[0] not in {"M", "m"} or tokens[-1] in {"M", "m", "L", "l"}:
         return False
 
     paths: list[list[tuple[float, float]]] = []
@@ -2132,6 +2159,8 @@ def _draw_simple_svg_path(
     while i < len(tokens):
         token = tokens[i]
         if token in {"M", "L", "m", "l"}:
+            if i + 1 == len(tokens) or tokens[i + 1] in {"M", "m", "L", "l"}:
+                return False
             command = token
             i += 1
             continue
@@ -2169,77 +2198,12 @@ def _draw_simple_svg_path(
         for x, y in all_points
     ):
         return False
+    if len(paths) > 1000:
+        raise ValueError("Too many separate strokes.")
     for path in paths:
-        points = [
-            fitz.Point(
-                rect.x0 + x * rect.width,
-                rect.y0 + y * rect.height,
-            )
-            for x, y in path
-        ]
-        for start, end in zip(points, points[1:]):
-            page.draw_line(start, end, color=color, width=width, overlay=True)
+        points = [_point_in_rect(rect, item, rotation) for item in path]
+        page.draw_polyline(points, color=color, width=width, lineCap=1, lineJoin=1, overlay=True)
     return True
-
-
-def _write_preview_pdf(
-    pdf: fitz.Document,
-    *,
-    preview_path: Path,
-    max_pages: Optional[int] = None,
-    complete_document_path: Optional[Path] = None,
-) -> None:
-    page_limit = pdf.page_count if max_pages is None else min(max_pages, pdf.page_count)
-    if page_limit == pdf.page_count and complete_document_path is not None:
-        # The Edit preview is a second delivery reference to the complete edited
-        # document. Copying the already-saved result preserves every document-
-        # level feature (outlines, destinations, forms, page labels, metadata,
-        # attachments, optional-content layers, structure tags, and page boxes)
-        # instead of rebuilding only its pages with insert_pdf().
-        source = Path(complete_document_path)
-        if not source.is_file():
-            raise FileNotFoundError(f"Complete edited PDF not found: {source}")
-        shutil.copyfile(source, preview_path)
-        return
-
-    preview = fitz.open()
-    try:
-        for index in range(page_limit):
-            preview.insert_pdf(pdf, from_page=index, to_page=index)
-        preview.save(preview_path, garbage=4, deflate=True, clean=True)
-    finally:
-        preview.close()
-
-
-def _preview_artifact_from_path(
-    path: Path,
-    *,
-    page_count: Optional[int],
-    preview_stage: str,
-    storage_backend: Optional[StorageBackend],
-    artifacts_dir: str | Path,
-    owner_user_id: Optional[str] = None,
-    organization_id: Optional[str] = None,
-) -> PdfPreviewArtifact:
-    persisted_path, storage_key, download_url = _persist_or_copy(
-        path,
-        output_name=path.name,
-        storage_backend=storage_backend,
-        artifacts_dir=artifacts_dir,
-        owner_user_id=owner_user_id,
-        organization_id=organization_id,
-        feature="edit_pdf_preview",
-    )
-    return PdfPreviewArtifact(
-        file_name=path.name,
-        file_extension="pdf",
-        file_size_mb=_get_file_size_mb(persisted_path),
-        file_path=str(persisted_path),
-        page_count=page_count,
-        preview_stage=preview_stage,
-        storage_key=storage_key,
-        download_url=download_url,
-    )
 
 
 def _normalize_pdf_filename(value: str | None, *, default: str) -> str:
@@ -2279,6 +2243,8 @@ def _persist_or_copy(
 ) -> tuple[Path, Optional[str], Optional[str]]:
     if storage_backend is None:
         storage_backend = _try_default_storage(base_dir=str(artifacts_dir))
+    if owner_user_id and storage_backend is None:
+        raise RuntimeError("Private PDF storage is unavailable.")
 
     if storage_backend is not None:
         persist_kwargs: dict[str, Any] = {
@@ -2302,6 +2268,9 @@ def _persist_or_copy(
                 ) from exc
             raise
         stored_path = Path(getattr(stored, "stored_path", source_path)).resolve()
+        if owner_user_id and (not getattr(stored, "storage_key", None) or not stored_path.is_file()
+                              or stored_path == source_path.resolve()):
+            raise RuntimeError("Private PDF storage did not return a persistent file.")
         return stored_path, getattr(stored, "storage_key", None), getattr(stored, "download_url", None)
 
     artifacts = Path(artifacts_dir).expanduser().resolve()

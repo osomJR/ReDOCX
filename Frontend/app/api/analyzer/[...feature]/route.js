@@ -421,6 +421,11 @@ export async function POST(req, context) {
 
   const accessToken = await getBackendAccessToken(req);
   const headers = buildBackendHeaders(req, accessToken);
+  if (featurePath === "pdf/edit" && req.headers.has("x-redocx-edit-key")) {
+    const key = req.headers.get("x-redocx-edit-key");
+    if (!/^[a-f0-9]{32}$/u.test(key)) return jsonNoStore({detail:{error:"invalid_edit_key"}}, 400);
+    headers["X-ReDOCX-Edit-Key"] = key;
+  }
   const stagedUpload = req.headers.get("x-redocx-staged-upload");
   if (stagedUpload !== null) {
     if (featurePath === "uploads/stage" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(stagedUpload)) {
@@ -438,6 +443,7 @@ export async function POST(req, context) {
         method: "POST",
         headers,
         body: outboundFormData,
+        ...(featurePath.startsWith("pdf/edit") ? { signal: req.signal } : {}),
         cache: "no-store",
       },
     );
@@ -453,6 +459,16 @@ export async function POST(req, context) {
     );
   }
 
+  if (featurePath === "pdf/edit/inspect" && backendRes.ok) {
+    const type = backendRes.headers.get("content-type")?.split(";")[0];
+    if (type !== "application/json" && type !== "application/vnd.redocx.edit-profile-v1") {
+      return jsonNoStore({ detail: { error: "invalid_edit_profile" } }, 502);
+    }
+    return forwardBackendSetCookies(backendRes, new NextResponse(backendRes.body, {
+      status: backendRes.status, headers: { "Content-Type": type, "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff" },
+    }));
+  }
   const rawData = await readBackendPayload(backendRes);
   // Edit inspection contains literal PDF content, not downloadable artifacts.
   // Avoid normalizing strings in spans, font names, or document text.
@@ -462,6 +478,32 @@ export async function POST(req, context) {
     preserveVaultFilename: featurePath === "vault",
   });
   const response = jsonNoStore(data, backendRes.status);
+  const retryAfter = backendRes.headers.get("retry-after");
+  if (retryAfter) response.headers.set("Retry-After", retryAfter);
   return forwardBackendSetCookies(backendRes, response);
 }
 
+
+async function editJob(req, context) {
+  const feature = normalizeFeaturePath((await context.params)?.feature);
+  const key = req.headers.get("x-redocx-edit-key") || "";
+  if (feature !== "pdf/edit/jobs" || !/^[a-f0-9]{32}$/u.test(key)) {
+    return jsonNoStore({detail:{error:"invalid_edit_job"}}, 404);
+  }
+  const base = getBackendBaseUrl();
+  if (!base) return backendUrlNotConfiguredResponse();
+  const headers = buildBackendHeaders(req, await getBackendAccessToken(req));
+  headers["X-ReDOCX-Edit-Key"] = key;
+  try {
+    const res = await fetch(base + "/api/v1/analyzer/pdf/edit/jobs", {
+      method:req.method, headers, cache:"no-store", signal:req.signal,
+    });
+    const data = await readBackendPayload(res);
+    if (data?.response) data.response = normalizeArtifactUrls(data.response);
+    return forwardBackendSetCookies(res, jsonNoStore(data, res.status));
+  } catch {
+    return jsonNoStore({detail:{error:"edit_status_unavailable"}}, 502);
+  }
+}
+
+export { editJob as GET, editJob as PUT, editJob as DELETE };

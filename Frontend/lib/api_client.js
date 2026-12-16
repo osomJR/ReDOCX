@@ -1,3 +1,4 @@
+import { PROFILE_TYPE, readEditProfile } from "@/lib/edit_pdf_transport";
 import { prepareAnalyzerUpload } from "@/lib/direct_upload_client";
 import {
   downloadTeamConversationAttachment,
@@ -255,7 +256,10 @@ async function prepareHybridUpload(feature, formData, headers, signal, onProgres
         if (res.status === 401 || res.status === 403) clearAccessTokenCache();
         notifyAccountInvalidated({ status: res.status, data, url });
         refreshAccountAfterBatchPlanDenial(`/api/analyzer/${featurePath}`, res.status, data);
-        throw new ApiClientError(getErrorMessage(data), { status: res.status, payload: data, url });
+        const error = new ApiClientError(getErrorMessage(data), { status: res.status, payload: data, url });
+        error.rawCode = getAuthErrorCode(data);
+        error.retryAfter = Number(res.headers.get("retry-after")) || 0;
+        throw error;
       }
       return data;
     },
@@ -282,7 +286,7 @@ export async function postAnalyzerFeature(
   feature,
   formData,
   requiresAuth = false,
-  { signal, onProgress } = {},
+  { signal, onProgress, editKey } = {},
 ) {
   const headers = {};
 
@@ -297,11 +301,14 @@ export async function postAnalyzerFeature(
     method: "POST",
     credentials: "include",
     cache: "no-store",
-    headers: upload.headers,
+    headers: editKey && feature === "pdf/edit" ? { ...upload.headers, "X-ReDOCX-Edit-Key":editKey } : upload.headers,
     body: upload.body,
     signal,
   });
 
+  if (feature === "pdf/edit/inspect" && res.ok && res.headers.get("content-type")?.split(";")[0] === PROFILE_TYPE) {
+    return readEditProfile(res);
+  }
   const data = await readResponsePayload(res);
 
   if (!res.ok) {
@@ -317,12 +324,13 @@ export async function postAnalyzerFeature(
       payload: data,
       url,
     });
+    error.retryAfter = Number(res.headers.get("retry-after")) || 0;
     error.rawCode = getAuthErrorCode(data);
     error.code = error.rawCode || error.code;
     throw error;
   }
 
-  return normalizeAnalyzerResponseArtifactUrls(data);
+  return feature === "pdf/edit/inspect" ? data : normalizeAnalyzerResponseArtifactUrls(data);
 }
 
 export async function postCompliancePreview(formData, { signal, onProgress } = {}) {
@@ -1942,4 +1950,15 @@ export async function revokeTeamPushSubscription(endpoint, options = {}) {
     method: "DELETE",
     signal: options.signal,
   });
+}
+
+export async function editJob(key, method, authenticated, signal) {
+  const headers = { "X-ReDOCX-Edit-Key": key };
+  if (authenticated) headers.Authorization = "Bearer " + await getAccessToken();
+  const res = await fetch("/api/analyzer/pdf/edit/jobs", {
+    headers, method, signal, credentials:"include", cache:"no-store", keepalive:method === "DELETE",
+  });
+  const data = await readResponsePayload(res);
+  if (!res.ok) throw new ApiClientError(getErrorMessage(data), {status:res.status, payload:data});
+  return data;
 }

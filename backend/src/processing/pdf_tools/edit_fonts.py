@@ -41,7 +41,6 @@ def normalized_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", re.sub(r"^[A-Z]{6}\+", "", name).lower())
 
 
-@lru_cache(maxsize=16)
 def font_program(buffer: bytes, extension: str, name: str) -> FontProgram | None:
     if not buffer or len(buffer) > MAX_FONT_BYTES:
         return None
@@ -176,7 +175,6 @@ def font_for_character(program: FontProgram, character: str) -> FontProgram:
     return installed_font(program.source_name or program.name, ord(character))
 
 
-@lru_cache(maxsize=8)
 def recover_embedded_cmap(buffer: bytes, extension: str, name: str,
                           glyph_pairs: tuple[tuple[int, int], ...]) -> FontProgram | None:
     """Recover Unicode addressing without replacing an embedded font's outlines.
