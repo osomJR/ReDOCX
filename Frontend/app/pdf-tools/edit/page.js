@@ -6,7 +6,7 @@ import { editCopy } from "@/lib/edit_pdf_copy";
 import { layer, canonicalRectangle, validateEditPayload, supportedSourceFormat } from "@/lib/edit_pdf_transport";
 import { submitEdit, editFailure, useEditLeaveGuard } from "@/lib/edit_pdf_requests";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
@@ -890,9 +890,9 @@ function EditInspector({
 }) {
   if (!item) {
     return (
-      <section className="rounded-3xl border app-surface-strong p-5">
+      <section className="rounded-3xl border app-surface-strong p-3">
         <h2 className="text-lg font-semibold app-text">{vt.inspector}</h2>
-        <p className="mt-3 rounded-2xl border border-dashed app-surface p-5 text-sm app-text-muted">
+        <p className="mt-3 rounded-2xl border border-dashed app-surface p-3 text-sm app-text-muted">
           {vt.noSelection}
         </p>
       </section>
@@ -900,7 +900,7 @@ function EditInspector({
   }
 
   return (
-    <section className="rounded-3xl border app-surface-strong p-5">
+    <section className="rounded-3xl border app-surface-strong p-3">
       <div className="flex items-center justify-between gap-3">
         <div>
           <p className="text-xs font-semibold uppercase tracking-[0.16em] app-text-soft">
@@ -927,7 +927,7 @@ function EditInspector({
       </div>
 
       {["remove_text", "remove_image", "remove_signature", "whiteout"].includes(item.kind) ? (
-        <p className="mt-3 rounded-2xl border border-amber-400/25 bg-amber-400/10 p-3 text-xs text-amber-100">
+        <p className="mt-2 rounded-2xl border border-amber-400/25 bg-amber-400/10 px-3 py-2 text-xs text-amber-100">
           {item.kind === "remove_signature" ? vt.signatureHint : vt.removeInstruction}
         </p>
       ) : null}
@@ -1518,13 +1518,13 @@ function EditInspector({
         </div>
       ) : null}
 
-      <div className="mt-5 grid grid-cols-2 gap-3">
+      <div className="mt-3 grid grid-cols-2 gap-2">
         <button
           type="button"
           onClick={onBringForward}
           disabled={!canBringForward}
           title={vt.layerHelp}
-          className="rounded-2xl border app-surface px-3 py-2 text-xs font-semibold app-text"
+          className="rounded-2xl border app-surface px-1.5 py-2 text-xs font-semibold app-text"
         >
           {vt.bringForward}
         </button>
@@ -1533,7 +1533,7 @@ function EditInspector({
           onClick={onSendBackward}
           disabled={!canSendBackward}
           title={vt.layerHelp}
-          className="rounded-2xl border app-surface px-3 py-2 text-xs font-semibold app-text"
+          className="rounded-2xl border app-surface px-1.5 py-2 text-xs font-semibold app-text"
         >
           {vt.sendBackward}
         </button>
@@ -1541,7 +1541,7 @@ function EditInspector({
           type="button"
           onClick={onDuplicate}
           disabled={layer(item) === 10}
-          className="inline-flex items-center justify-center gap-2 rounded-2xl border app-surface px-3 py-3 text-sm font-semibold app-text"
+          className="inline-flex items-center justify-center gap-2 rounded-2xl border app-surface px-1.5 py-2 text-sm font-semibold app-text"
         >
           <Plus className="h-4 w-4" />
           {vt.duplicateEdit}
@@ -1549,7 +1549,7 @@ function EditInspector({
         <button
           type="button"
           onClick={onDelete}
-          className="inline-flex items-center justify-center gap-2 rounded-2xl border border-red-400/30 bg-red-400/10 px-3 py-3 text-sm font-semibold text-red-200"
+          className="inline-flex items-center justify-center gap-2 rounded-2xl border border-red-400/30 bg-red-400/10 px-1.5 py-2 text-sm font-semibold text-red-200"
         >
           <Trash2 className="h-4 w-4" />
           {vt.deleteEdit}
@@ -1802,7 +1802,9 @@ function EditWorkspace({sourceOwnerKey}) {
   const signatureImageInputRef = useRef(null);
   const canvasRef = useRef(null);
   const overlayRef = useRef(null);
+  const editorRef = useRef(null);
   const viewportRef = useRef(null);
+  const inspectorRef = useRef(null);
   const renderTaskRef = useRef(null);
   const interactionRef = useRef(null);
   const inlineEditSnapshotRef = useRef(null);
@@ -1915,6 +1917,41 @@ function EditWorkspace({sourceOwnerKey}) {
   useEffect(() => {
     itemsRef.current = items;
   }, [items]);
+
+  // Bring the work area into view once, without moving it on tool changes,
+  // page renders, or background analysis.
+  useLayoutEffect(() => {
+    const editor = editorRef.current;
+    if (!file || !editor) return;
+    editor.focus({ preventScroll: true });
+    editor.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
+  }, [file]);
+
+  // Start at the new selection's properties, even after using a long inspector.
+  useLayoutEffect(() => {
+    if (selectedId && inspectorRef.current) inspectorRef.current.scrollTop = 0;
+  }, [selectedId]);
+
+  // A centred placement or a selection from Document edits may be outside
+  // the visible part of the PDF. Never pan during a drag or while typing.
+  useLayoutEffect(() => {
+    if (!pageRendered || !selectedId || interactionRef.current) return;
+    const viewport = viewportRef.current;
+    const page = overlayRef.current?.getBoundingClientRect();
+    const item = itemsRef.current.find((entry) => entry.id === selectedId);
+    if (!viewport || !page || !item?.rectangle || item.page_number !== currentPage) return;
+
+    const bounds = viewport.getBoundingClientRect();
+    const { x, y, width, height } = item.rectangle;
+    const centreX = page.left - bounds.left + (x + width / 2) * page.width;
+    const centreY = page.top - bounds.top + (y + height / 2) * page.height;
+    if (centreX < 0 || centreX > viewport.clientWidth) {
+      viewport.scrollLeft += centreX - viewport.clientWidth / 2;
+    }
+    if (centreY < 0 || centreY > viewport.clientHeight) {
+      viewport.scrollTop += centreY - viewport.clientHeight / 2;
+    }
+  }, [selectedId, currentPage, pageRendered]);
 
   useEffect(() => {
     setPageInput(String(currentPage));
@@ -3033,11 +3070,16 @@ function EditWorkspace({sourceOwnerKey}) {
               </div>
             </section>
 
-            <section className="overflow-hidden rounded-3xl border app-surface-strong">
-              <div className="border-b p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
+            <section
+              ref={editorRef}
+              aria-labelledby="edit-pdf-workspace-title"
+              tabIndex={-1}
+              className="flex scroll-mt-2 flex-col overflow-hidden rounded-3xl border app-surface-strong focus:outline-none lg:h-[calc(100dvh-1rem)] lg:min-h-80"
+            >
+              <div className="flex max-h-[52dvh] shrink-0 flex-col overflow-y-auto border-b px-2 py-2 sm:px-4">
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="mt-1 text-xl font-semibold app-text">
+                    <h2 id="edit-pdf-workspace-title" className="mt-1 text-xl font-semibold app-text">
                       {vt.editorTitle}
                     </h2>
                   </div>
@@ -3072,16 +3114,16 @@ function EditWorkspace({sourceOwnerKey}) {
                   </div>
                 </div>
 
-                <div className="mt-4 grid gap-3 xl:grid-cols-2">
+                <div className="mt-2 grid shrink-0 grid-cols-1 gap-2 xl:grid-cols-2">
                   {TOOL_GROUPS.map((group) => (
                     <fieldset
                       key={group}
-                      className="rounded-2xl border app-surface p-3"
+                      className="min-w-0 rounded-2xl border app-surface px-1.5 py-1.5 sm:px-3"
                     >
                       <legend className="px-2 text-xs font-semibold uppercase tracking-[0.12em] app-text-soft">
                         {vt[group]}
                       </legend>
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex gap-1.5 overflow-x-auto md:[@media(min-height:36rem)]:flex-wrap">
                         {TOOL_DEFINITIONS.filter(
                           (definition) => definition.group === group,
                         ).map(({ id, label, icon: Icon }) => (
@@ -3091,7 +3133,7 @@ function EditWorkspace({sourceOwnerKey}) {
                             onClick={() => chooseTool(id)}
                             aria-pressed={tool === id}
                             disabled={busy || !pageReady}
-                            className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-sm font-semibold transition disabled:opacity-50 ${
+                            className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2 py-2 text-sm font-semibold transition focus-visible:-outline-offset-2 disabled:opacity-50 ${
                               tool === id
                                 ? "border-blue-400 bg-blue-500/15 text-blue-100"
                                 : "app-surface app-text"
@@ -3105,42 +3147,49 @@ function EditWorkspace({sourceOwnerKey}) {
                     </fieldset>
                   ))}
                 </div>
-                <p className="mt-3 text-sm app-text-muted">{vt.previewHint}</p>
-                <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
-                  {!["select","draw","edit_text","pan"].includes(tool) && <button type="button"
-                    onClick={placeCentred} disabled={!pageReady} className="rounded-lg border px-3 py-2">{vt.place}</button>}
-                  {tool === "select" && <span>{vt.moveHint}</span>}
-                  {["remove_image","remove_text","whiteout","remove_signature"].includes(tool) && <span>{vt.removalHint}</span>}
-                  {tool === "remove_signature" && <span>{vt.signatureHint}</span>}
-                  {(tool === "edit_text" || tool === "remove_text") && languages.length > 0 &&
-                    <label>{vt.ocrLanguage} <select className="rounded border app-surface p-2" value={ocrLanguage}
-                      disabled={busy || items.some(item => SOURCE_TEXT_KINDS.has(item.kind) || item.kind === "remove_text")}
-                      onChange={event => { setOcrLanguage(event.target.value); editRevisionRef.current++; setResponse(null); }}>
-                      <option value="auto">{vt.auto}</option>
-                      {languages.map(code => <option key={code} value={code}>{code}</option>)}
-                    </select></label>}
+                {/* Reserve a stable height so changing tools never shifts the PDF. */}
+                <div
+                  key={tool}
+                  tabIndex={0}
+                  className="mt-2 h-28 min-h-12 space-y-1 overflow-y-auto focus-visible:-outline-offset-2 sm:h-[5.5rem]"
+                >
+                  <p className="text-sm app-text-muted">{vt.previewHint}</p>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm empty:hidden">
+                    {!["select","draw","edit_text","pan"].includes(tool) && <button type="button"
+                      onClick={placeCentred} disabled={!pageReady} className="rounded-lg border px-3 py-2">{vt.place}</button>}
+                    {tool === "select" && <span>{vt.moveHint}</span>}
+                    {["remove_image","remove_text","whiteout","remove_signature"].includes(tool) && <span>{vt.removalHint}</span>}
+                    {tool === "remove_signature" && <span>{vt.signatureHint}</span>}
+                    {(tool === "edit_text" || tool === "remove_text") && languages.length > 0 &&
+                      <label>{vt.ocrLanguage} <select className="rounded border app-surface px-2 py-1" value={ocrLanguage}
+                        disabled={busy || items.some(item => SOURCE_TEXT_KINDS.has(item.kind) || item.kind === "remove_text")}
+                        onChange={event => { setOcrLanguage(event.target.value); editRevisionRef.current++; setResponse(null); }}>
+                        <option value="auto">{vt.auto}</option>
+                        {languages.map(code => <option key={code} value={code}>{code}</option>)}
+                      </select></label>}
+                  </div>
+                  {tool !== "edit_text" && tool !== "pan" ? (
+                    <p className="text-sm app-text-muted">
+                      {toolInstruction(tool, vt)}
+                    </p>
+                  ) : null}
+                  {sourceProfile?.has_ocr ? <p role="status" className="rounded-xl border border-amber-400/30 px-3 py-1 text-sm app-text">{vt.ocrNotice}</p> : null}
+                  {sourceProfile?.has_font_substitutions ? <p role="status" className="rounded-xl border border-amber-400/30 px-3 py-1 text-sm app-text">{vt.fontNotice}</p> : null}
+                  {sourceProfile?.draft_font_fallback ? <p role="status" className="rounded-xl border border-amber-400/30 px-3 py-1 text-sm app-text">{vt.draftFontNotice}</p> : null}
+                  {sourceProfile?.warnings?.includes("SOURCE_OCR_UNAVAILABLE") ? <p role="status" className="rounded-xl border border-amber-400/30 px-3 py-1 text-sm app-text">{vt.SOURCE_OCR_UNAVAILABLE}</p> : null}
+                  {sourceLoading ? <p role="status" className="text-xs app-text-muted">{vt.preparing}</p> : null}
+                  {sourceError ? <div role="alert" className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/30 px-3 py-1 text-sm app-text">
+                    <span>{sourceError}</span><button type="button" onClick={() => {sourceCacheRef.current.delete(currentPage);setSourceRetry((value) => value+1);}}
+                      className="rounded-lg border app-surface px-2 py-1 text-xs">{vt.retry}</button>
+                  </div> : null}
+                  {sourceProfile && !sourceProfile.blocks.some((block) => block.editable) ?
+                    <p className="text-xs app-text-muted">{vt.noSourceText}</p> : null}
                 </div>
-                {tool !== "edit_text" && tool !== "pan" ? (
-                  <p className="mt-3 text-sm app-text-muted">
-                    {toolInstruction(tool, vt)}
-                  </p>
-                ) : null}
-                {sourceProfile?.has_ocr ? <p role="status" className="mt-3 rounded-xl border border-amber-400/30 p-3 text-sm app-text">{vt.ocrNotice}</p> : null}
-                {sourceProfile?.has_font_substitutions ? <p role="status" className="mt-3 rounded-xl border border-amber-400/30 p-3 text-sm app-text">{vt.fontNotice}</p> : null}
-                {sourceProfile?.draft_font_fallback ? <p role="status" className="mt-3 rounded-xl border border-amber-400/30 p-3 text-sm app-text">{vt.draftFontNotice}</p> : null}
-                {sourceProfile?.warnings?.includes("SOURCE_OCR_UNAVAILABLE") ? <p role="status" className="mt-3 rounded-xl border border-amber-400/30 p-3 text-sm app-text">{vt.SOURCE_OCR_UNAVAILABLE}</p> : null}
-                {sourceLoading ? <p role="status" className="mt-3 text-xs app-text-muted">{vt.preparing}</p> : null}
-                {sourceError ? <div role="alert" className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-amber-400/30 p-3 text-sm app-text">
-                  <span>{sourceError}</span><button type="button" onClick={() => {sourceCacheRef.current.delete(currentPage);setSourceRetry((value) => value+1);}}
-                    className="rounded-lg border app-surface px-2 py-1 text-xs">{vt.retry}</button>
-                </div> : null}
-                {sourceProfile && !sourceProfile.blocks.some((block) => block.editable) ?
-                  <p className="mt-3 text-xs app-text-muted">{vt.noSourceText}</p> : null}
               </div>
 
-              <div className="grid min-h-[720px] lg:grid-cols-[minmax(0,1fr)_340px]">
-                <div className="min-w-0 border-b lg:border-b-0 lg:border-r">
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-b p-3">
+              <div className="grid min-h-0 grid-cols-1 lg:flex-1 lg:grid-cols-[minmax(0,1fr)_340px] lg:grid-rows-1">
+                <div className="flex h-[max(10rem,calc(48dvh-1rem))] min-h-0 min-w-0 flex-col border-b lg:h-auto lg:border-b-0 lg:border-r">
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 overflow-x-auto border-b px-2 py-2 sm:px-3">
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
@@ -3209,7 +3258,13 @@ function EditWorkspace({sourceOwnerKey}) {
                     </div>
                   </div>
 
-                  <div ref={viewportRef} className="h-[min(75dvh,760px)] min-h-[320px] overflow-auto bg-slate-950/25 p-3 md:p-5">
+                  <div
+                    ref={viewportRef}
+                    role="region"
+                    aria-label={vt.visualWorkflow}
+                    tabIndex={0}
+                    className="min-h-0 flex-1 overflow-auto overscroll-contain bg-slate-950/25 p-3 focus-visible:-outline-offset-2 md:p-5"
+                  >
                     {pdfLoading ? (
                       <div className="flex h-full items-center justify-center gap-3 text-sm app-text-muted">
                         <Loader2 className="h-5 w-5 animate-spin" />
@@ -3341,7 +3396,11 @@ function EditWorkspace({sourceOwnerKey}) {
                   </div>
                 </div>
 
-                <aside className="space-y-4 p-4 lg:max-h-[720px] lg:overflow-y-auto">
+                <aside
+                  ref={inspectorRef}
+                  aria-label={vt.inspector}
+                  className="min-h-0 min-w-0 space-y-3 p-3 lg:overflow-y-auto lg:overscroll-y-contain"
+                >
                   <fieldset disabled={!pageReady} className="min-w-0 border-0 p-0">
                     {tool === "edit_text" || selectedSourceBlock ? <SourceTextInspector block={selectedSourceBlock} copy={vt}
                       format={selectedItem?.sourceFormat || {}}
@@ -3366,7 +3425,7 @@ function EditWorkspace({sourceOwnerKey}) {
                     />}
                   </fieldset>
 
-                  <section className="rounded-3xl border app-surface-strong p-5">
+                  <section className="rounded-3xl border app-surface-strong p-3">
                     <div className="flex items-center justify-between gap-3">
                       <h2 className="text-lg font-semibold app-text">
                         {vt.edits}
@@ -3376,7 +3435,7 @@ function EditWorkspace({sourceOwnerKey}) {
                       </span>
                     </div>
                     {items.length ? (
-                      <div className="mt-4 max-h-72 space-y-2 overflow-auto pr-1">
+                      <div className="mt-2 max-h-72 space-y-2 overflow-auto pr-1">
                         {items.map((item, index) => (
                           <button
                             key={item.id}
@@ -3386,7 +3445,7 @@ function EditWorkspace({sourceOwnerKey}) {
                               setSelectedId(item.id);
                               setTool(SOURCE_TEXT_KINDS.has(item.kind) ? "edit_text" : "select");
                             }}
-                            className={`flex w-full items-center justify-between gap-3 rounded-2xl border p-3 text-left ${
+                            className={`flex w-full items-center justify-between gap-3 rounded-2xl border p-2 text-left ${
                               selectedId === item.id
                                 ? "border-blue-400 bg-blue-500/10"
                                 : "app-surface"
@@ -3405,7 +3464,7 @@ function EditWorkspace({sourceOwnerKey}) {
                         ))}
                       </div>
                     ) : (
-                      <p className="mt-4 rounded-2xl border border-dashed app-surface p-4 text-sm app-text-muted">
+                      <p className="mt-2 rounded-2xl border border-dashed app-surface p-3 text-sm app-text-muted">
                         {vt.noEdits}
                       </p>
                     )}
