@@ -837,9 +837,9 @@ export default function TeamSettingsPage() {
   }
 
   return (
-    <main className="h-dvh overflow-hidden app-page px-4 py-3 md:px-6 md:py-4">
-      <div className="mx-auto flex h-full max-w-7xl flex-col gap-3 overflow-hidden">
-        <header className="shrink-0 rounded-3xl border app-surface-strong px-4 py-3 shadow-sm">
+    <main className="[&_button:focus-visible]:outline-2 [&_button:focus-visible]:outline-offset-2 [&_button:focus-visible]:outline-[var(--app-text)] [&_input:focus-visible]:outline-2 [&_input:focus-visible]:outline-[var(--app-text)] [&_select:focus-visible]:outline-2 [&_select:focus-visible]:outline-[var(--app-text)] h-dvh overflow-x-hidden overflow-y-auto overscroll-contain bg-[var(--app-bg)] px-3 py-4 app-text sm:px-6 sm:py-6">
+      <div className="mx-auto flex min-h-full w-full max-w-7xl min-w-0 flex-col gap-4 pb-6">
+        <header className="shrink-0 rounded-2xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] px-4 py-4 shadow-sm sm:px-6 sm:py-5">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div className="min-w-0">
               <button
@@ -850,20 +850,21 @@ export default function TeamSettingsPage() {
                 <ArrowLeft className="h-3.5 w-3.5" />
                 {settingsT.backToWorkspace}
               </button>
-              <h1 className="truncate text-2xl font-semibold tracking-tight app-text md:text-3xl">
+              <h1 className="break-words text-2xl font-semibold tracking-tight app-text md:text-3xl">
                 {t.title}
               </h1>
-              <p className="mt-1 max-w-3xl truncate text-sm app-text-muted">
+              <p className="mt-1.5 max-w-3xl text-sm leading-relaxed app-text-muted">
                 {t.subtitle}
               </p>
             </div>
 
-            <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
               {organizations.length > 1 ? (
                 <select
                   value={selectedOrganization?.id || ""}
+                  aria-label={t.organization}
                   onChange={changeOrganization}
-                  className="min-w-48 rounded-xl border px-3 py-2 text-sm"
+                  className="min-h-11 w-full min-w-0 max-w-full rounded-lg border border-[var(--app-border)] bg-[var(--app-bg-soft)] px-3 py-2 text-sm app-text sm:w-auto sm:max-w-64"
                 >
                   {organizations.map((org) => (
                     <option key={org.id} value={org.id}>
@@ -886,7 +887,7 @@ export default function TeamSettingsPage() {
         </header>
 
         {message ? (
-          <div className="shrink-0 rounded-2xl border border-[var(--app-border)] app-surface-strong px-4 py-2 text-sm app-text">
+          <div role="status" className="shrink-0 rounded-xl border border-[var(--app-border)] app-surface px-4 py-3 text-sm app-text">
             {message}
           </div>
         ) : null}
@@ -934,7 +935,7 @@ export default function TeamSettingsPage() {
         ) : null}
 
         {userInvitations.length ? (
-          <section className="shrink-0 rounded-2xl border app-surface-strong p-3">
+          <section className="shrink-0 min-w-0 rounded-xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] p-4 shadow-sm">
             <div className="mb-2 flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="truncate text-sm font-semibold app-text">
@@ -946,7 +947,7 @@ export default function TeamSettingsPage() {
               </div>
             </div>
 
-            <div className="max-h-28 overflow-y-auto pr-1">
+            <div className="max-h-80 overflow-y-auto overscroll-contain pr-1">
               <div className="grid gap-2 md:grid-cols-2 xl:grid-cols-3">
                 {userInvitations.map((invitation) => (
                   <div
@@ -966,7 +967,7 @@ export default function TeamSettingsPage() {
                         type="button"
                         onClick={() => denyInvitation(invitation.id)}
                         disabled={Boolean(busy)}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border app-surface px-3 py-2 text-xs font-semibold app-text transition hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-[#2d2d33]"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl border app-surface px-3 py-2 text-xs font-semibold app-text transition hover:bg-[var(--app-surface-strong)] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <XCircle className="h-3.5 w-3.5" />
                         {busy === `deny:${invitation.id}`
@@ -978,7 +979,7 @@ export default function TeamSettingsPage() {
                         type="button"
                         onClick={() => acceptInvitation(invitation.id)}
                         disabled={Boolean(busy)}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-xs font-semibold text-[var(--app-button-text)] transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-xs font-semibold text-[var(--app-button-text)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <CheckCircle2 className="h-3.5 w-3.5" />
                         {busy === `accept:${invitation.id}`
@@ -1001,8 +1002,8 @@ export default function TeamSettingsPage() {
           </section>
         ) : (
           <>
-            <section className="shrink-0 grid gap-3 md:grid-cols-4">
-              <div className="rounded-2xl border app-surface-strong p-3">
+            <section className="grid shrink-0 grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-[minmax(0,1.1fr)_minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,1.3fr)]">
+              <div className="min-w-0 rounded-xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] p-4 shadow-sm">
                 <div className="text-[11px] font-semibold uppercase tracking-[0.12em] app-text-soft">
                   {t.organization}
                 </div>
@@ -1022,7 +1023,7 @@ export default function TeamSettingsPage() {
                       autoComplete="organization"
                       autoFocus
                       disabled={busy === "rename-organization"}
-                      className="w-full rounded-xl border px-3 py-2 text-sm app-text outline-none"
+                      className="min-h-11 w-full rounded-lg border border-[var(--app-border)] bg-[var(--app-bg-soft)] px-3 py-2 text-sm app-text"
                       aria-label={t.organizationName}
                     />
                     <div className="flex flex-wrap gap-2">
@@ -1047,8 +1048,8 @@ export default function TeamSettingsPage() {
                     </div>
                   </form>
                 ) : (
-                  <div className="mt-1 flex min-w-0 items-center justify-between gap-2">
-                    <div className="truncate text-base font-semibold app-text">
+                  <div className="mt-2 flex min-w-0 flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 break-words text-base font-semibold app-text">
                       {organizationName}
                     </div>
                     {isOwner ? (
@@ -1063,47 +1064,48 @@ export default function TeamSettingsPage() {
                   </div>
                 )}
               </div>
-              <div className="rounded-2xl border app-surface-strong p-3">
+              <div className="min-w-0 rounded-xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] p-4 shadow-sm">
                 <div className="text-[11px] font-semibold uppercase tracking-[0.12em] app-text-soft">
                   {t.plan}
                 </div>
-                <div className="mt-1 text-base font-semibold app-text">
+                <div className="mt-2 text-lg font-semibold tracking-tight app-text">
                   {titleCase(subscription?.plan)}
                 </div>
               </div>
-              <div className="rounded-2xl border app-surface-strong p-3">
+              <div className="min-w-0 rounded-xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] p-4 shadow-sm">
                 <div className="text-[11px] font-semibold uppercase tracking-[0.12em] app-text-soft">
                   {t.seats}
                 </div>
-                <div className="mt-1 flex items-center gap-2 text-base font-semibold app-text">
+                <div className="mt-2 flex flex-wrap items-center gap-2 text-lg font-semibold tabular-nums app-text">
                   <span>
                     {seatsUsed} / {maxSeats ?? "—"}
                   </span>
                   {seatsAreFull ? (
-                    <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                    <span className="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold app-text">
                       {t.upgradeRequired}
                     </span>
                   ) : null}
                 </div>
               </div>
-              <div className="rounded-2xl border app-surface-strong p-3">
+              <div className="min-w-0 rounded-xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] p-4 shadow-sm">
                 <div className="text-[11px] font-semibold uppercase tracking-[0.12em] app-text-soft">
                   {t.role}
                 </div>
-                <div className="mt-1 flex items-center justify-between gap-2">
-                  <div className="truncate text-base font-semibold app-text">
+                <div className="mt-2 flex min-w-0 flex-col items-start gap-2">
+                  <div className="min-w-0 break-words text-base font-semibold app-text">
                     {titleCase(selectedOrganization.member?.role)}
                   </div>
-                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
+                  <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
                     {canTransferOwnership ? (
                       <>
                         <select
                           value={transferOwnerUserId}
+                          aria-label={getPageRuntimeCopy("teamSettings", language).newOwner}
                           onChange={(event) =>
                             setTransferOwnerUserId(event.target.value)
                           }
                           disabled={busy === "transfer-ownership"}
-                          className="max-w-[10rem] rounded-xl border px-2 py-1.5 text-xs"
+                          className="min-h-10 w-full min-w-0 max-w-full rounded-lg border border-[var(--app-border)] bg-[var(--app-bg-soft)] px-2 py-1.5 text-xs app-text"
                         >
                           <option value="">
                             {getPageRuntimeCopy("teamSettings", language).newOwner}
@@ -1134,7 +1136,7 @@ export default function TeamSettingsPage() {
                         type="button"
                         onClick={leavePlan}
                         disabled={busy === "leave-plan"}
-                        className="rounded-xl border border-red-400/30 px-3 py-1.5 text-xs font-semibold text-red-200 transition hover:bg-red-400/10 disabled:cursor-not-allowed disabled:opacity-50"
+                        className="rounded-xl border border-red-400/30 px-3 py-1.5 text-xs font-semibold app-text transition hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {busy === "leave-plan" ? t.leavingPlan : t.leavePlan}
                       </button>
@@ -1144,11 +1146,11 @@ export default function TeamSettingsPage() {
               </div>
             </section>
 
-            <section className="min-h-0 flex-1 grid gap-4 overflow-hidden lg:grid-cols-[minmax(0,1fr)_360px]">
-              <div className="min-h-0 flex flex-col gap-4 overflow-hidden">
-                <section className="min-h-0 flex-1 rounded-3xl border app-surface-strong p-4">
-                  <div className="flex h-full min-h-0 flex-col">
-                    <div className="mb-3 flex shrink-0 items-center justify-between gap-3">
+            <section className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(280px,360px)]">
+              <div className="flex min-w-0 flex-col gap-4">
+                <section className="min-w-0 rounded-2xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] p-4 shadow-sm sm:p-5">
+                  <div className="flex min-w-0 flex-col">
+                    <div className="mb-4 flex shrink-0 items-center justify-between gap-3 border-b border-[var(--app-border)] pb-3">
                       <h2 className="text-lg font-semibold app-text">
                         {t.members}
                       </h2>
@@ -1157,23 +1159,28 @@ export default function TeamSettingsPage() {
                       </span>
                     </div>
 
-                    <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+                    <div className="min-w-0 space-y-2 lg:max-h-[65vh] lg:overflow-y-auto lg:overscroll-contain lg:pr-1">
                       {members.length ? (
                         members.map((member) => (
                           <div
                             key={member.user_id}
-                            className="flex flex-col gap-3 rounded-2xl border app-surface p-3 md:flex-row md:items-center md:justify-between"
+                            className="flex min-w-0 flex-col gap-3 rounded-xl border border-[var(--app-border)] app-surface p-3 xl:flex-row xl:items-center xl:justify-between"
                           >
-                            <div className="min-w-0">
-                              <div className="truncate text-sm font-semibold app-text">
-                                {getMemberName(member, language)}
-                              </div>
-                              <div className="mt-0.5 truncate text-xs app-text-muted">
-                                {getMemberEmail(member, language)}
-                              </div>
-                              <div className="mt-1 text-xs app-text-soft">
-                                {titleCase(member.role)} ·{" "}
-                                {titleCase(member.status)}
+                            <div className="flex min-w-0 flex-1 items-start gap-3">
+                              <span aria-hidden="true" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--app-border)] app-surface-strong text-sm font-semibold app-text">
+                                {String(getMemberName(member, language) || "?").trim().charAt(0).toUpperCase() || "?"}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-sm font-semibold app-text">
+                                  {getMemberName(member, language)}
+                                </div>
+                                <div className="mt-0.5 break-all text-xs app-text-muted">
+                                  {getMemberEmail(member, language)}
+                                </div>
+                                <div className="mt-1 text-xs app-text-soft">
+                                  {titleCase(member.role)} ·{" "}
+                                  {titleCase(member.status)}
+                                </div>
                               </div>
                             </div>
 
@@ -1183,11 +1190,12 @@ export default function TeamSettingsPage() {
                                 {canChangeMemberRole(member) ? (
                                   <select
                                     value={member.role}
+                                    aria-label={`${t.role}: ${getMemberName(member, language)}`}
                                     disabled={busy === `role:${member.user_id}`}
                                     onChange={(event) =>
                                       updateRole(member, event.target.value)
                                     }
-                                    className="rounded-xl border px-3 py-2 text-xs"
+                                    className="min-h-10 rounded-lg border border-[var(--app-border)] bg-[var(--app-bg-soft)] px-3 py-2 text-xs app-text"
                                   >
                                     <option value="member">{t.member}</option>
                                     <option value="admin">{t.admin}</option>
@@ -1201,7 +1209,7 @@ export default function TeamSettingsPage() {
                                       busy === `remove:${member.user_id}`
                                     }
                                     onClick={() => removeMember(member)}
-                                    className="inline-flex items-center gap-2 rounded-xl border border-red-400/30 px-3 py-2 text-xs font-semibold text-red-200 transition hover:bg-red-400/10 disabled:cursor-not-allowed disabled:opacity-50"
+                                    className="inline-flex items-center gap-2 rounded-xl border border-red-400/30 px-3 py-2 text-xs font-semibold app-text transition hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-50"
                                   >
                                     <Trash2 className="h-3.5 w-3.5" />
                                     {t.remove}
@@ -1221,11 +1229,11 @@ export default function TeamSettingsPage() {
                 </section>
               </div>
 
-              <aside className="min-h-0 overflow-hidden">
-                <div className="flex h-full min-h-0 flex-col gap-4">
+              <aside className="min-w-0">
+                <div className="flex min-w-0 flex-col gap-4">
                   <form
                     onSubmit={inviteMember}
-                    className="shrink-0 rounded-3xl border app-surface-strong p-4"
+                    className="min-w-0 shrink-0 rounded-2xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] p-4 shadow-sm sm:p-5"
                   >
                     <div className="flex items-center justify-between gap-3">
                       <h2 className="text-lg font-semibold app-text">
@@ -1233,7 +1241,7 @@ export default function TeamSettingsPage() {
                       </h2>
                     </div>
                     {seatsAreFull ? (
-                      <div className="mt-3 rounded-2xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-sm text-amber-200">
+                      <div className="mt-3 rounded-2xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-sm app-text">
                         <div className="font-semibold">
                           {t.seatLimitReached}
                         </div>
@@ -1242,20 +1250,23 @@ export default function TeamSettingsPage() {
                         </div>
                       </div>
                     ) : null}
-                    <div className="mt-3 space-y-2">
+                    <div className="mt-4 space-y-3">
                       <input
                         type="email"
                         value={email}
                         onChange={(event) => setEmail(event.target.value)}
                         placeholder={t.email}
+                        aria-label={t.email}
+                        autoComplete="email"
                         disabled={!canInvite || busy === "invite"}
-                        className="w-full rounded-xl border px-3 py-2 text-sm"
+                        className="min-h-11 w-full rounded-lg border border-[var(--app-border)] bg-[var(--app-bg-soft)] px-3 py-2 text-sm app-text"
                       />
                       <select
                         value={role}
+                        aria-label={t.role}
                         onChange={(event) => setRole(event.target.value)}
                         disabled={!canInvite || busy === "invite"}
-                        className="w-full rounded-xl border px-3 py-2 text-sm"
+                        className="min-h-11 w-full rounded-lg border border-[var(--app-border)] bg-[var(--app-bg-soft)] px-3 py-2 text-sm app-text"
                       >
                         <option value="member">{t.member}</option>
                         {isOwner ? (
@@ -1267,7 +1278,7 @@ export default function TeamSettingsPage() {
                         disabled={
                           !canInvite || !email.trim() || busy === "invite"
                         }
-                        className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-4 py-2.5 text-sm font-semibold text-[var(--app-button-text)] transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-50"
+                        className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-[var(--app-button-bg)] px-4 py-2.5 text-sm font-semibold text-[var(--app-button-text)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <Send className="h-4 w-4" />
                         {seatsAreFull ? t.upgradeRequired : t.send}
@@ -1275,9 +1286,9 @@ export default function TeamSettingsPage() {
                     </div>
                   </form>
 
-                  <section className="min-h-0 flex-1 rounded-3xl border app-surface-strong p-4">
-                    <div className="flex h-full min-h-0 flex-col">
-                      <div className="mb-3 flex shrink-0 items-center justify-between gap-3">
+                  <section className="min-w-0 rounded-2xl border border-[var(--app-border)] bg-[var(--app-bg-soft)] p-4 shadow-sm sm:p-5">
+                    <div className="flex min-w-0 flex-col">
+                      <div className="mb-4 flex shrink-0 items-center justify-between gap-3 border-b border-[var(--app-border)] pb-3">
                         <h2 className="text-lg font-semibold app-text">
                           {t.invitations}
                         </h2>
@@ -1286,7 +1297,7 @@ export default function TeamSettingsPage() {
                         </span>
                       </div>
 
-                      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+                      <div className="min-w-0 space-y-2 lg:max-h-[65vh] lg:overflow-y-auto lg:overscroll-contain lg:pr-1">
                         {pendingMemberInvitations.length ? (
                           pendingMemberInvitations.map((member) => (
                             <div
@@ -1294,16 +1305,21 @@ export default function TeamSettingsPage() {
                               className="rounded-2xl border app-surface p-3"
                             >
                               <div className="flex flex-col gap-3">
-                                <div className="min-w-0">
-                                  <div className="truncate text-sm font-semibold app-text">
-                                    {getMemberName(member, language)}
-                                  </div>
-                                  <div className="mt-0.5 truncate text-xs app-text-muted">
-                                    {getMemberEmail(member, language)}
-                                  </div>
-                                  <div className="mt-1 text-xs app-text-soft">
-                                    {titleCase(member.role)} ·{" "}
-                                    {titleCase(member.status)}
+                                <div className="flex min-w-0 flex-1 items-start gap-3">
+                                  <span aria-hidden="true" className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--app-border)] app-surface-strong text-sm font-semibold app-text">
+                                    {String(getMemberName(member, language) || "?").trim().charAt(0).toUpperCase() || "?"}
+                                  </span>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-sm font-semibold app-text">
+                                      {getMemberName(member, language)}
+                                    </div>
+                                    <div className="mt-0.5 break-all text-xs app-text-muted">
+                                      {getMemberEmail(member, language)}
+                                    </div>
+                                    <div className="mt-1 text-xs app-text-soft">
+                                      {titleCase(member.role)} ·{" "}
+                                      {titleCase(member.status)}
+                                    </div>
                                   </div>
                                 </div>
 
@@ -1314,7 +1330,7 @@ export default function TeamSettingsPage() {
                                     disabled={
                                       busy === `cancel-invite:${member.user_id}`
                                     }
-                                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-red-400/30 px-3 py-2 text-xs font-semibold text-red-200 transition hover:bg-red-400/10 disabled:cursor-not-allowed disabled:opacity-50"
+                                    className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-red-400/30 px-3 py-2 text-xs font-semibold app-text transition hover:bg-red-500/10 disabled:cursor-not-allowed disabled:opacity-50"
                                   >
                                     <Trash2 className="h-3.5 w-3.5" />
                                     {busy === `cancel-invite:${member.user_id}`

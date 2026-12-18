@@ -1,5 +1,6 @@
 "use client";import {
   projectsTeamWorkspaceTranslations,
+  billingPageTranslations,
   getPageRuntimeCopy,
   resolveErrorMessage,
   resolveErrorTranslationKey,
@@ -3294,10 +3295,10 @@ export default function ProjectsTeamPage() {
           </div>
         ) : null}
 
-        <section className="grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,2fr)_minmax(0,3fr)] overflow-hidden lg:grid-cols-[minmax(19rem,30rem)_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
+        <section className="grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,2fr)_minmax(0,3fr)] overflow-hidden lg:grid-cols-[minmax(17rem,22rem)_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
           <aside className="min-h-0 min-w-0 overflow-hidden">
-            <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden border-b app-surface-strong lg:border-b-0 lg:border-r">
-              <div className="flex shrink-0 flex-col justify-center border-b border-[var(--app-border)] px-4 py-2 lg:h-24 lg:px-5 lg:py-3">
+            <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden border-b border-[var(--app-border)] app-surface lg:border-b-0 lg:border-r">
+              <div className="flex shrink-0 flex-col justify-center border-b border-[var(--app-border)] app-surface-strong px-4 py-2.5 lg:h-24 lg:px-5 lg:py-3">
                 <button
                   type="button"
                   onClick={() => router.push("/")}
@@ -3306,16 +3307,21 @@ export default function ProjectsTeamPage() {
                   <ArrowLeft className="h-3.5 w-3.5" />
                   {t.back}
                 </button>
-                <h1 className="text-2xl font-semibold tracking-tight app-text">
+                <h1 className="text-xl font-semibold tracking-tight app-text sm:text-2xl">
                   {t.businessChats}
                 </h1>
-                <p className="mt-1 truncate text-xs app-text-muted">
-                  {organizationName}
-                </p>
+                <div className="mt-1 flex min-w-0 items-center gap-2">
+                  <p className="min-w-0 truncate text-xs app-text-muted" title={organizationName}>
+                    {organizationName}
+                  </p>
+                  <span className="shrink-0 rounded-md border border-[var(--app-border)] px-1.5 py-0.5 text-[10px] font-semibold app-text-soft">
+                    {(billingPageTranslations[language] || billingPageTranslations.en).planNames[entitlement?.plan]}
+                  </span>
+                </div>
               </div>
 
-              <div className="min-h-0 min-w-0 flex-1 space-y-1 overflow-x-hidden overflow-y-auto overscroll-contain px-2 py-3">
-                <label className="mb-2 flex items-center gap-2 rounded-xl border app-surface px-3 py-2">
+              <div className="min-h-0 min-w-0 flex-1 space-y-1 overflow-x-hidden overflow-y-auto overscroll-contain px-2.5 py-3 sm:px-3">
+                <label className="mb-3 flex min-h-[44px] items-center gap-2 rounded-xl border border-[var(--app-border)] app-surface-strong px-3 py-2 focus-within:border-[var(--app-text-soft)] focus-within:ring-1 focus-within:ring-[var(--app-text-soft)]">
                   <Search
                     className="h-4 w-4 shrink-0 app-text-soft"
                     aria-hidden="true"
@@ -3328,7 +3334,7 @@ export default function ProjectsTeamPage() {
                       setMessageSearchQuery(event.target.value)
                     }
                     placeholder={t.searchPlaceholder}
-                    className="min-w-0 flex-1 bg-transparent text-sm outline-none app-text placeholder:app-text-soft"
+                    className="min-w-0 flex-1 bg-transparent text-sm outline-none app-text placeholder:text-[var(--app-text-soft)]"
                   />
                 </label>
 
@@ -3378,13 +3384,14 @@ export default function ProjectsTeamPage() {
                   <button
                     type="button"
                     onClick={handleOpenGroupConversation}
-                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition ${
+                    aria-current={selectedConversationId === groupConversation.id ? "true" : undefined}
+                    className={`flex w-full items-center gap-3 rounded-xl border border-transparent px-2.5 py-2.5 text-left transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--app-text)] ${
                       selectedConversationId === groupConversation.id
                         ? "bg-[var(--app-button-bg)] text-[var(--app-button-text)]"
-                        : "app-text hover:bg-[var(--app-surface)]"
+                        : "app-text hover:bg-[var(--app-surface-strong)]"
                     }`}
                   >
-                    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border app-surface-strong text-base font-semibold">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-current/20 bg-current/5 text-sm font-semibold">
                       {getTextInitial(organizationName)}
                     </span>
                     <span className="min-w-0 flex-1">
@@ -3406,7 +3413,7 @@ export default function ProjectsTeamPage() {
                     disabled={busy === "create-group"}
                     className="flex w-full items-center gap-3 rounded-xl border border-[var(--app-border)] bg-[var(--app-button-bg)] px-3 py-3 text-left text-[var(--app-button-text)] shadow-sm transition hover:scale-[1.01] hover:shadow-lg disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border app-surface-strong text-base font-semibold">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-current/20 bg-current/5 text-sm font-semibold">
                       {getTextInitial(organizationName)}
                     </span>
                     <span className="min-w-0 flex-1">
@@ -3422,7 +3429,7 @@ export default function ProjectsTeamPage() {
                   </button>
                 ) : null}
 
-                <div className="mt-3 flex items-center justify-between gap-2 px-2 pb-1 pt-2">
+                <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--app-border)] px-2 pb-1 pt-3">
                   <span className="text-[11px] font-semibold uppercase tracking-[0.12em] app-text-soft">
                     {t.subgroups}
                   </span>
@@ -3446,13 +3453,14 @@ export default function ProjectsTeamPage() {
                       conversationSelectionRequestRef.current += 1;
                       void selectConversation(conversation.id);
                     }}
-                    className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition ${
+                    aria-current={selectedConversationId === conversation.id ? "true" : undefined}
+                    className={`flex w-full items-center gap-3 rounded-xl border border-transparent px-2.5 py-2.5 text-left transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--app-text)] ${
                       selectedConversationId === conversation.id
                         ? "bg-[var(--app-button-bg)] text-[var(--app-button-text)]"
-                        : "app-text hover:bg-[var(--app-surface)]"
+                        : "app-text hover:bg-[var(--app-surface-strong)]"
                     }`}
                   >
-                    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border app-surface-strong text-base font-semibold">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-current/20 bg-current/5 text-sm font-semibold">
                       <Users className="h-5 w-5" />
                     </span>
                     <span className="min-w-0 flex-1">
@@ -3469,6 +3477,12 @@ export default function ProjectsTeamPage() {
                   </button>
                 ))}
 
+                <div className="mt-4 flex items-center justify-between gap-2 border-t border-[var(--app-border)] px-2 pb-1 pt-3">
+                  <span className="text-[11px] font-semibold uppercase tracking-[0.12em] app-text-soft">
+                    {t.teamMembers}
+                  </span>
+                  <span className="text-xs tabular-nums app-text-muted">{otherMembers.length}</span>
+                </div>
                 {otherMembers.length ? (
                   otherMembers.map((member) => {
                     const memberConversation = conversations.find(
@@ -3488,13 +3502,14 @@ export default function ProjectsTeamPage() {
                         type="button"
                         onClick={() => handleMessageMember(member)}
                         disabled={busy === `message:${member.user_id}`}
-                        className={`flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition disabled:cursor-wait disabled:opacity-60 ${
-                          memberConversation?.id === selectedConversationId
+                        aria-current={memberConversation && memberConversation.id === selectedConversationId ? "true" : undefined}
+                        className={`flex w-full items-center gap-3 rounded-xl border border-transparent px-2.5 py-2.5 text-left transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--app-text)] disabled:cursor-wait disabled:opacity-60 ${
+                          memberConversation && memberConversation.id === selectedConversationId
                             ? "bg-[var(--app-button-bg)] text-[var(--app-button-text)]"
-                            : "app-text hover:bg-[var(--app-surface)]"
+                            : "app-text hover:bg-[var(--app-surface-strong)]"
                         }`}
                       >
-                        <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border app-surface-strong text-base font-semibold">
+                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-current/20 bg-current/5 text-sm font-semibold">
                           {getMemberInitial(member, language)}
                         </span>
                         <span className="min-w-0 flex-1">
@@ -3522,10 +3537,10 @@ export default function ProjectsTeamPage() {
           </aside>
 
           <section className="flex min-h-0 min-w-0 flex-col overflow-hidden app-surface-strong">
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-border)] px-3 py-2 lg:h-24 lg:flex-nowrap lg:gap-3 lg:px-4 lg:py-3">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--app-border)] app-surface-strong px-3 py-2.5 lg:h-24 lg:flex-nowrap lg:gap-3 lg:px-5 lg:py-3">
               {selectedConversation ? (
-                <div className="flex min-w-0 flex-1 items-center gap-3">
-                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border app-surface text-sm font-semibold app-text">
+                <div className="flex min-w-0 flex-1 basis-full items-center gap-3 sm:basis-auto">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--app-border)] app-surface text-sm font-semibold app-text">
                     {getTextInitial(getConversationTitle(selectedConversation))}
                   </span>
                   <div className="min-w-0">
@@ -3543,13 +3558,13 @@ export default function ProjectsTeamPage() {
                 <span aria-hidden="true" />
               )}
 
-              <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1 sm:gap-2 lg:flex-nowrap">
+              <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1 sm:gap-1.5 lg:flex-nowrap">
                 <button
                   type="button"
                   onClick={openCallLinkComposer}
                   title={t.scheduleCall}
                   aria-label={t.scheduleCall}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)]"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 rounded-lg border border-[var(--app-border)] app-surface px-2.5 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--app-text)]"
                 >
                   <CalendarClock className="h-4 w-4" />
                   <span className="hidden 2xl:inline">{t.scheduleCall}</span>
@@ -3559,10 +3574,12 @@ export default function ProjectsTeamPage() {
                     <button
                       type="button"
                       onClick={restoreCall}
-                      className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)]"
+                      title={t.returnToCall}
+                      aria-label={t.returnToCall}
+                      className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 rounded-lg border border-[var(--app-border)] app-surface px-2.5 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--app-text)]"
                     >
                       <Video className="h-4 w-4" />
-                      <span className="hidden xl:inline">{t.returnToCall}</span>
+                      <span className="hidden 2xl:inline">{t.returnToCall}</span>
                     </button>
                   ) : (
                     <>
@@ -3573,10 +3590,10 @@ export default function ProjectsTeamPage() {
                         }
                         title={t.startAudioCall}
                         aria-label={t.startAudioCall}
-                        className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)]"
+                        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 rounded-lg border border-[var(--app-border)] app-surface px-2.5 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--app-text)]"
                       >
                         <Phone className="h-4 w-4" />
-                        <span className="hidden xl:inline">{t.audioCall}</span>
+                        <span className="hidden 2xl:inline">{t.audioCall}</span>
                       </button>
                       <button
                         type="button"
@@ -3585,10 +3602,10 @@ export default function ProjectsTeamPage() {
                         }
                         title={t.startVideoCall}
                         aria-label={t.startVideoCall}
-                        className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)]"
+                        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 rounded-lg border border-[var(--app-border)] app-surface px-2.5 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--app-text)]"
                       >
                         <Video className="h-4 w-4" />
-                        <span className="hidden xl:inline">{t.videoCall}</span>
+                        <span className="hidden 2xl:inline">{t.videoCall}</span>
                       </button>
                     </>
                   )
@@ -3609,7 +3626,7 @@ export default function ProjectsTeamPage() {
                       : t.enableNotifications
                   }
                   aria-pressed={pushNotificationsEnabled}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border app-surface px-3 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] disabled:cursor-wait disabled:opacity-70"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 rounded-lg border border-[var(--app-border)] app-surface px-2.5 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--app-text)] disabled:cursor-wait disabled:opacity-70"
                 >
                   {pushNotificationsEnabled ? (
                     <BellRing className="h-4 w-4" />
@@ -3632,10 +3649,10 @@ export default function ProjectsTeamPage() {
                   onClick={() => router.push("/settings/team")}
                   title={t.settings}
                   aria-label={t.settings}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-3 py-2 text-sm font-semibold text-[var(--app-button-text)] transition hover:scale-[1.01] hover:shadow-lg"
+                  className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-2 rounded-lg border border-[var(--app-border)] app-surface px-2.5 py-2 text-sm font-semibold app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--app-text)]"
                 >
                   <Settings className="h-4 w-4" />
-                  <span className="hidden sm:inline">{t.settings}</span>
+                  <span className="hidden 2xl:inline">{t.settings}</span>
                 </button>
               </div>
             </div>
@@ -3645,11 +3662,11 @@ export default function ProjectsTeamPage() {
                 key={selectedConversationId || "no-conversation"}
                 ref={chatViewportRef}
                 onScroll={handleChatScroll}
-                className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain"
+                className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain bg-[var(--app-bg)]"
                 aria-label={t.messages}
                 tabIndex={0}
               >
-                <div ref={chatContentRef} className="flex min-h-full min-w-0 flex-col space-y-3 p-3 sm:p-4">
+                <div ref={chatContentRef} className="mx-auto flex min-h-full w-full min-w-0 max-w-5xl flex-col space-y-4 p-3 sm:px-6 sm:py-5">
                 {selectedConversation && visibleMessages.length ? (
                   visibleMessages.map((message) => {
                     const isMine = message.sender_user_id === currentUserId;
@@ -3669,21 +3686,26 @@ export default function ProjectsTeamPage() {
                       <div
                         id={`team-message-${message.id}`}
                         key={message.id}
-                        className={`flex min-w-0 shrink-0 ${isMine ? "justify-end" : "justify-start"}`}
+                        className={`flex min-w-0 shrink-0 items-start gap-2 ${isMine ? "justify-end" : "justify-start"}`}
                       >
+                        {!isMine ? (
+                          <span aria-hidden="true" className="mt-0.5 hidden h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--app-border)] app-surface-strong text-xs font-semibold app-text-soft sm:flex">
+                            {getTextInitial(getMemberLabel(message.sender_user_id))}
+                          </span>
+                        ) : null}
                         <div
-                          className={`min-w-0 max-w-[85%] rounded-2xl border px-3.5 py-2.5 text-sm [overflow-wrap:anywhere] transition ${
+                          className={`min-w-0 max-w-[90%] rounded-2xl border px-3.5 py-2.5 text-sm [overflow-wrap:anywhere] shadow-sm transition sm:max-w-[78%] ${
                             isHighlighted
                               ? "ring-2 ring-[var(--app-button-bg)] ring-offset-2 ring-offset-[var(--app-bg)]"
                               : ""
                           } ${
                             isMine
-                              ? "bg-[var(--app-button-bg)] text-[var(--app-button-text)]"
-                              : "app-surface app-text"
+                              ? "rounded-tr-md border-transparent bg-[var(--app-button-bg)] text-[var(--app-button-text)]"
+                              : "rounded-tl-md border-[var(--app-border)] app-surface-strong app-text"
                           }`}
                         >
                           <div
-                            className={`mb-1 text-[11px] font-semibold ${
+                            className={`mb-1 text-xs font-semibold ${
                               isMine ? "opacity-70" : "app-text-soft"
                             }`}
                           >
@@ -3792,7 +3814,7 @@ export default function ProjectsTeamPage() {
                             <button
                               type="button"
                               onClick={() => openForwardMessage(message)}
-                              className={`mt-3 inline-flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                              className={`mt-2 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-current ${
                                 isMine
                                   ? "border-current/20 text-[var(--app-button-text)]"
                                   : "app-surface app-text"
@@ -3958,7 +3980,7 @@ export default function ProjectsTeamPage() {
               {selectedConversation ? (
                 <form
                   onSubmit={handleSendMessage}
-                  className="shrink-0 space-y-2 border-t border-[var(--app-border)] app-surface-strong p-2 sm:p-3"
+                  className="shrink-0 space-y-2 border-t border-[var(--app-border)] app-surface-strong p-2.5 sm:px-5 sm:py-3"
                 >
                   {attachmentFiles.length ? (
                     <div className="flex items-center gap-2 rounded-xl border app-surface px-3 py-2 text-xs app-text">
@@ -3994,14 +4016,14 @@ export default function ProjectsTeamPage() {
                     </div>
                   ) : null}
 
-                  <div className="flex gap-2">
+                  <div className="mx-auto flex max-w-5xl items-center gap-2 rounded-xl border border-[var(--app-border)] app-surface p-1.5 focus-within:border-[var(--app-text-soft)] focus-within:ring-1 focus-within:ring-[var(--app-text-soft)]">
                     <button
                       type="button"
                       onClick={() => attachmentInputRef.current?.click()}
                       disabled={
                         !selectedConversation || busy === "send-attachment"
                       }
-                      className="inline-flex items-center justify-center rounded-xl border app-surface px-3 py-2.5 app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] disabled:cursor-not-allowed disabled:opacity-50"
+                      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-lg app-text transition hover:bg-[var(--app-button-bg)] hover:text-[var(--app-button-text)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-[var(--app-text)] disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label={t.attachFile}
                       title={t.attachFile}
                     >
@@ -4020,19 +4042,21 @@ export default function ProjectsTeamPage() {
                       disabled={
                         !selectedConversation || busy === "send-attachment"
                       }
-                      className="min-w-0 flex-1 rounded-xl border px-4 py-2.5 text-sm"
+                      aria-label={t.messagePlaceholder}
+                      className="min-h-[44px] min-w-0 flex-1 rounded-lg border-0 bg-transparent px-2 py-2.5 text-sm app-text outline-none"
                     />
                     <button
                       type="submit"
+                      aria-label={busy === "send-attachment" ? t.uploadingAttachment : t.send}
                       disabled={
                         !selectedConversation ||
                         (!messageDraft.trim() && !attachmentFiles.length) ||
                         busy === "send-attachment"
                       }
-                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-[var(--app-button-bg)] px-4 py-2.5 text-sm font-semibold text-[var(--app-button-text)] transition hover:scale-[1.01] disabled:cursor-not-allowed disabled:opacity-50"
+                      className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-2 rounded-lg bg-[var(--app-button-bg)] px-3 py-2.5 text-sm font-semibold text-[var(--app-button-text)] transition hover:opacity-90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--app-text)] disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <Send className="h-4 w-4" />
-                      <span className="hidden sm:inline">
+                      <span className="hidden md:inline">
                         {busy === "send-attachment"
                           ? t.uploadingAttachment
                           : t.send}

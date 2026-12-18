@@ -1344,6 +1344,80 @@ export default function BillingPage() {
                     </div>
                   ) : null}
 
+                </>
+              ) : null}
+
+              {/* Keep both plan panels mounted so switching tabs cannot reset seat inputs.
+                  Checkout warnings stay above the plans. Seat and subscription controls below
+                  remain shared and mounted, including collection-return polling. */}
+              {PLAN_GROUPS.map((group) => (
+                <div
+                  key={`${user?.id || "preview"}:${group.key}`}
+                  id={`billing-plan-panel-${group.key}`}
+                  role="tabpanel"
+                  aria-labelledby={`billing-plan-tab-${group.key}`}
+                  tabIndex={0}
+                  hidden={activePlanGroup !== group.key}
+                >
+                  {group.key === "teams" && accountBillingVisible && showsOrganizationUpgrade && !existingOrganizationId ? (
+                    <section className="mt-2 grid items-center gap-2 rounded-2xl border app-surface-strong p-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+                      <div>
+                      <label
+                        htmlFor="organization-name"
+                        className="text-sm font-semibold app-text"
+                      >
+                        {t.organizationName}
+                      </label>
+                      <p id="organization-name-help" className="mt-0.5 text-sm leading-5 app-text-muted">
+                        {t.organizationNameHelp}
+                      </p>
+                      </div>
+                      <input
+                        id="organization-name"
+                        type="text"
+                        value={organizationName}
+                        onChange={(event) =>
+                          setOrganizationName(event.target.value)
+                        }
+                        maxLength={100}
+                        autoComplete="organization"
+                        placeholder={t.organizationNamePlaceholder}
+                        aria-describedby="organization-name-help"
+                        className="w-full min-h-[44px] rounded-xl border px-3 py-2 text-sm app-text outline-none transition focus:border-[var(--app-text-soft)]"
+                      />
+                    </section>
+                  ) : null}
+
+                  <section className="mt-2 grid gap-3 md:grid-cols-2">
+                    {group.plans.map((key) => displayedPlans.find((plan) => plan.key === key)).filter(Boolean).map((plan) => (
+                      <PlanCard
+                        key={`${user?.id || "preview"}:${preview ? "preview" : "live"}:${plan.key}`}
+                        plan={{ ...plan, is_current: !preview && plan.key === effectivePlan }}
+                        preview={preview}
+                        actionsUnavailable={!accountBillingVisible || Boolean(billingLoadError)}
+                        t={t}
+                        providerCopy={providerCopy}
+                        busyPlan={busyPlan || (checkoutStatus === "checking" ? "payment-check" : "")}
+                        onUpgrade={handleUpgrade}
+                        onDowngrade={(targetPlan) =>
+                          handleSubscriptionAction("downgrade", targetPlan)
+                        }
+                        managementCopy={managementCopy}
+                        periodLocked={Boolean(billingState?.management?.period_locked)}
+                        checkoutInProgress={checkoutInProgress}
+                        retryLabel={checkoutStatus === "retry_ready" ? returnMessage.startNew : undefined}
+                        language={language}
+                        initialSeatCount={billingState?.entitlement?.account_count || 1}
+                      />
+                    ))}
+                  </section>
+                </div>
+              ))}
+
+              {accountBillingVisible ? (
+                <>
+                  <BillingSeats key={user?.id} billingState={billingState} language={language} onPaid={refreshPaidBilling} />
+
                   {billingState?.management?.can_cancel ||
                   billingState?.management?.can_resume ? (
                     <section className="mt-2 rounded-2xl border app-surface-strong p-3 shadow-sm">
@@ -1417,75 +1491,8 @@ export default function BillingPage() {
                       <BillingSeats key={`${user.id}:personal`} billingState={{ collection: personal.collection }} language={language} onPaid={refreshPaidBilling} scope="personal" />
                     </section>
                   ) : null}
-                  <BillingSeats key={user?.id} billingState={billingState} language={language} onPaid={refreshPaidBilling} />
                 </>
               ) : null}
-
-              {/* Keep both plan panels mounted so switching tabs cannot reset seat inputs.
-                  Payment controls above remain shared, including collection-return polling. */}
-              {PLAN_GROUPS.map((group) => (
-                <div
-                  key={`${user?.id || "preview"}:${group.key}`}
-                  id={`billing-plan-panel-${group.key}`}
-                  role="tabpanel"
-                  aria-labelledby={`billing-plan-tab-${group.key}`}
-                  tabIndex={0}
-                  hidden={activePlanGroup !== group.key}
-                >
-                  {group.key === "teams" && accountBillingVisible && showsOrganizationUpgrade && !existingOrganizationId ? (
-                    <section className="mt-2 grid items-center gap-2 rounded-2xl border app-surface-strong p-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
-                      <div>
-                      <label
-                        htmlFor="organization-name"
-                        className="text-sm font-semibold app-text"
-                      >
-                        {t.organizationName}
-                      </label>
-                      <p id="organization-name-help" className="mt-0.5 text-sm leading-5 app-text-muted">
-                        {t.organizationNameHelp}
-                      </p>
-                      </div>
-                      <input
-                        id="organization-name"
-                        type="text"
-                        value={organizationName}
-                        onChange={(event) =>
-                          setOrganizationName(event.target.value)
-                        }
-                        maxLength={100}
-                        autoComplete="organization"
-                        placeholder={t.organizationNamePlaceholder}
-                        aria-describedby="organization-name-help"
-                        className="w-full min-h-[44px] rounded-xl border px-3 py-2 text-sm app-text outline-none transition focus:border-[var(--app-text-soft)]"
-                      />
-                    </section>
-                  ) : null}
-
-                  <section className="mt-2 grid gap-3 md:grid-cols-2">
-                    {displayedPlans.filter((plan) => group.plans.includes(plan.key)).map((plan) => (
-                      <PlanCard
-                        key={`${user?.id || "preview"}:${preview ? "preview" : "live"}:${plan.key}`}
-                        plan={{ ...plan, is_current: !preview && plan.key === effectivePlan }}
-                        preview={preview}
-                        actionsUnavailable={!accountBillingVisible || Boolean(billingLoadError)}
-                        t={t}
-                        providerCopy={providerCopy}
-                        busyPlan={busyPlan || (checkoutStatus === "checking" ? "payment-check" : "")}
-                        onUpgrade={handleUpgrade}
-                        onDowngrade={(targetPlan) =>
-                          handleSubscriptionAction("downgrade", targetPlan)
-                        }
-                        managementCopy={managementCopy}
-                        periodLocked={Boolean(billingState?.management?.period_locked)}
-                        checkoutInProgress={checkoutInProgress}
-                        retryLabel={checkoutStatus === "retry_ready" ? returnMessage.startNew : undefined}
-                        language={language}
-                        initialSeatCount={billingState?.entitlement?.account_count || 1}
-                      />
-                    ))}
-                  </section>
-                </div>
-              ))}
 
             </>
           )}
