@@ -16,7 +16,7 @@ export function splitUploadForm(formData) {
   return { files, metadata, totalBytes };
 }
 
-export async function prepareAnalyzerUpload(feature, formData, { headers = {}, signal, requestStage, onProgress } = {}) {
+export async function prepareAnalyzerUpload(feature, formData, { headers = {}, signal, requestStage, onProgress, queue = false } = {}) {
   // Route by size, independent of the build-time public environment flag.
   // Railway's server-side staging endpoint is the authoritative rollout switch.
   // Never fall back to sending an oversized multipart form through Vercel.
@@ -31,7 +31,7 @@ export async function prepareAnalyzerUpload(feature, formData, { headers = {}, s
   // A large edit JSON or unusually large form envelope must also bypass Vercel.
   const overhead = 1024 + 512 * (files.length + metadataEntries.length)
     + files.reduce((n, {field,file}) => n + 4 * (field.length + file.name.length + file.type.length), 0);
-  const stageMetadata = metadataBytes + overhead + (totalBytes < DIRECT_UPLOAD_THRESHOLD ? totalBytes : 0) > 4_400_000
+  const stageMetadata = queue || metadataBytes + overhead + (totalBytes < DIRECT_UPLOAD_THRESHOLD ? totalBytes : 0) > 4_400_000
     || metadataEntries.some(([,value]) => new TextEncoder().encode(value).length > 900_000);
   if (totalBytes < DIRECT_UPLOAD_THRESHOLD && !stageMetadata) return { body: formData, headers };
   if (stageMetadata) {
@@ -40,6 +40,21 @@ export async function prepareAnalyzerUpload(feature, formData, { headers = {}, s
   }
   const manifest = files.map(({ field, file }) => ({ field, filename: file.name,
     size: file.size, content_type: file.type.split(";", 1)[0].trim() || "application/octet-stream" }));
+  // Bind each ordered file (including form metadata) without reading the whole document into RAM.
+  const hashes = [];
+  if (queue) {
+    const step = 8 * 1024 * 1024;
+    for (const {file} of files) {
+      const chunks = [];
+      for (let offset = 0; offset < file.size; offset += step) {
+        signal?.throwIfAborted();
+        const digest = await crypto.subtle.digest("SHA-256", await file.slice(offset, offset+step).arrayBuffer());
+        chunks.push(Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,"0")).join(""));
+      }
+      hashes.push(chunks);
+    }
+    if (JSON.stringify(hashes).length > 100000) throw new Error("The job manifest exceeds its safe size limit.");
+  }
   const ticket = await requestStage(feature, manifest);
   if (!ticket || typeof ticket.upload_id !== "string" || !Array.isArray(ticket.uploads) || ticket.uploads.length !== files.length) {
     throw new Error("Invalid large-upload authorization response.");
@@ -79,6 +94,12 @@ export async function prepareAnalyzerUpload(feature, formData, { headers = {}, s
     if (failed) throw failed.reason;
   } finally {
     signal?.removeEventListener("abort", abort);
+  }
+  if (queue) {
+    const body = new FormData();
+    body.set("_redocx_chunks", JSON.stringify(hashes));
+    return {body, headers: {...headers, [STAGED_UPLOAD_HEADER]: ticket.upload_id,
+      "X-ReDOCX-Job-Key": crypto.randomUUID()}};
   }
   return { body: stageMetadata ? new FormData() : metadata, headers: { ...headers, [STAGED_UPLOAD_HEADER]: ticket.upload_id } };
 }

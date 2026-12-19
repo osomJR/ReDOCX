@@ -216,6 +216,8 @@ def _error(status_code: int, code: str, message: str) -> TeamAttachmentSecurityE
 
 
 def _team_attachment_scan_policy() -> str:
+    if os.getenv("REDOCX_SCANNER_BACKEND") == "remote":
+        return TEAM_ATTACHMENT_SCAN_POLICY_STRICT
     raw = os.getenv(
         TEAM_ATTACHMENT_SCAN_POLICY_ENV,
         TEAM_ATTACHMENT_SCAN_POLICY_STRICT,
@@ -585,6 +587,19 @@ def _scan_for_malware(path: Path) -> tuple[str, str, str, str | None]:
     malware result always rejects the attachment.
     """
 
+    if os.getenv("REDOCX_SCANNER_BACKEND") == "remote":
+        from backend.scanner_client import scan_receipt, ScannerError
+        try:
+            receipt = scan_receipt(path)
+        except ScannerError as exc:
+            if exc.reason == "uninspectable":
+                raise _error(422,"attachment_uninspectable","Attachment cannot be scanned.") from None
+            raise _error(503,"malware_scan_unavailable","Attachment scanning is busy. Try again later.") from None
+        if receipt["verdict"] == "detected":
+            raise _error(422,"malware_detected","Attachment rejected by the malware scanner.")
+        if receipt["verdict"] != "clean":
+            raise _error(422,"attachment_uninspectable","Attachment cannot be scanned.")
+        return "clean","remote-clamav",str(receipt["signature_version"]),None
     policy = _team_attachment_scan_policy()
     best_effort = policy == TEAM_ATTACHMENT_SCAN_POLICY_BEST_EFFORT
 

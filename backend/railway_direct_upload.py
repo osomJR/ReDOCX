@@ -241,7 +241,7 @@ def delete_object(ticket,i):
     client.delete_object(Bucket=bucket,Key=object_key(ticket,i))
 
 
-def hydrate(ticket, manifest):
+def hydrate(ticket, manifest, *, retain=False):
     """Bounded disk-backed streams; use actual bytes, never a caller-supplied URL."""
     client,bucket = storage()
     files=[]
@@ -282,6 +282,8 @@ def hydrate(ticket, manifest):
                 raise
             finally:
                 body.close()
+            if retain:
+                continue
             # The expiry sweep repeats this delete after signed URLs expire, in case of replay.
             try:
                 delete_object(ticket,i)
@@ -423,9 +425,9 @@ def stop_cleanup(worker):
         thread.join(timeout=2)
 
 
-def stage_download(handle, size, headers, content_type, owner, *, descriptor=False):
+def stage_download(handle, size, headers, content_type, owner, *, descriptor=False, job_seconds=None):
     """Called only AFTER the original owner/token/integrity checks. No permanent storage."""
-    if size < THRESHOLD:
+    if job_seconds is None and size < THRESHOLD:
         return None
     # Single PutObject, no abandoned multipart sessions. The cap is configurable downward.
     if size > min(5_000_000_000, number('RAILWAY_DOWNLOAD_MAX_BYTES', 5_000_000_000)):
@@ -464,6 +466,12 @@ def stage_download(handle, size, headers, content_type, owner, *, descriptor=Fal
         handle.seek(0)
         client.put_object(Bucket=bucket,Key=key,Body=handle,ContentLength=size,
             ContentType=mime,ContentDisposition=disposition,CacheControl='private, no-store, max-age=0')
+        if job_seconds is not None:
+            if not 1 <= job_seconds <= 3600:
+                raise ValueError("invalid retention")
+            with get_db() as conn:
+                conn.execute("UPDATE redocx_staged_downloads SET cleanup_at=clock_timestamp()+%s*interval '1 second' WHERE id=%s",(job_seconds+60,ticket))
+            return ticket
         url = client.generate_presigned_url('get_object',Params={'Bucket':bucket,'Key':key},ExpiresIn=ttl)
         with get_db() as conn:
             with conn.cursor() as cur:

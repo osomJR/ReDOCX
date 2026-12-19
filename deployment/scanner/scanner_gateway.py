@@ -22,6 +22,7 @@ CHUNK = 256 * 1024
 MAX_BYTES = 500 * 1024 * 1024
 MAX_AGE = 48 * 3600
 SLOT = threading.BoundedSemaphore(2)
+PROBE = threading.BoundedSemaphore(1)
 SOCKET = os.getenv('REDOCX_CLAMD_SOCKET', '/run/redocx-clamav/clamd.sock')
 DB = Path(os.getenv('CLAMAV_DB_DIR', '/var/lib/clamav'))
 STOP = threading.Event()
@@ -131,7 +132,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(404, {'status':'not_found'})
         if self.path == '/health/live':
             return self.respond(200, {'status':'ok'})
-        if not SLOT.acquire(blocking=False):
+        if not PROBE.acquire(blocking=False):
             return self.respond(503, {'status':'busy'})
         try:
             version = ready_version()
@@ -142,7 +143,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, TimeoutError):
             return self.respond(503, {'status':'unavailable'})
         finally:
-            SLOT.release()
+            PROBE.release()
         return self.respond(200, {'status':'ok'})
     def do_POST(self):
         if self.path != '/v1/scan': return self.respond(404, {'status':'not_found'})
@@ -152,7 +153,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(400, {'status':'invalid'})
         size = int(values[0])
         if not 0 < size <= MAX_BYTES: return self.respond(413, {'status':'uninspectable'})
-        if not SLOT.acquire(blocking=False): return self.respond(503, {'status':'busy'})
+        if not SLOT.acquire(timeout=2): return self.respond(503, {'status':'busy'})
         try:
             version = ready_version()
             deadline = time.monotonic() + (75 if size <= 5*1024**2 else 105 if size <= 25*1024**2 else 195 if size <= 100*1024**2 else 315)

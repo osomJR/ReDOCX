@@ -1,3 +1,4 @@
+import { jobFetch, queueEnabled } from "@/lib/job_client";
 import { PROFILE_TYPE, readEditProfile } from "@/lib/edit_pdf_transport";
 import { prepareAnalyzerUpload } from "@/lib/direct_upload_client";
 import {
@@ -244,7 +245,7 @@ function refreshAccountAfterBatchPlanDenial(url, status, data) {
 // Authorize staged uploads via the same Auth0 session bridge as processing.
 async function prepareHybridUpload(feature, formData, headers, signal, onProgress) {
   try {
-    return await prepareAnalyzerUpload(feature, formData, { headers, signal, onProgress,
+    return await prepareAnalyzerUpload(feature, formData, { headers, signal, onProgress, queue:queueEnabled(feature),
     requestStage: async (featurePath, manifest) => {
       const body = new FormData();
       body.set("feature", featurePath);
@@ -279,7 +280,7 @@ export async function fetchAnalyzerWithHybridUpload(url, options = {}) {
   const feature = url.slice("/api/analyzer/".length);
   const headers = Object.fromEntries(new Headers(options.headers || {}).entries());
   const upload = await prepareHybridUpload(feature, options.body, headers, options.signal, options.onProgress);
-  return fetch(url, { ...options, body: upload.body, headers: upload.headers });
+  return jobFetch(url, { ...options, body: upload.body, headers: upload.headers });
 }
 
 export async function postAnalyzerFeature(
@@ -297,7 +298,7 @@ export async function postAnalyzerFeature(
 
   const url = `/api/analyzer/${feature}`;
   const upload = await prepareHybridUpload(feature, formData, headers, signal, onProgress);
-  const res = await fetch(url, {
+  const res = await jobFetch(url, {
     method: "POST",
     credentials: "include",
     cache: "no-store",
@@ -426,7 +427,7 @@ export async function postAnalyzerBatchFeature(
   const token = await getAccessToken();
   const url = `/api/analyzer/batch/${normalizedFeature}`;
   const upload = await prepareHybridUpload(`batch/${normalizedFeature}`, formData, { Authorization: `Bearer ${token}` }, signal, onProgress);
-  const res = await fetch(url, {
+  const res = await jobFetch(url, {
     method: "POST",
     credentials: "include",
     cache: "no-store",

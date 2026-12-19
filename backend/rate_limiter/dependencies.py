@@ -35,8 +35,6 @@ from backend.rate_limiter.shared import (
     PDF_TOOL_FEATURES,
     PaidLease,
     get_shared_rate_limiter,
-    external_workload_units,
-    PAID_AI_CREDIT_COST,
 )
 
 
@@ -111,6 +109,7 @@ def charge_request_external_workload(http_request: Request, feature: FeatureType
 
 def charge_validated_processing(request, *, http_request: Request | None = None,
                                 entitlement: UserEntitlement | None = None) -> None:
+    from backend.rate_limiter.shared import PAID_AI_CREDIT_COST, external_workload_units
     if request.action not in PAID_AI_CREDIT_COST:
         return
     units = external_workload_units(request.action, request.input, request.payload)
@@ -259,6 +258,8 @@ def rate_limit_for_feature(
             if paid_lease is not None:
                 get_shared_rate_limiter().release_paid_lease(paid_lease)
 
+    dependency.redocx_feature = feature
+    dependency.redocx_batch = paid_batch
     return dependency
 
 

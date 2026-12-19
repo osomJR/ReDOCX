@@ -58,7 +58,13 @@ def scan(path):
     except OSError as exc:
         raise ScannerError('unavailable') from exc
 
-def _scan(path):
+def scan_receipt(path):
+    try:
+        return _scan(path, receipt=True)
+    except OSError as exc:
+        raise ScannerError('unavailable') from exc
+
+def _scan(path, *, receipt=False):
     path=Path(path)
     with path.open('rb') as handle:
         before=os.fstat(handle.fileno()); size=before.st_size
@@ -90,7 +96,7 @@ def _scan(path):
             status,payload=parse_response(conn)
             if status==503: raise ScannerError('busy' if payload.get('status')=='busy' else 'unavailable')
             if status==413 and payload.get('status')=='uninspectable': raise ScannerError('uninspectable')
-            if status!=200 or payload.get('sha256')!=digest.hexdigest() or payload.get('bytes')!=size or type(payload.get('signature_version')) is not int or payload['signature_version']<=0:
+            if status!=200 or payload.get('sha256')!=digest.hexdigest() or type(payload.get('bytes')) is not int or payload.get('bytes')!=size or type(payload.get('signature_version')) is not int or payload['signature_version']<=0:
                 raise ScannerError('invalid_response')
             verdict=payload.get('status')
             if verdict not in ('clean','detected','uninspectable'): raise ScannerError('invalid_response')
@@ -103,6 +109,8 @@ def _scan(path):
                 note_scan(verdict)
             except Exception:
                 pass
+            if receipt:
+                return {"verdict":verdict,"sha256":digest.hexdigest(),"bytes":size,"signature_version":payload["signature_version"]}
             return verdict
         except TimeoutError as exc: raise ScannerError('timeout') from exc
         except (OSError,http.client.HTTPException) as exc: raise ScannerError('unavailable') from exc

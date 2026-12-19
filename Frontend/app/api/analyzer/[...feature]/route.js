@@ -372,6 +372,21 @@ function normalizeArtifactUrls(value, { preserveVaultText = false, preserveVault
   );
 }
 
+function jobOrigin(fallback, headers) {
+  if (!process.env.REDOCX_JOB_ORIGIN) return fallback;
+  const origin = new URL(process.env.REDOCX_JOB_ORIGIN);
+  const key = process.env.REDOCX_INGRESS_TOKEN;
+  if (origin.protocol !== "https:" || origin.username || origin.password || !key || key.length < 32) {
+    throw new Error("Invalid server queue origin configuration.");
+  }
+  headers["X-ReDOCX-Ingress"] = key;
+  return origin.origin;
+}
+
+function jobAllowed(name) {
+  return (process.env.REDOCX_QUEUE_FEATURES || "").split(",").includes(name);
+}
+
 export async function POST(req, context) {
   const params = await context.params;
   const featurePath = normalizeFeaturePath(params?.feature);
@@ -434,15 +449,34 @@ export async function POST(req, context) {
     headers["X-ReDOCX-Staged-Upload"] = stagedUpload;
   }
 
+  const key = req.headers.get("x-redocx-job-key");
+  let target = backendBaseUrl + "/api/v1/analyzer/" + featurePath;
+  let payload = outboundFormData;
   let backendRes;
 
   try {
+    if (key !== null) {
+      if (!jobAllowed(featurePath) || !stagedUpload ||
+          !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(key) ||
+          req.headers.get("sec-fetch-site") === "cross-site") {
+        return jsonNoStore({detail:{error:"queue_unavailable"}}, 409);
+      }
+      payload = outboundFormData.get("_redocx_chunks");
+      if (typeof payload !== "string" || payload.length > 100000 || [...outboundFormData].length !== 1) {
+        return jsonNoStore({detail:{error:"invalid_job_manifest"}}, 400);
+      }
+      headers["Content-Type"] = "application/json";
+      headers["Idempotency-Key"] = key;
+      target = jobOrigin(backendBaseUrl,headers) + "/api/v1/jobs/submit/" + featurePath;
+    } else if (featurePath === "uploads/stage" && jobAllowed(outboundFormData.get("feature"))) {
+      target = jobOrigin(backendBaseUrl,headers) + "/api/v1/analyzer/uploads/stage";
+    }
     backendRes = await fetch(
-      `${backendBaseUrl}/api/v1/analyzer/${featurePath}`,
+      target,
       {
         method: "POST",
         headers,
-        body: outboundFormData,
+        body: payload, redirect:"error",
         ...(featurePath.startsWith("pdf/edit") ? { signal: req.signal } : {}),
         cache: "no-store",
       },
@@ -486,6 +520,26 @@ export async function POST(req, context) {
 
 async function editJob(req, context) {
   const feature = normalizeFeaturePath((await context.params)?.feature);
+  if (/^jobs\/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:\/result)?$/u.test(feature)) {
+    if (req.method !== "GET" && (req.method !== "DELETE" || feature.endsWith("/result") ||
+        req.headers.get("x-redocx-cancel") !== "1" || req.headers.get("sec-fetch-site") === "cross-site")) {
+      return jsonNoStore({detail:{error:"unsupported_job_operation"}},405);
+    }
+    try {
+      const headers = buildBackendHeaders(req, await getBackendAccessToken(req));
+      const base = jobOrigin(getBackendBaseUrl(),headers);
+      const res = await fetch(base + "/api/v1/" + feature,{
+        method:req.method,headers,redirect:"error",cache:"no-store",signal:req.signal
+      });
+      const data = await readBackendPayload(res);
+      const reply = jsonNoStore(feature.endsWith("/result") ? normalizeArtifactUrls(data) : data,res.status);
+      const after = res.headers.get("retry-after");
+      if (after) reply.headers.set("Retry-After",after);
+      return forwardBackendSetCookies(res,reply);
+    } catch {
+      return jsonNoStore({detail:{error:"job_status_unavailable"}},502);
+    }
+  }
   const key = req.headers.get("x-redocx-edit-key") || "";
   if (feature !== "pdf/edit/jobs" || !/^[a-f0-9]{32}$/u.test(key)) {
     return jsonNoStore({detail:{error:"invalid_edit_job"}}, 404);

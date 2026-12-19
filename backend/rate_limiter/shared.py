@@ -1014,6 +1014,8 @@ class ResilientSwitchingLimiterBackend:
                 )
                 self._demote_to_memory()
 
+        if os.getenv("REDOCX_REQUIRE_DISTRIBUTED_LIMITS") == "1":
+            raise HTTPException(503, detail={"error":"rate_limit_unavailable"}, headers={"Retry-After":"5"})
         outcome = self._memory.enforce_many(buckets, now_seconds=now_seconds)
         if outcome.allowed:
             for spec in buckets:
@@ -1061,6 +1063,8 @@ class ResilientSwitchingLimiterBackend:
                     exc_info=True,
                 )
                 self._demote_to_memory()
+        if os.getenv("REDOCX_REQUIRE_DISTRIBUTED_LIMITS") == "1":
+            raise HTTPException(503, detail={"error":"rate_limit_unavailable"}, headers={"Retry-After":"5"})
         outcome = self._memory.bind_once(key=key, value=value, ttl_seconds=ttl_seconds)
         if outcome.allowed:
             self._append_replay_binding(key=key, value=value, ttl_seconds=ttl_seconds)
@@ -1099,6 +1103,8 @@ class ResilientSwitchingLimiterBackend:
                     exc_info=True,
                 )
                 self._demote_to_memory()
+        if os.getenv("REDOCX_REQUIRE_DISTRIBUTED_LIMITS") == "1":
+            raise HTTPException(503, detail={"error":"rate_limit_unavailable"}, headers={"Retry-After":"5"})
         outcome = self._memory.bind_device_to_user(**kwargs)
         if outcome.allowed:
             with self._lock:
@@ -1142,6 +1148,8 @@ class ResilientSwitchingLimiterBackend:
                     exc_info=True,
                 )
                 self._demote_to_memory()
+        if os.getenv("REDOCX_REQUIRE_DISTRIBUTED_LIMITS") == "1":
+            raise HTTPException(503, detail={"error":"rate_limit_unavailable"}, headers={"Retry-After":"5"})
         return self._memory.acquire_lease(**kwargs)
 
     def release_lease(self, *, key: str, token: str) -> None:
@@ -2197,6 +2205,7 @@ def _build_redis_client():
         socket_timeout=REDIS_SOCKET_TIMEOUT_SECONDS,
         socket_connect_timeout=REDIS_CONNECT_TIMEOUT_SECONDS,
         health_check_interval=30,
+        max_connections=int(os.getenv("REDOCX_RATE_MAX_CONNECTIONS","40")),
     )
 
 

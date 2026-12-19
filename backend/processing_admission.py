@@ -9,6 +9,7 @@ import threading
 from starlette.responses import JSONResponse
 
 SLOT=threading.BoundedSemaphore(1)
+VAULT_SLOT=threading.BoundedSemaphore(max(1,min(8,int(os.getenv("REDOCX_VAULT_READ_SLOTS","1")))))
 
 def payload(code, message, retryable=True):
     return {'success':False,'error':{'code':code,'message':message,'retryable':retryable},
@@ -25,10 +26,11 @@ class ProcessingAdmissionMiddleware:
         gated=analyzer and ((method=='POST' and path.rstrip('/')!='/api/v1/analyzer/uploads/stage') or
                             (method in ('GET','HEAD') and path.startswith('/api/v1/analyzer/vault/items/') and path.endswith('/download')))
         if not gated: return await self.app(scope,receive,send)
-        if not SLOT.acquire(blocking=False):
+        slot = VAULT_SLOT if method in ("GET","HEAD") and os.getenv("REDOCX_SEPARATE_VAULT_READS")=="1" else SLOT
+        if not slot.acquire(blocking=False):
             return await JSONResponse(payload('PROCESSING_CAPACITY_REACHED','Processing is busy. Please retry shortly.'),status_code=503,headers={'Retry-After':'10','Cache-Control':'no-store'})(scope,receive,send)
         try:
             # Admission is held through response generation/stream completion.
             from backend.sync_processing_ledger import observe
             return await observe(self.app,scope,receive,send)
-        finally: SLOT.release()
+        finally: slot.release()

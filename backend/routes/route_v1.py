@@ -370,6 +370,10 @@ def _anonymous_artifact_owner_id(
     request: Request,
     response: Response | None = None,
 ) -> str:
+    # Set only on the isolated worker's in-process ASGI scope, never from a header.
+    worker_owner = request.scope.get("redocx_verified_guest")
+    if isinstance(worker_owner, str) and re.fullmatch(r"anonymous:[0-9a-f]{64}",worker_owner):
+        return worker_owner
     token = _valid_anonymous_artifact_token(
         request.cookies.get(ANONYMOUS_ARTIFACT_COOKIE_NAME)
     )

@@ -801,7 +801,7 @@ def download_conversation_attachment(
 
             attachment = row_to_secured_attachment_record(row)
             scan_status = str(attachment.get("malware_scan_status") or "")
-            best_effort = (
+            best_effort = os.getenv("REDOCX_SCANNER_BACKEND") != "remote" and (
                 os.getenv("TEAM_ATTACHMENT_SCAN_POLICY", "strict").strip().lower()
                 in {"best_effort", "best-effort", "besteffort"}
             )

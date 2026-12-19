@@ -328,6 +328,11 @@ def create_app() -> FastAPI:
         return PlainTextResponse(_load_robots_txt(), media_type="text/plain")
 
     v1_router = APIRouter(prefix=API_V1_PREFIX)
+    if service_role == "combined" and os.getenv("REDOCX_QUEUE_MODE","off") != "off":
+        from backend.job_api import router as job_router
+        from backend.job_store import check_config
+        check_config()
+        v1_router.include_router(job_router)
     if service_role != "gateway":
         v1_router.include_router(analyzer_router)
     if service_role != "worker":
