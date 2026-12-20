@@ -264,7 +264,9 @@ async def invoke(c, ctx, form, user, entitlement, route, guard):
     ) as client:
         res = await client.post(path)
     if res.status_code >= 500 or 300 <= res.status_code < 400:
-        raise RuntimeError("downstream processing error")
+        error = RuntimeError("downstream processing error")
+        error.status_code = res.status_code
+        raise error
     return res.status_code, res.json()
 
 
@@ -327,18 +329,40 @@ def publish_files(c, data, user, seconds):
     return list(mapping.values())
 
 
-def run(c, ctx, manifest):
-    from backend import railway_direct_upload as staging
-    from backend.job_api import contract
-    from backend.routes.route_v1 import WorkflowRouter
-    from backend.src.storage.artifacts import DEFAULT_RETENTION_MINUTES
+class _BeforeProcessing(Exception):
+    """Raised only inside the explicit read/validate portion of this child."""
 
-    access(c)
-    route, guard = contract(c.feature)
-    files = staging.hydrate(str(c.manifest_id), manifest, retain=True)
+
+@contextmanager
+def _checking(stage):
     try:
-        form, receipts = inspect_inputs(c, ctx, files)
-        user, e = access(c)
+        yield
+    except (Deny, scanner_client.ScannerError, HTTPException, InvalidTransition, LostLease):
+        raise
+    except RuntimeError as error:
+        # No boundary for lease acquisition, mark_verified, invocation or publishing.
+        # An ambiguous exception in those paths must still go to reconciliation.
+        raise _BeforeProcessing(stage) from error
+
+
+def run(c, ctx, manifest):
+    with _checking("route_import"):
+        from backend import railway_direct_upload as staging
+        from backend.job_api import contract
+        from backend.routes.route_v1 import WorkflowRouter
+        from backend.src.storage.artifacts import DEFAULT_RETENTION_MINUTES
+
+    with _checking("access"):
+        access(c)
+    with _checking("route_binding"):
+        route, guard = contract(c.feature)
+    with _checking("input_retrieval"):
+        files = staging.hydrate(str(c.manifest_id), manifest, retain=True)
+    try:
+        with _checking("input_inspection"):
+            form, receipts = inspect_inputs(c, ctx, files)
+        with _checking("access_recheck"):
+            user, e = access(c)
 
         def save(cur):
             cur.execute(
@@ -371,6 +395,49 @@ def run(c, ctx, manifest):
             file.file.close()
 
 
+def _child_failure(exc, job, fence, *, check=None):
+    """Only static codes and the location in this file, never exception text."""
+    try:
+        kind = type(exc).__name__
+        if kind not in {
+            "RuntimeError", "ValueError", "HTTPException", "PermissionError",
+            "FileNotFoundError", "TimeoutError", "ClientError", "KeyError",
+            "TypeError", "OSError", "OperationalError", "PoolTimeout",
+            "InvalidTag", "JSONDecodeError", "ModuleNotFoundError",
+            "EndpointConnectionError", "ReadTimeoutError", "ConnectTimeoutError",
+        }:
+            kind = "Other"
+        event = dict(event="job_child_error", job=str(job), fence=fence, type=kind)
+        if check in ("route_import", "access", "route_binding", "input_retrieval",
+                     "input_inspection", "access_recheck"):
+            event["preflight_check"] = check
+        frame = exc.__traceback__
+        while frame is not None:
+            code = frame.tb_frame.f_code
+            if code.co_filename == __file__ and code.co_name in {
+                "main", "snapshot", "run", "inspect_inputs", "access", "paid_execution",
+                "wrapped", "invoke", "publish_files", "walk", "admitted", "save",
+            }:
+                event.update(stage=code.co_name, line=frame.tb_lineno)
+            frame = frame.tb_next
+        if type(exc) is RuntimeError and exc.args and type(exc.args[0]) is str:
+            event["reason"] = {
+                "downstream processing error": "ROUTE_STATUS",
+                "artifact outside isolated workdir": "ARTIFACT_PATH",
+                "result limit exceeded": "SEALED_RESULT_TOO_LARGE",
+                "Bucket endpoint must use HTTPS": "BUCKET_HTTPS",
+                "Invalid bucket addressing style": "BUCKET_STYLE",
+                "Missing or ambiguous analyzer route": "ROUTE_LOOKUP",
+                "Feature guard configuration mismatch": "ROUTE_GUARD",
+            }.get(exc.args[0], "UNCLASSIFIED")
+        status = getattr(exc, "status_code", None)
+        if type(status) is int and 100 <= status <= 599:
+            event["http_status"] = status
+        print(json.dumps(event), flush=True)
+    except Exception:
+        pass  # A diagnostic failure must never affect the job decision.
+
+
 def main():
     if os.getenv("REDOCX_INTERNAL_JOB_CHILD") != "1":
         raise SystemExit("Use the worker supervisor")
@@ -378,6 +445,9 @@ def main():
     try:
         c, ctx, manifest = snapshot(job, worker, fence)
         payload = run(c, ctx, manifest)
+    except _BeforeProcessing as exc:
+        _child_failure(exc.__cause__, job, fence, check=exc.args[0])
+        payload = {"state": "failed", "error": "JOB_PREFLIGHT_FAILED"}
     except Deny as exc:
         payload = {"state": "rejected", "error": str(exc)}
     except scanner_client.ScannerError as exc:
@@ -400,16 +470,14 @@ def main():
             (job, fence),
         )
         if not row or row["phase"] != "scanning":
+            _child_failure(exc, job, fence)
             raise SystemExit(4)
         payload = {
             "state": "rejected" if exc.status_code < 500 else "retry",
             "error": "PRECHECK_FAILED",
         }
     except Exception as exc:
-        print(
-            json.dumps({"event": "job_child_error", "type": type(exc).__name__}),
-            flush=True,
-        )
+        _child_failure(exc, job, fence)
         raise SystemExit(4)
     Path("outcome.json").write_text(json.dumps(payload))
 

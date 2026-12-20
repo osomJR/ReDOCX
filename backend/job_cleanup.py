@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 import os, json, signal
+import hashlib
 from backend.job_ledger import transaction
 from backend.database import pool
 from backend.railway_direct_upload import storage, object_key, DOWNLOAD_PREFIX, enabled
@@ -24,19 +25,64 @@ def reserve(upload, limit):
         return cur.fetchall()
 
 
+def _cleanup_failure(exc, row, stage):
+    """Join to the SQL sample without printing raw IDs or SDK responses."""
+    try:
+        kind = type(exc).__name__
+        if kind not in {
+            "ClientError", "KeyError", "JSONDecodeError", "TypeError", "RuntimeError",
+            "ValueError", "EndpointConnectionError", "NoCredentialsError", "SSLError",
+            "PartialCredentialsError", "ParamValidationError", "ConnectTimeoutError",
+            "ReadTimeoutError", "ModuleNotFoundError", "ConnectionClosedError",
+        }:
+            kind = "Other"
+        ref = hashlib.sha256(str(row["id"]).encode()).hexdigest()[:16]
+        event = dict(event="bucket_cleanup_error", stage=stage, type=kind,
+                     ticket_ref=ref, kind="upload" if "manifest" in row else "download")
+        if type(exc) is KeyError and exc.args and exc.args[0] in {
+            "RAILWAY_UPLOAD_BUCKET_ENDPOINT", "RAILWAY_UPLOAD_BUCKET_NAME",
+            "RAILWAY_UPLOAD_BUCKET_ACCESS_KEY_ID", "RAILWAY_UPLOAD_BUCKET_SECRET_ACCESS_KEY",
+        }:
+            event["missing"] = exc.args[0]
+        if type(exc) is RuntimeError and exc.args and type(exc.args[0]) is str:
+            event["reason"] = {
+                "Bucket endpoint must use HTTPS": "BUCKET_HTTPS",
+                "Invalid bucket addressing style": "BUCKET_STYLE",
+            }.get(exc.args[0], "UNCLASSIFIED")
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict):
+            status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+            if type(status) is int and 100 <= status <= 599:
+                event["http_status"] = status
+            code = (response.get("Error") or {}).get("Code")
+            event["storage_code"] = code if code in {
+                "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch",
+                "NoSuchBucket", "NoSuchKey", "PermanentRedirect", "SlowDown",
+                "InvalidRequest", "AuthorizationHeaderMalformed", "InternalError",
+                "ServiceUnavailable", "RequestTimeout", "RequestTimeTooSkewed",
+            } else "OTHER"
+        print(json.dumps(event), flush=True)
+    except Exception:
+        pass  # Never turn a failed operation into a success.
+
+
 def clean(row):
+    stage = "client"
     try:
         client, bucket = storage()
+        stage = "keys"
         ticket = str(row["id"])
         keys = (
             [object_key(ticket, i) for i in range(len(json.loads(row["manifest"])))]
             if "manifest" in row
             else [DOWNLOAD_PREFIX + ticket]
         )
+        stage = "delete"
         for key in keys:
             client.delete_object(Bucket=bucket, Key=key)
         return row["id"]
-    except Exception:
+    except Exception as exc:
+        _cleanup_failure(exc, row, stage)
         return None
 
 

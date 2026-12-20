@@ -72,6 +72,27 @@ def commit(c, root, ledger):
     output = uuid4() if state == "succeeded" else None
 
     def publish(cur):
+        if outcome.get("error") == "JOB_PREFLIGHT_FAILED":
+            if outcome != {"state": "failed", "error": "JOB_PREFLIGHT_FAILED"}:
+                raise InvalidTransition()
+            # ledger.finish holds the live job lock. Require an untouched admitted
+            # payload for this attempt. Never infer safety from missing files alone.
+            cur.execute(
+                """SELECT 1 FROM public.redocx_job_ledger_v1 j
+                   JOIN public.redocx_queue_payload_v2 p ON p.job_id=j.id AND p.ticket=j.manifest_id
+                   JOIN public.redocx_job_attempt_v1 a ON a.job_id=j.id AND a.fence=j.fence
+                   WHERE j.id=%s AND j.fence=%s AND j.worker_id=%s
+                   AND j.state='running' AND j.phase='scanning' AND j.lease_until>clock_timestamp()
+                   AND j.evidence_id IS NULL AND j.output_id IS NULL
+                   AND a.worker_id=j.worker_id AND a.outcome IS NULL AND a.finished_at IS NULL
+                   AND p.admitted AND p.evidence IS NULL AND p.result IS NULL
+                   AND p.http_status IS NULL AND p.result_until IS NULL AND cardinality(p.files)=0
+                   AND NOT EXISTS(SELECT FROM public.redocx_execution_v2 e WHERE e.job_id=j.id)
+                   FOR UPDATE OF p,a""",
+                (c.job_id, c.fence, c.worker_id),
+            )
+            if cur.fetchone() is None:
+                raise InvalidTransition()
         ids = [UUID(s) for s in outcome.get("files", [])]
         ttl = int(outcome.get("ttl", 300))
         status = outcome.get("status")
@@ -169,6 +190,21 @@ def lane(kinds):
             STOP.wait(random.uniform(1, 3))
 
 
+def ready_for_claims():
+    # Probe from a scratch directory with the same environment as a real child.
+    try:
+        with tempfile.TemporaryDirectory(prefix="redocx-check-") as tmp:
+            root = Path(tmp).resolve()
+            probe = subprocess.run(
+                [sys.executable, "-m", "backend.job_preflight"],
+                cwd=root, env=child_env(root), stdin=subprocess.DEVNULL, timeout=90,
+            )
+            return probe.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        event("worker_preflight_failed", stage="probe_process")
+        return False
+
+
 def main():
     os.umask(0o077)
     check_config()
@@ -178,6 +214,18 @@ def main():
     kinds = features()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: STOP.set())
+    paused = os.getenv("REDOCX_WORKER_PAUSED", "0")
+    if paused not in ("0", "1"):
+        raise ValueError("REDOCX_WORKER_PAUSED must be 0 or 1")
+    while not STOP.is_set() and not ready_for_claims():
+        event("worker_waiting_for_preflight", slots=0)
+        STOP.wait(30)
+    if paused == "1" or STOP.is_set():
+        if not STOP.is_set():
+            event("worker_paused", slots=0)
+            STOP.wait()
+        pool.close()
+        return
     event("worker_ready", slots=n, features=kinds)
     try:
         with ThreadPoolExecutor(max_workers=n) as ex:
