@@ -60,12 +60,8 @@ def commit(c, root, ledger):
     outcome = json.loads((root / "outcome.json").read_text())
     state = outcome["state"]
     if state == "retry":
-        if ledger.status(c.owner_id, c.job_id)["cancel_requested"]:
-            ledger.finish(c, state="cancelled", stopped=True)
-            return "cancelled"
         if c.attempts < 3:
-            ledger.retry_scan(c, stopped=True)
-            return "scan_retry"
+            return ledger.retry_scan(c, stopped=True)
         state = "failed"
     if state not in ("succeeded", "failed", "rejected", "cancelled"):
         raise InvalidTransition()
@@ -110,7 +106,7 @@ def commit(c, root, ledger):
         if cur.rowcount != 1:
             raise InvalidTransition()
 
-    ledger.finish(
+    return ledger.finish(
         c,
         state=state,
         stopped=True,
@@ -118,7 +114,6 @@ def commit(c, root, ledger):
         output_id=output,
         publish=publish,
     )
-    return state
 
 
 def dispatch(c, ledger):

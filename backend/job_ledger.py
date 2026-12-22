@@ -101,6 +101,20 @@ def complete_attempt(cur, c, outcome):
         raise InvalidTransition()
 
 
+def _finish_locked(cur, c, state, *, output_id=None, error_code=None):
+    """Close the attempt and release its slot under the existing live claim lock."""
+    complete_attempt(cur, c, state)
+    cur.execute(
+        """UPDATE public.redocx_job_ledger_v1 SET state=%s,output_id=%s,public_error_code=%s,
+        phase=NULL,worker_id=NULL,lease_until=NULL,updated_at=clock_timestamp()
+        WHERE id=%s AND lease_until>clock_timestamp()""",
+        (state, output_id, error_code, c.job_id),
+    )
+    if not cur.rowcount:
+        raise LostLease()
+    return state
+
+
 class JobLedger:
     def __init__(self, signals=None):
         self.signals = signals
@@ -283,12 +297,11 @@ class JobLedger:
             raise InvalidTransition()
         with transaction() as cur:
             row = owned(cur, c)
-            if (
-                row["phase"] != "scanning"
-                or row["attempts"] >= 3
-                or row["cancel_requested"]
-            ):
+            if row["phase"] != "scanning" or row["attempts"] >= 3:
                 raise InvalidTransition()
+            # A cancel and a retry must be decided under the same row lock.
+            if row["cancel_requested"]:
+                return _finish_locked(cur, c, "cancelled")
             complete_attempt(cur, c, "retry")
             cur.execute(
                 """UPDATE public.redocx_job_ledger_v1 SET phase=NULL,worker_id=NULL,lease_until=NULL,
@@ -298,6 +311,7 @@ class JobLedger:
             )
             if not cur.rowcount:
                 raise LostLease()
+            return "scan_retry"
 
     def finish(
         self, c, *, state, stopped, output_id=None, error_code=None, publish=None
@@ -317,15 +331,7 @@ class JobLedger:
                 raise InvalidTransition()
             if publish:
                 publish(cur)
-            complete_attempt(cur, c, state)
-            cur.execute(
-                """UPDATE public.redocx_job_ledger_v1 SET state=%s,output_id=%s,public_error_code=%s,
-                phase=NULL,worker_id=NULL,lease_until=NULL,updated_at=clock_timestamp()
-                WHERE id=%s AND lease_until>clock_timestamp()""",
-                (state, output_id, error_code, c.job_id),
-            )
-            if not cur.rowcount:
-                raise LostLease()
+            return _finish_locked(cur, c, state, output_id=output_id, error_code=error_code)
 
     def sweep(self):
         with transaction() as cur:
