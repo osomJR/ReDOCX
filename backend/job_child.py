@@ -345,6 +345,18 @@ def _checking(stage):
         raise _BeforeProcessing(stage) from error
 
 
+def _check_summary_config(feature):
+    """Staging policy for the OpenAI-compatible summary workflow only."""
+    if feature not in ("summarize", "batch/summarize"):
+        return
+    if os.getenv("RAILWAY_ENVIRONMENT_NAME", "").strip().lower() != "staging":
+        return
+    # Presence check only. Never log the value or make an external probe.
+    value = os.getenv("OPENAI_API_KEY", "").strip()
+    if not value or value.startswith("${{"):
+        raise RuntimeError("Summary provider key unconfigured")
+
+
 def run(c, ctx, manifest):
     with _checking("route_import"):
         from backend import railway_direct_upload as staging
@@ -356,6 +368,8 @@ def run(c, ctx, manifest):
         access(c)
     with _checking("route_binding"):
         route, guard = contract(c.feature)
+    with _checking("provider_configuration"):
+        _check_summary_config(c.feature)
     with _checking("input_retrieval"):
         files = staging.hydrate(str(c.manifest_id), manifest, retain=True)
     try:
@@ -409,7 +423,7 @@ def _child_failure(exc, job, fence, *, check=None):
             kind = "Other"
         event = dict(event="job_child_error", job=str(job), fence=fence, type=kind)
         if check in ("route_import", "access", "route_binding", "input_retrieval",
-                     "input_inspection", "access_recheck"):
+                     "input_inspection", "access_recheck", "provider_configuration"):
             event["preflight_check"] = check
         frame = exc.__traceback__
         while frame is not None:
@@ -422,6 +436,7 @@ def _child_failure(exc, job, fence, *, check=None):
             frame = frame.tb_next
         if type(exc) is RuntimeError and exc.args and type(exc.args[0]) is str:
             event["reason"] = {
+                "Summary provider key unconfigured": "SUMMARY_KEY_UNCONFIGURED",
                 "downstream processing error": "ROUTE_STATUS",
                 "artifact outside isolated workdir": "ARTIFACT_PATH",
                 "result limit exceeded": "SEALED_RESULT_TOO_LARGE",
