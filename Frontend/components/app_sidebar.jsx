@@ -29,15 +29,11 @@ import {
   Sparkles,
   UsersRound,
   X,
-  Phone,
-  MessageSquare,
 } from "lucide-react";
 import { homePageTranslations } from "@/lib/translations";
 import { buildAuthSignInUrl, buildAuthSignUpUrl } from "@/lib/auth_urls";
 
 const actionIcons = {
-  makeCall: Phone,
-  sendSms: MessageSquare,
   summarize: Sparkles,
   grammar: PenTool,
   translate: Languages,
@@ -55,8 +51,6 @@ const actionIcons = {
 };
 
 const sidebarActionKeys = [
-  "makeCall",
-  "sendSms",
   "summarize",
   "grammar",
   "translate",

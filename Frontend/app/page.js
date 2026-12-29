@@ -23,6 +23,7 @@ import {
   PenTool,
   Mic,
   Volume2,
+  Megaphone,
   Bot,
   HelpCircle,
   Shield,
@@ -36,8 +37,6 @@ import {
   UsersRound,
   Menu,
   X,
-  Phone,
-  MessageSquare,
   QrCode,
   ArrowLeftRight,
   Map as MapIcon,
@@ -60,8 +59,6 @@ import { homePageTranslations,
 import { searchFeatures } from "@/lib/feature_search";
 import { buildAuthSignInUrl, buildAuthSignUpUrl } from "@/lib/auth_urls";
 const actionIcons = {
-  makeCall: Phone,
-  sendSms: MessageSquare,
   qrCodes: QrCode,
   xchange: ArrowLeftRight,
   maps: MapIcon,
@@ -80,6 +77,7 @@ const actionIcons = {
   explain: BookOpen,
   transcribe: Mic,
   textToSpeech: Volume2,
+  advertise: Megaphone,
   voiceAgent: Bot,
   questions: HelpCircle,
   sensitiveDataProtection: Shield,
@@ -95,8 +93,6 @@ const actionIcons = {
 };
 
 const sidebarActionKeys = [
-  "makeCall",
-  "sendSms",
   "summarize",
   "grammar",
   "translate",
@@ -211,6 +207,7 @@ const dashboardActionKeys = [
   "sensitiveDataProtection",
   "transcribe",
   "textToSpeech",
+  "advertise",
   "voiceAgent",
   "qrCodes",
   "xchange",
