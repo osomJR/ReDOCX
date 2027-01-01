@@ -149,6 +149,9 @@ function jsonNoStore(payload, status = 200) {
         controller.enqueue(bytes.subarray(offset,end)); offset=end;
       }});
       response = new NextResponse(stream,{status,headers:{"Content-Type":"application/json; charset=utf-8"}});
+    } else {
+      // Small status envelopes already have a UTF-8 representation.
+      response = new NextResponse(bytes, { status, headers: { "Content-Type": "application/json" } });
     }
   }
   response ||= NextResponse.json(payload, { status });
@@ -383,8 +386,11 @@ function jobOrigin(fallback, headers) {
   return origin.origin;
 }
 
+const queuedFeatures = new Set((process.env.REDOCX_QUEUE_FEATURES || "").split(",").filter(Boolean));
+// Only explicitly designated features require a job key. Legacy routes stay available.
+const queueOnly = new Set((process.env.REDOCX_QUEUE_ONLY_FEATURES || "").split(",").map(s => s.trim()).filter(Boolean));
 function jobAllowed(name) {
-  return (process.env.REDOCX_QUEUE_FEATURES || "").split(",").includes(name);
+  return queuedFeatures.has(name);
 }
 
 export async function POST(req, context) {
@@ -406,6 +412,28 @@ export async function POST(req, context) {
   const backendBaseUrl = getBackendBaseUrl();
   if (!backendBaseUrl) {
     return backendUrlNotConfiguredResponse();
+  }
+
+  const stagedUpload = req.headers.get("x-redocx-staged-upload");
+  if (stagedUpload !== null) {
+    if (featurePath === "uploads/stage" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(stagedUpload)) {
+      return jsonNoStore({ detail: { error: "invalid_staged_upload", message: "Invalid upload reference." } }, 400);
+    }
+  }
+
+  const key = req.headers.get("x-redocx-job-key");
+  if (key !== null) {
+    if (!jobAllowed(featurePath) || !stagedUpload ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(key) ||
+        req.headers.get("sec-fetch-site") === "cross-site") {
+      return jsonNoStore({detail:{error:"queue_unavailable"}}, 409);
+    }
+  }
+
+  // An older browser build must not send queue-only work down the synchronous path.
+  if (featurePath !== "uploads/stage" && queueOnly.has(featurePath) &&
+      key === null) {
+    return jsonNoStore({detail:{error:"queue_unavailable"}}, 409);
   }
 
   let outboundFormData;
@@ -434,33 +462,26 @@ export async function POST(req, context) {
     return jsonNoStore({ detail: formValidationError }, 400);
   }
 
+  if (featurePath === "uploads/stage") {
+    const requested = outboundFormData.get("feature");
+    if (queueOnly.has(requested) && !jobAllowed(requested)) {
+      return jsonNoStore({detail:{error:"queue_unavailable"}}, 409);
+    }
+  }
   const accessToken = await getBackendAccessToken(req);
   const headers = buildBackendHeaders(req, accessToken);
+  if (stagedUpload !== null) headers["X-ReDOCX-Staged-Upload"] = stagedUpload;
   if (featurePath === "pdf/edit" && req.headers.has("x-redocx-edit-key")) {
     const key = req.headers.get("x-redocx-edit-key");
     if (!/^[a-f0-9]{32}$/u.test(key)) return jsonNoStore({detail:{error:"invalid_edit_key"}}, 400);
     headers["X-ReDOCX-Edit-Key"] = key;
   }
-  const stagedUpload = req.headers.get("x-redocx-staged-upload");
-  if (stagedUpload !== null) {
-    if (featurePath === "uploads/stage" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(stagedUpload)) {
-      return jsonNoStore({ detail: { error: "invalid_staged_upload", message: "Invalid upload reference." } }, 400);
-    }
-    headers["X-ReDOCX-Staged-Upload"] = stagedUpload;
-  }
-
-  const key = req.headers.get("x-redocx-job-key");
   let target = backendBaseUrl + "/api/v1/analyzer/" + featurePath;
   let payload = outboundFormData;
   let backendRes;
 
   try {
     if (key !== null) {
-      if (!jobAllowed(featurePath) || !stagedUpload ||
-          !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(key) ||
-          req.headers.get("sec-fetch-site") === "cross-site") {
-        return jsonNoStore({detail:{error:"queue_unavailable"}}, 409);
-      }
       payload = outboundFormData.get("_redocx_chunks");
       if (typeof payload !== "string" || payload.length > 100000 || [...outboundFormData].length !== 1) {
         return jsonNoStore({detail:{error:"invalid_job_manifest"}}, 400);

@@ -10,12 +10,15 @@ import os
 import re
 import threading
 from collections.abc import Mapping
+from contextlib import nullcontext
 import time
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryFile
 from uuid import UUID, uuid4
 
+from psycopg import Pipeline
+from psycopg.pq import TransactionStatus
 from fastapi import HTTPException, Request, Response
 from fastapi.routing import APIRoute
 from starlette.responses import FileResponse, JSONResponse, RedirectResponse
@@ -176,6 +179,22 @@ def issue_ticket(feature, raw, request, response, user):
         return issue_validated_ticket(conn, feature, owner, manifest, authenticated=user is not None)
 
 
+def _reserve_ticket(conn, lock_id, statement, params):
+    """Use separate READ COMMITTED snapshots for the lock and quota check.
+
+    Pipeline the round trip, never combine the advisory lock with the aggregate
+    in one SQL statement. A waiter must see the preceding holder's commit.
+    The caller retains ownership of the transaction, including team admission.
+    """
+    if conn.autocommit and conn.info.transaction_status == TransactionStatus.IDLE:
+        raise RuntimeError("Ticket admission requires a transaction")
+    with conn.cursor() as cur:
+        with (conn.pipeline() if Pipeline.is_supported() else nullcontext()):
+            conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)", (lock_id,))
+            cur.execute(statement, params)
+        return cur.fetchone() is not None
+
+
 def issue_validated_ticket(conn, feature, owner, manifest, *, authenticated):
     """Internal transport helper: callers MUST authorize and validate manifest first.
 
@@ -201,24 +220,36 @@ def issue_validated_ticket(conn, feature, owner, manifest, *, authenticated):
     except Exception:
         log.warning('Staged upload signing failed')
         raise error(503,'staged_upload_unavailable','Could not authorize the upload. Try again.') from None
-    # Serialize admission across all replicas, including team and analyzer uploads.
-    with conn.cursor() as cur:
-        cur.execute('SELECT pg_advisory_xact_lock(723019462)')
-        cur.execute("""SELECT COALESCE(SUM(total_bytes),0) AS global_bytes,
-            COALESCE(SUM(total_bytes) FILTER (WHERE owner_id=%s),0) AS own_bytes,
-            COALESCE(SUM(total_bytes) FILTER (WHERE owner_id LIKE 'anonymous:%%'),0) AS guest_bytes,
-            COUNT(*) FILTER (WHERE owner_id=%s) AS own_count, COUNT(*) AS global_count
-            FROM redocx_staged_uploads WHERE created_at > now()-interval '1 hour'""",(owner,owner))
-        global_bytes,own_bytes,guest_bytes,own_count,global_count = row_values(cur.fetchone())
-        own_limit = number('RAILWAY_UPLOAD_OWNER_HOURLY_BYTES',20*1024*MB) if authenticated else number('RAILWAY_UPLOAD_GUEST_HOURLY_BYTES',500*MB)
-        if (global_bytes+total>number('RAILWAY_UPLOAD_GLOBAL_HOURLY_BYTES',100*1024*MB)
-            or own_bytes+total>own_limit or own_count>=number('RAILWAY_UPLOAD_OWNER_HOURLY_TICKETS',60)
-            or global_count>=number('RAILWAY_UPLOAD_GLOBAL_HOURLY_TICKETS',2000)
-            or (not authenticated and guest_bytes+total>number('RAILWAY_UPLOAD_GUEST_GLOBAL_HOURLY_BYTES',10*1024*MB))):
-            raise error(429,'staged_upload_rate_limited','Large-upload capacity reached. Try again later.')
-        cur.execute("""INSERT INTO redocx_staged_uploads(id,owner_id,feature,manifest,total_bytes,expires_at,cleanup_at)
-            VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second',now()+(%s+1800)*interval '1 second')""",
-            (ticket,owner,feature,json.dumps(manifest),total,ttl,ttl))
+    limits = {
+        "id": ticket, "owner": owner, "feature": feature,
+        "manifest": json.dumps(manifest), "size": total, "ttl": ttl,
+        "global_bytes": number("RAILWAY_UPLOAD_GLOBAL_HOURLY_BYTES", 100*1024*MB),
+        "global_count": number("RAILWAY_UPLOAD_GLOBAL_HOURLY_TICKETS", 2000),
+        "own_bytes": (number("RAILWAY_UPLOAD_OWNER_HOURLY_BYTES", 20*1024*MB)
+                      if authenticated else number("RAILWAY_UPLOAD_GUEST_HOURLY_BYTES", 500*MB)),
+        "own_count": number("RAILWAY_UPLOAD_OWNER_HOURLY_TICKETS", 60),
+        "authenticated": bool(authenticated),
+        "guest_bytes": (0 if authenticated else number("RAILWAY_UPLOAD_GUEST_GLOBAL_HOURLY_BYTES", 10*1024*MB)),
+    }
+    admitted = _reserve_ticket(conn, 723019462, """
+        INSERT INTO redocx_staged_uploads
+            (id, owner_id, feature, manifest, total_bytes, expires_at, cleanup_at)
+        SELECT %(id)s::uuid, %(owner)s, %(feature)s, %(manifest)s, %(size)s::bigint,
+               now()+%(ttl)s*interval '1 second', now()+(%(ttl)s+1800)*interval '1 second'
+        FROM redocx_staged_uploads
+        WHERE created_at > now()-interval '1 hour'
+        HAVING COUNT(*) < %(global_count)s
+           AND COALESCE(SUM(total_bytes),0) + %(size)s <= %(global_bytes)s
+           AND COUNT(*) FILTER (WHERE owner_id=%(owner)s) < %(own_count)s
+           AND COALESCE(SUM(total_bytes) FILTER (WHERE owner_id=%(owner)s),0)
+               + %(size)s <= %(own_bytes)s
+           AND (%(authenticated)s OR
+                COALESCE(SUM(total_bytes) FILTER (WHERE owner_id LIKE 'anonymous:%%'),0)
+                + %(size)s <= %(guest_bytes)s)
+        RETURNING id
+    """, limits)
+    if not admitted:
+        raise error(429,'staged_upload_rate_limited','Large-upload capacity reached. Try again later.')
     return {'upload_id':ticket,'uploads':posts,'expires_in':ttl}
 
 
@@ -376,19 +407,20 @@ def sweep():
         with conn.cursor() as cur:
             cur.execute('SELECT id,manifest FROM redocx_staged_uploads WHERE NOT cleaned AND cleanup_at<=now() ORDER BY cleanup_at LIMIT 100')
             rows=cur.fetchall()
+    removed = []
     for row in rows:
         ticket,raw = row_values(row)
         try:
             for i in range(len(json.loads(raw))):
                 delete_object(str(ticket),i)
-            with get_db() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("UPDATE redocx_staged_uploads SET cleaned=true, manifest='[]' WHERE id=%s",(str(ticket),))
-                conn.commit()
+            removed.append(str(ticket))
         except Exception:
             log.warning('Staged upload cleanup failed; will retry')
     with get_db() as conn:
         with conn.cursor() as cur:
+            if removed:
+                cur.execute("""UPDATE redocx_staged_uploads SET cleaned=true, manifest='[]'
+                    WHERE NOT cleaned AND id=ANY(%s::uuid[])""", (removed,))
             cur.execute("DELETE FROM redocx_staged_uploads WHERE cleaned AND created_at<now()-interval '2 hours'")
         conn.commit()
 
@@ -442,15 +474,26 @@ def stage_download(handle, size, headers, content_type, owner, *, descriptor=Fal
         client,bucket = storage()
         # Record before writing, so process crashes cannot orphan an untracked object.
         with get_db() as conn:
-            with conn.cursor() as cur:
-                cur.execute('SELECT pg_advisory_xact_lock(723019463)')
-                cur.execute("""SELECT COALESCE(SUM(size_bytes),0) AS global_bytes, COUNT(*) AS global_count,
-                    COALESCE(SUM(size_bytes) FILTER (WHERE owner_digest=%s),0) AS own_bytes, COUNT(*) FILTER (WHERE owner_digest=%s) AS own_count
-                    FROM redocx_staged_downloads WHERE created_at>now()-interval '1 hour'""",(owner_digest,owner_digest))
-                used,count,own_bytes,own_count=row_values(cur.fetchone())
-                if used+size>number('RAILWAY_DOWNLOAD_GLOBAL_HOURLY_BYTES',100*1024*MB) or count>=number('RAILWAY_DOWNLOAD_GLOBAL_HOURLY_TICKETS',2000) or own_bytes+size>number('RAILWAY_DOWNLOAD_OWNER_HOURLY_BYTES',20*1024*MB) or own_count>=number('RAILWAY_DOWNLOAD_OWNER_HOURLY_TICKETS',120):
-                    raise error(429,'staged_download_rate_limited','Temporary download capacity reached. Try again later.')
-                cur.execute("INSERT INTO redocx_staged_downloads(id,size_bytes,owner_digest,cleanup_at) VALUES (%s,%s,%s,now()+interval '2 hours')",(ticket,size,owner_digest))
+            admitted = _reserve_ticket(conn, 723019463, """
+                INSERT INTO redocx_staged_downloads(id, size_bytes, owner_digest, cleanup_at)
+                SELECT %(id)s::uuid, %(size)s::bigint, %(owner)s, now()+interval '2 hours'
+                FROM redocx_staged_downloads
+                WHERE created_at > now()-interval '1 hour'
+                HAVING COUNT(*) < %(global_count)s
+                   AND COALESCE(SUM(size_bytes),0) + %(size)s <= %(global_bytes)s
+                   AND COUNT(*) FILTER (WHERE owner_digest=%(owner)s) < %(own_count)s
+                   AND COALESCE(SUM(size_bytes) FILTER (WHERE owner_digest=%(owner)s),0)
+                       + %(size)s <= %(own_bytes)s
+                RETURNING id
+            """, {
+                "id": ticket, "size": size, "owner": owner_digest,
+                "global_bytes": number("RAILWAY_DOWNLOAD_GLOBAL_HOURLY_BYTES", 100*1024*MB),
+                "global_count": number("RAILWAY_DOWNLOAD_GLOBAL_HOURLY_TICKETS", 2000),
+                "own_bytes": number("RAILWAY_DOWNLOAD_OWNER_HOURLY_BYTES", 20*1024*MB),
+                "own_count": number("RAILWAY_DOWNLOAD_OWNER_HOURLY_TICKETS", 120),
+            })
+            if not admitted:
+                raise error(429,'staged_download_rate_limited','Temporary download capacity reached. Try again later.')
             conn.commit()
         # Never render arbitrary Vault/HTML/SVG content inline on the storage origin.
         safe_inline = {'application/pdf','image/jpeg','image/png','audio/mpeg','audio/mp4','audio/ogg','audio/webm','audio/wav','audio/aac','audio/flac','audio/opus','audio/x-wav','audio/x-flac','audio/x-m4a','video/mp4','video/webm'}
@@ -503,19 +546,20 @@ def sweep_downloads():
         with conn.cursor() as cur:
             cur.execute('SELECT id FROM redocx_staged_downloads WHERE NOT cleaned AND cleanup_at<=now() ORDER BY cleanup_at LIMIT 100')
             rows=cur.fetchall()
+    removed = []
     if rows:
         client,bucket=storage()
         for row in rows:
             (ticket,) = row_values(row)
             try:
                 client.delete_object(Bucket=bucket,Key=DOWNLOAD_PREFIX+str(ticket))
-                with get_db() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute('UPDATE redocx_staged_downloads SET cleaned=true WHERE id=%s',(str(ticket),))
-                    conn.commit()
+                removed.append(str(ticket))
             except Exception:
                 log.warning('Temporary download cleanup failed; will retry')
     with get_db() as conn:
         with conn.cursor() as cur:
+            if removed:
+                cur.execute("""UPDATE redocx_staged_downloads SET cleaned=true
+                    WHERE NOT cleaned AND id=ANY(%s::uuid[])""", (removed,))
             cur.execute("DELETE FROM redocx_staged_downloads WHERE cleaned AND created_at<now()-interval '2 hours'")
         conn.commit()

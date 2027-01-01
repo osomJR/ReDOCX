@@ -17,13 +17,14 @@ from backend.job_store import check_config, features, claim, runtime, unseal
 from backend.database import pool
 
 STOP = threading.Event()
+_IMPORT_CACHE = None
 
 
 def event(name, **fields):
     print(json.dumps({"event": name, **fields}, default=str), flush=True)
 
 
-def child_env(directory):
+def child_env(directory, *, preflight=False):
     env = os.environ.copy()
     env.update(
         REDOCX_INTERNAL_JOB_CHILD="1",
@@ -45,6 +46,14 @@ def child_env(directory):
         ("VAULT_SOURCE_ARTIFACT_DIR", "artifacts"),
     ):
         env[key] = str(directory / sub)
+    cache = _IMPORT_CACHE
+    if cache:
+        env["PYTHONPYCACHEPREFIX"] = cache
+        if preflight:
+            env.pop("PYTHONDONTWRITEBYTECODE", None)
+        else:
+            # Child interpreters may read preflight imports, never write job modules.
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -160,21 +169,70 @@ def dispatch(c, ledger):
     )
 
 
-def lane(kinds):
+class ClaimGate:
+    """Share one idle poll per replica. Each lane still owns its claim and lease."""
+
+    def __init__(self, lanes):
+        self.changed = threading.Condition()
+        self.limit = max(1, min(lanes, int(os.getenv("DB_POOL_MAX_SIZE", "5")) - 1))
+        self.window = 1
+        self.inflight = 0
+        self.next_probe = 0.0
+        self.delay = 0.25
+
+    def take(self, worker, kinds):
+        with self.changed:
+            while not STOP.is_set():
+                wait = self.next_probe - time.monotonic()
+                if wait <= 0 and self.inflight < self.window:
+                    self.inflight += 1
+                    break
+                # A bounded wait also observes shutdown during a slow DB call.
+                self.changed.wait(min(wait, 0.5) if wait > 0 else 0.5)
+            else:
+                return None
+
+        result = None
+        try:
+            # No in-process lock across SQL or dispatch. Postgres decides capacity.
+            result = claim(worker, kinds)
+            return result
+        finally:
+            with self.changed:
+                self.inflight -= 1
+                if result is not None:
+                    self.window = min(self.limit, self.window + 1)
+                    self.next_probe = 0.0
+                    self.delay = 0.25
+                    self.changed.notify(2)
+                else:
+                    # Stop replacing concurrent probes as soon as one sees no
+                    # work. Advance the shared delay once the last miss returns.
+                    self.window = 1
+                    if self.inflight == 0:
+                        self.next_probe = time.monotonic() + random.uniform(self.delay, 1.5 * self.delay)
+                        self.delay = min(self.delay * 1.6, 4)
+
+    def slot_released(self):
+        # A local completion can free a previously binding database limit.
+        with self.changed:
+            self.next_probe = 0.0
+            self.delay = 0.25
+            self.changed.notify()
+
+
+def lane(kinds, gate):
     worker = uuid4()
     ledger = JobLedger()
-    idle = 0.25
     while not STOP.is_set():
         c = None
         try:
-            c = claim(worker, kinds)
+            c = gate.take(worker, kinds)
             if c is None:
-                STOP.wait(random.uniform(idle, 1.5 * idle))
-                idle = min(idle * 1.6, 4)
                 continue
-            idle = 0.25
             event("job_claimed", job=c.job_id, fence=c.fence, feature=c.feature)
             dispatch(c, ledger)
+            gate.slot_released()
         except Exception as exc:
             # Never guess whether a provider or a database commit succeeded. Retain the slot.
             event(
@@ -192,7 +250,7 @@ def ready_for_claims():
             root = Path(tmp).resolve()
             probe = subprocess.run(
                 [sys.executable, "-m", "backend.job_preflight"],
-                cwd=root, env=child_env(root), stdin=subprocess.DEVNULL, timeout=90,
+                cwd=root, env=child_env(root, preflight=True), stdin=subprocess.DEVNULL, timeout=90,
             )
             return probe.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -202,6 +260,21 @@ def ready_for_claims():
 
 def main():
     os.umask(0o077)
+    # Ephemeral, supervisor-private bytecode for the installed application.
+    # Respect any existing Python cache configuration and skip paused workers.
+    global _IMPORT_CACHE
+    if (sys.dont_write_bytecode and not sys.pycache_prefix
+            and os.getenv("REDOCX_WORKER_PAUSED", "0") == "0"):
+        with tempfile.TemporaryDirectory(prefix="redocx-imports-") as cache:
+            _IMPORT_CACHE = cache
+            try:
+                return run_worker()
+            finally:
+                _IMPORT_CACHE = None
+    return run_worker()
+
+
+def run_worker():
     check_config()
     n = int(os.getenv("REDOCX_WORKER_PROCESSES", "1"))
     if not 1 <= n <= 32:
@@ -224,7 +297,8 @@ def main():
     event("worker_ready", slots=n, features=kinds)
     try:
         with ThreadPoolExecutor(max_workers=n) as ex:
-            jobs = [ex.submit(lane, kinds) for _ in range(n)]
+            gate = ClaimGate(n)
+            jobs = [ex.submit(lane, kinds, gate) for _ in range(n)]
             while not STOP.wait(2):
                 if any(j.done() for j in jobs):
                     STOP.set()

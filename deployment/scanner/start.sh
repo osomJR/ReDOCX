@@ -2,6 +2,12 @@
 set -euo pipefail
 umask 077
 : "${REDOCX_SCANNER_TOKEN:?scanner secret required}"
+# The HTTP scan limit and the private ClamAV daemon share one bounded setting.
+export REDOCX_SCANNER_SLOTS="${REDOCX_SCANNER_SLOTS-2}"
+if [[ ! "$REDOCX_SCANNER_SLOTS" =~ ^[1-8]$ ]]; then
+  echo "REDOCX_SCANNER_SLOTS must be an integer from 1 to 8" >&2
+  exit 2
+fi
 export CLAMAV_DB_DIR=/var/lib/clamav
 export REDOCX_CLAMD_SOCKET=/run/redocx-clamav/clamd.sock
 mkdir -p "$CLAMAV_DB_DIR" /run/redocx-clamav
@@ -29,8 +35,9 @@ User clamav
 Foreground yes
 LogTime yes
 LogClean no
-MaxThreads 2
-MaxQueue 8
+CONF
+printf 'MaxThreads %s\nMaxQueue %s\n' "$REDOCX_SCANNER_SLOTS" "$((4 * REDOCX_SCANNER_SLOTS))" >>/run/redocx-clamav/clamd.conf
+cat >>/run/redocx-clamav/clamd.conf <<'CONF'
 ConcurrentDatabaseReload no
 MaxScanSize 1G
 MaxFileSize 500M

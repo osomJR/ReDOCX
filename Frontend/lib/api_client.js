@@ -10,6 +10,7 @@ import { resolveErrorTranslationKey } from "@/lib/translations";
 let cachedAccessToken = "";
 let cachedAccessTokenExpiresAt = 0;
 let pendingAccessTokenRequest = null;
+let pendingForcedTokenRequest = null;
 let accessTokenGeneration = 0;
 
 export const ACCOUNT_INVALIDATED_EVENT = "redocx:account:invalidated";
@@ -185,11 +186,15 @@ export function clearAccessTokenCache() {
   cachedAccessToken = "";
   cachedAccessTokenExpiresAt = 0;
   pendingAccessTokenRequest = null;
+  pendingForcedTokenRequest = null;
 }
 
 export async function getAccessToken({ forceRefresh = false } = {}) {
   const now = Date.now();
 
+  // Account and organization sockets may request reauthentication together.
+  // Never reuse a pre-refresh token while an explicit refresh is pending.
+  if (pendingForcedTokenRequest) return pendingForcedTokenRequest;
   if (!forceRefresh && cachedAccessToken && now < cachedAccessTokenExpiresAt) {
     return cachedAccessToken;
   }
@@ -217,6 +222,9 @@ export async function getAccessToken({ forceRefresh = false } = {}) {
       }
 
       if (generation !== accessTokenGeneration) throw new DOMException("Account session changed.", "AbortError");
+      // An ordinary request may complete after a newer forced refresh. It can
+      // serve its original caller but must never overwrite the new cache.
+      if (pendingAccessTokenRequest !== request) return token;
       cachedAccessToken = token;
       // Keep this intentionally short because this client route does not expose
       // token expiry. It avoids duplicate token calls during page load while
@@ -227,9 +235,11 @@ export async function getAccessToken({ forceRefresh = false } = {}) {
     })
     .finally(() => {
       if (pendingAccessTokenRequest === request) pendingAccessTokenRequest = null;
+      if (pendingForcedTokenRequest === request) pendingForcedTokenRequest = null;
     });
 
   pendingAccessTokenRequest = request;
+  if (forceRefresh) pendingForcedTokenRequest = request;
   return request;
 }
 

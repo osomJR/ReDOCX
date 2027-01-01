@@ -7,6 +7,18 @@ function path(id) {
   if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/u.test(id)) throw new Error("Invalid job reference");
   return "/api/analyzer/jobs/" + id;
 }
+function retryAfterMs(response) {
+  const value = response?.headers.get("retry-after")?.trim();
+  if (!value) return 0;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const when = Date.parse(value);
+  return Number.isFinite(when) ? Math.max(0, when - Date.now()) : 0;
+}
+function delayFor(ms, response) {
+  // Only add jitter. Never shorten a server-requested wait.
+  const minimum = Math.max(ms, retryAfterMs(response));
+  return Math.min(2_147_483_647, Math.ceil(minimum * (1 + Math.random() * 0.12)));
+}
 function pause(ms, signal) {
   return new Promise((resolve,reject) => {
     const cleanup = () => signal?.removeEventListener("abort",stop);
@@ -29,22 +41,24 @@ export function cancelAnalyzerJob(id,headers={}) {
   return fetch(path(id),{method:"DELETE",cache:"no-store",credentials:"include",
     headers:{...auth(headers),"X-ReDOCX-Cancel":"1"}});
 }
-export async function resumeAnalyzerJob(id,{signal,headers}={}) {
+export async function resumeAnalyzerJob(id,{signal,headers}={}, accepted = null) {
   const url = path(id);
   const options = {credentials:"include",cache:"no-store",signal,headers:auth(headers)};
-  let delay = 1200;
+  let delay = delayFor(1200, accepted);
   let missed = 0;
+  let previous = "";
+  let unchanged = 0;
   while (true) {
-    await pause(delay*(0.85+Math.random()*0.3),signal);
+    await pause(delay, signal);
     let status;
     try { status = await fetch(url,options); }
     catch (e) {
       if (signal?.aborted || ++missed > 6) throw e;
-      delay = Math.min(delay*2,20000);
+      delay = delayFor(Math.min(20000, 2500 * 2 ** missed));
       continue;
     }
     if ([429,502,503,504].includes(status.status) && ++missed <= 6) {
-      delay = Math.max(5000, Number(status.headers.get("retry-after"))*1000 || 0);
+      delay = delayFor(Math.min(30000, 2500 * 2 ** missed), status);
       continue;
     }
     if (!status.ok) return status;
@@ -52,7 +66,14 @@ export async function resumeAnalyzerJob(id,{signal,headers}={}) {
     const data = await status.json();
     notify(id,data.state);
     if (["queued","running"].includes(data.state)) {
-      delay = Math.max(3000, Number(status.headers.get("retry-after"))*1000 || 5000);
+      // Poll quickly after a transition. Slow down only for unchanged work.
+      const stage = data.state + "/" + (data.phase || "");
+      unchanged = stage === previous ? unchanged + 1 : 0;
+      previous = stage;
+      const ceiling = data.state === "queued" ? 15000 : 10000;
+      const normal = Math.min(ceiling, 5000 + 2500 * Math.floor(unchanged / 2));
+      const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+      delay = delayFor(hidden ? 15000 : normal, status);
       continue;
     }
     if (data.state === "reconcile_required") {
@@ -74,7 +95,7 @@ export async function jobFetch(url,options) {
       response = null;
     }
     if (response && ![502,503,504].includes(response.status)) break;
-    if (i<2) await pause(Math.max(2000*(i+1),Number(response?.headers.get("retry-after"))*1000||0),options.signal);
+    if (i<2) await pause(delayFor(2000*(i+1),response),options.signal);
   }
   if (response.status !== 202) return response;
   const {job_id:id} = await response.json();
@@ -82,7 +103,7 @@ export async function jobFetch(url,options) {
   notify(id,"submitted");
   const handle = "redocx:job:" + id;
   try { sessionStorage.setItem(handle,JSON.stringify({url,time:Date.now()})); } catch {}
-  const result = await resumeAnalyzerJob(id,options);
+  const result = await resumeAnalyzerJob(id,options,response);
   if (result.ok) { try { sessionStorage.removeItem(handle); } catch {} }
   return result;
 }

@@ -21,7 +21,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 CHUNK = 256 * 1024
 MAX_BYTES = 500 * 1024 * 1024
 MAX_AGE = 48 * 3600
-SLOT = threading.BoundedSemaphore(2)
+_slots = os.getenv("REDOCX_SCANNER_SLOTS", "2")
+if not re.fullmatch("[1-8]", _slots):
+    raise ValueError("REDOCX_SCANNER_SLOTS must be an integer from 1 to 8")
+SCAN_SLOTS = int(_slots)
+SLOT = threading.BoundedSemaphore(SCAN_SLOTS)
 PROBE = threading.BoundedSemaphore(1)
 SOCKET = os.getenv('REDOCX_CLAMD_SOCKET', '/run/redocx-clamav/clamd.sock')
 DB = Path(os.getenv('CLAMAV_DB_DIR', '/var/lib/clamav'))
@@ -177,8 +181,8 @@ class Server(ThreadingHTTPServer):
     address_family = socket.AF_INET6
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 16
-    _connections = threading.BoundedSemaphore(8)
+    request_queue_size = max(16, 4 * SCAN_SLOTS)
+    _connections = threading.BoundedSemaphore(4 * SCAN_SLOTS)
     def server_bind(self):
         self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
         super().server_bind()

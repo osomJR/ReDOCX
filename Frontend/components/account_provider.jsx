@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import {
   ACCOUNT_INVALIDATED_EVENT,
@@ -37,7 +38,8 @@ const ACCOUNT_SYNC_KEY = "redocx:account-sync:v1";
 const ACCOUNT_REFRESH_EVENT = "redocx:account:refresh";
 const ACCOUNT_UPDATED_EVENT = "redocx:account:updated";
 const ACCOUNT_RETRY_DELAYS_MS = [0, 750, 2_000, 5_000];
-const ACCOUNT_BACKGROUND_REFRESH_MS = 60_000;
+const ACCOUNT_BACKGROUND_REFRESH_MS = 120_000;
+const ACCOUNT_EVENT_WINDOW_MS = 1_000;
 const AUTH0_LOGOUT_PATH = "/auth/logout";
 const SESSION_INVALIDATED_REASON_KEY = "redocx:session-invalidated:v1";
 const TERMINAL_AUTH_ERROR_CODES = new Set([
@@ -215,7 +217,7 @@ export function AccountProvider({ children }) {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [lastSyncedAt, setLastSyncedAt] = useState(null);
-  const [expiredCutoff, setExpiredCutoff] = useState(null);
+  const expiredCutoff = useRef(null);
 
   const accountRef = useRef(null);
   const requestSeqRef = useRef(0);
@@ -301,6 +303,7 @@ export function AccountProvider({ children }) {
       forceRefresh = false,
       allowCurrentAccountFallback = true,
       broadcast = true,
+      passive = false,
     } = {}) => {
       if (accountRefreshSuppressedRef.current) {
         if (background) {
@@ -351,11 +354,14 @@ export function AccountProvider({ children }) {
           writeAccountCache(nextAccount);
         }
 
+        const changed = JSON.stringify(accountRef.current) !== JSON.stringify(nextAccount);
         accountRef.current = nextAccount;
         setAccount(nextAccount);
         setAuthChecked(true);
         setLastSyncedAt(Date.now());
-        broadcastAccountState(nextAccount, { crossTab: broadcast });
+        // Avoid waking all tabs on an unchanged periodic snapshot. Explicit
+        // loads, changes of user/entitlement and logout still propagate.
+        broadcastAccountState(nextAccount, { crossTab: broadcast && (!passive || changed) });
         return nextAccount;
       } catch (caught) {
         if (requestSeqRef.current !== requestSeq || isAbortError(caught)) {
@@ -389,6 +395,7 @@ export function AccountProvider({ children }) {
         setAccount(safeFallback);
         return safeFallback;
       } finally {
+        if (abortRef.current === controller) abortRef.current = null;
         if (requestSeqRef.current === requestSeq) {
           setLoading(false);
           setRefreshing(false);
@@ -400,28 +407,29 @@ export function AccountProvider({ children }) {
 
   useEffect(() => {
     let active = true;
-    setHydrated(true);
-
-    // Hydrate from the non-authoritative session cache immediately after mount
-    // so returning authenticated users do not see a temporary signed-out/loading
-    // state while the authoritative /api/account/me refresh is in flight.
-    const cached = readAccountCache();
-    if (cached) {
-      accountRef.current = cached;
-      setAccount(cached);
-      setAuthChecked(true);
-      setError(null);
-      setLoading(false);
-      setLastSyncedAt(Date.now());
-    }
-
-    void loadAccount({
-      background: Boolean(cached),
-      forceRefresh: true,
-      allowCurrentAccountFallback: Boolean(cached),
-    }).finally(() => {
+    // A discarded mount should never start an account fetch or notify other tabs.
+    queueMicrotask(() => {
       if (!active) return;
       setHydrated(true);
+
+      // Hydrate from the non-authoritative session cache immediately after mount
+      // so returning authenticated users do not see a temporary signed-out/loading
+      // state while the authoritative /api/account/me refresh is in flight.
+      const cached = readAccountCache();
+      if (cached) {
+        accountRef.current = cached;
+        setAccount(cached);
+        setAuthChecked(true);
+        setError(null);
+        setLoading(false);
+        setLastSyncedAt(Date.now());
+      }
+
+      void loadAccount({
+        background: Boolean(cached),
+        forceRefresh: true,
+        allowCurrentAccountFallback: Boolean(cached),
+      });
     });
 
     return () => {
@@ -451,10 +459,18 @@ export function AccountProvider({ children }) {
   useEffect(() => {
     if (!hydrated) return undefined;
 
-    const refreshInBackground = () => {
+    let lastPassive = -Infinity;
+    const refreshInBackground = (explicit = false) => {
       if (logoutTriggeredRef.current || accountExitInProgressRef.current) return;
+      if (!explicit) {
+        if (document.visibilityState === "hidden" || navigator.onLine === false) return;
+        const now = performance.now();
+        if (abortRef.current || now - lastPassive < ACCOUNT_EVENT_WINDOW_MS) return;
+        lastPassive = now;
+      }
       accountRefreshSuppressedRef.current = false;
       void loadAccount({
+        passive: !explicit,
         background: true,
         forceRefresh: true,
         allowCurrentAccountFallback: true,
@@ -467,7 +483,8 @@ export function AccountProvider({ children }) {
       }
     };
 
-    const handleAccountRefresh = () => refreshInBackground();
+    const handleForeground = () => refreshInBackground();
+    const handleAccountRefresh = () => refreshInBackground(true);
 
     const handleStorage = (event) => {
       if (event.key !== ACCOUNT_SYNC_KEY || !event.newValue) return;
@@ -490,39 +507,50 @@ export function AccountProvider({ children }) {
         allowCurrentAccountFallback: true, broadcast: false });
     };
 
-    window.addEventListener("focus", refreshInBackground);
-    window.addEventListener("online", refreshInBackground);
-    window.addEventListener("pageshow", refreshInBackground);
+    window.addEventListener("focus", handleForeground);
+    window.addEventListener("online", handleForeground);
+    window.addEventListener("pageshow", handleForeground);
     window.addEventListener(ACCOUNT_REFRESH_EVENT, handleAccountRefresh);
     window.addEventListener("storage", handleStorage);
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
-    const intervalId = window.setInterval(
-      refreshInBackground,
-      ACCOUNT_BACKGROUND_REFRESH_MS,
-    );
+    // Signed-out tabs still recheck on focus, reconnect and cross-tab sign-in.
+    // Session invalidation and billing deadlines are handled independently.
+    let timer;
+    const schedule = () => {
+      const wait = ACCOUNT_BACKGROUND_REFRESH_MS * (0.9 + Math.random() * 0.2);
+      timer = window.setTimeout(() => {
+        if (accountRef.current?.user || !accountRefreshSuppressedRef.current) {
+          refreshInBackground();
+        }
+        schedule();
+      }, wait);
+    };
+    schedule();
 
     return () => {
-      window.removeEventListener("focus", refreshInBackground);
-      window.removeEventListener("online", refreshInBackground);
-      window.removeEventListener("pageshow", refreshInBackground);
+      window.removeEventListener("focus", handleForeground);
+      window.removeEventListener("online", handleForeground);
+      window.removeEventListener("pageshow", handleForeground);
       window.removeEventListener(ACCOUNT_REFRESH_EVENT, handleAccountRefresh);
       window.removeEventListener("storage", handleStorage);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      window.clearInterval(intervalId);
+      window.clearTimeout(timer);
     };
   }, [clearAccount, hydrated, loadAccount]);
 
   const paidPeriodEnd = Date.parse(account?.entitlement?.current_period_end);
   const accessCutoff = Date.parse(account?.entitlement?.access_expires_at);
   const isPaid = account?.entitlement?.is_paid === true;
-  useEffect(() => {
-    if (!isPaid || !Number.isFinite(accessCutoff)) return undefined;
+  // Expiry still has its own deadline even if this tab stops background reads.
+  const subscribeToBillingClock = useCallback((notify) => {
+    if (!isPaid || !Number.isFinite(accessCutoff)) return () => {};
     const refresh = () => {
       void loadAccount({ background: true, forceRefresh: true });
     };
     const cancelExpiry = scheduleBillingBoundary(accessCutoff, () => {
-      setExpiredCutoff(accessCutoff);
+      expiredCutoff.current = accessCutoff;
+      notify();
       refresh();
     });
     const cancelPaidEnd = paidPeriodEnd > Date.now() && paidPeriodEnd < accessCutoff
@@ -534,14 +562,20 @@ export function AccountProvider({ children }) {
     };
   }, [accessCutoff, isPaid, loadAccount, paidPeriodEnd]);
 
+  const accessExpired = useSyncExternalStore(
+    subscribeToBillingClock,
+    () => isPaid && Number.isFinite(accessCutoff) &&
+      (expiredCutoff.current === accessCutoff || accessCutoff <= Date.now()),
+    () => false,
+  );
+
   const effectiveEntitlement = useMemo(() => {
     const current = account?.entitlement || null;
-    if (isPaid && Number.isFinite(accessCutoff) &&
-        (expiredCutoff === accessCutoff || accessCutoff <= Date.now())) {
+    if (accessExpired) {
       return { plan: "free", account_count: 1, status: "active", is_paid: false, source: "user" };
     }
     return current;
-  }, [account?.entitlement, accessCutoff, expiredCutoff, isPaid]);
+  }, [account?.entitlement, accessExpired]);
 
   const value = useMemo(
     () => ({

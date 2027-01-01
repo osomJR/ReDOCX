@@ -489,13 +489,11 @@ export default function TeamRealtimeProvider({ children }) {
   const notificationTimerRef = useRef(null);
   const pingTimerRef = useRef(null);
   const reconnectAttemptRef = useRef(0);
-  const closedByCleanupRef = useRef(false);
   const organizationAuthFailedRef = useRef(false);
   const accountSocketRef = useRef(null);
   const accountReconnectTimerRef = useRef(null);
   const accountPingTimerRef = useRef(null);
   const accountReconnectAttemptRef = useRef(0);
-  const accountClosedByCleanupRef = useRef(false);
   const accountAuthFailedRef = useRef(false);
   const seenRealtimeEventIdsRef = useRef(new Set());
   const pendingMessageAckTimersRef = useRef(new Map());
@@ -503,10 +501,15 @@ export default function TeamRealtimeProvider({ children }) {
   const replayRunningRef = useRef(false);
   const replayScopeRef = useRef("");
   const invitationVersionRef = useRef(0);
+  const lastTeamFrameRef = useRef(-Infinity);
+  const teamSocketHealthy = useCallback(() =>
+    socketRef.current?.readyState === WebSocket.OPEN &&
+    performance.now() - lastTeamFrameRef.current < PING_INTERVAL_MS * 2, []);
   const recordingVersionRef = useRef(0);
   const pendingCallTelemetryRef = useRef([]);
 
   const organizationId = entitlement?.organization_id || null;
+  const currentUserId = user?.id;
   const canConnectRealtime =
     authChecked &&
     !loading &&
@@ -536,18 +539,18 @@ export default function TeamRealtimeProvider({ children }) {
   const removePendingMessage = useCallback(
     (clientMessageId) => {
       const normalizedId = String(clientMessageId || "").trim();
-      if (!normalizedId || !user?.id || !organizationId) return;
+      if (!normalizedId || !currentUserId || !organizationId) return;
 
       const timer = pendingMessageAckTimersRef.current.get(normalizedId);
       if (timer) window.clearTimeout(timer);
       pendingMessageAckTimersRef.current.delete(normalizedId);
 
-      const remaining = loadRealtimeOutbox(user.id, organizationId).filter(
+      const remaining = loadRealtimeOutbox(currentUserId, organizationId).filter(
         (item) => item.clientMessageId !== normalizedId,
       );
-      saveRealtimeOutbox(user.id, organizationId, remaining);
+      saveRealtimeOutbox(currentUserId, organizationId, remaining);
     },
-    [organizationId, user?.id],
+    [organizationId, currentUserId],
   );
 
   const sendPendingMessageOverRest = useCallback(
@@ -586,11 +589,11 @@ export default function TeamRealtimeProvider({ children }) {
   );
 
   const flushDurableOutbox = useCallback(async () => {
-    if (!user?.id || !organizationId) return;
+    if (!currentUserId || !organizationId) return;
     if (outboxFlushPromiseRef.current) return outboxFlushPromiseRef.current;
 
     const request = (async () => {
-      const items = loadRealtimeOutbox(user.id, organizationId);
+      const items = loadRealtimeOutbox(currentUserId, organizationId);
       for (const item of items) {
         await sendPendingMessageOverRest(item);
       }
@@ -600,14 +603,14 @@ export default function TeamRealtimeProvider({ children }) {
 
     outboxFlushPromiseRef.current = request;
     return request;
-  }, [organizationId, sendPendingMessageOverRest, user?.id]);
+  }, [organizationId, sendPendingMessageOverRest, currentUserId]);
 
   const replayMissedMessages = useCallback(async () => {
-    if(!user?.id||!organizationId||replayRunningRef.current)return;
-    const scope=`${user.id}:${organizationId}`;
+    if(!currentUserId||!organizationId||replayRunningRef.current)return;
+    const scope=`${currentUserId}:${organizationId}`;
     replayRunningRef.current=true;
     try{
-      let cursor=readRealtimeCursor(user.id,organizationId);
+      let cursor=readRealtimeCursor(currentUserId,organizationId);
       for(let page=0;page<10;page++){
         if(replayScopeRef.current!==scope)return;
         const result=await replayOrganizationMessages(organizationId,{afterSequence:cursor,limit:200});
@@ -619,20 +622,20 @@ export default function TeamRealtimeProvider({ children }) {
           if(!validateRealtimeServerEvent(event)||!event.message?.id||!Number.isSafeInteger(sequence)||sequence<=cursor)throw new Error("Invalid replay sequence");
           if(!isDuplicateRealtimeEvent(event,seenRealtimeEventIdsRef.current)){
             dispatchTeamRealtimeEvent(event);
-            const notification=buildNotificationFromEvent(event,user.id,t);
+            const notification=buildNotificationFromEvent(event,currentUserId,t);
             if(notification)enqueueNotification(notification);
           }
           cursor=sequence;
-          advanceRealtimeCursor(user.id,organizationId,cursor);
+          advanceRealtimeCursor(currentUserId,organizationId,cursor);
         }
         if(!result?.has_more)break;
       }
     }finally{replayRunningRef.current=false;}
-  },[organizationId,t,user?.id]);
+  },[organizationId,t,currentUserId,enqueueNotification]);
 
   const replayMissedCalls = useCallback(async () => {
-    if (!user?.id || !organizationId) return;
-    let cursor = readMissedCallCursor(user.id, organizationId);
+    if (!currentUserId || !organizationId) return;
+    let cursor = readMissedCallCursor(currentUserId, organizationId);
 
     for (let page = 0; page < 10; page += 1) {
       const result = await replayOrganizationMissedCalls(organizationId, {
@@ -645,13 +648,13 @@ export default function TeamRealtimeProvider({ children }) {
         if (!validateRealtimeServerEvent(event) || !event.call?.id) continue;
         cursor = Math.max(cursor, Number(event.call.id));
         dispatchTeamRealtimeEvent(event);
-        const notification = buildNotificationFromEvent(event, user.id, t);
+        const notification = buildNotificationFromEvent(event, currentUserId, t);
         if (notification) enqueueNotification(notification);
       }
-      advanceMissedCallCursor(user.id, organizationId, cursor);
+      advanceMissedCallCursor(currentUserId, organizationId, cursor);
       if (!result?.has_more) break;
     }
-  }, [organizationId, t, user?.id]);
+  }, [organizationId, t, currentUserId, enqueueNotification]);
 
   useEffect(() => {
     if (!canConnectRealtime) return;
@@ -663,12 +666,14 @@ export default function TeamRealtimeProvider({ children }) {
       if (Array.isArray(saved)) seen = new Set(saved.slice(-300));
     } catch {}
     let running = false;
+    let lastNoticeRead = -Infinity;
     const reload = async () => {
-      if (running || document.visibilityState !== "visible" || controller.signal.aborted) return;
+      if (running || document.visibilityState !== "visible" || navigator.onLine === false || controller.signal.aborted) return;
       running = true;
       const version = invitationVersionRef.current;
       try {
         const result = await getTeamCallNotifications(organizationId, { signal: controller.signal });
+        lastNoticeRead = performance.now();
         if (controller.signal.aborted) return;
         if (version === invitationVersionRef.current) {
           const invites = (result.invitations || []).filter(item =>
@@ -701,14 +706,21 @@ export default function TeamRealtimeProvider({ children }) {
         seen = new Set([...seen].slice(-300));
         try { localStorage.setItem(storageKey, JSON.stringify([...seen])); } catch {}
       } catch {
+        lastNoticeRead = -Infinity;
         // The next focus, socket reconnect or interval recovers the current invitations.
       } finally {
         running = false;
       }
     };
     void reload();
-    const interval = window.setInterval(reload, 10000);
+    // Keep the existing fallback cadence when no recent authenticated frame
+    // has arrived. Focus, reconnect and explicit refreshes bypass this timer.
+    const interval = window.setInterval(() => {
+      if (teamSocketHealthy() && performance.now() - lastNoticeRead < 18000) return;
+      void reload();
+    }, 10000);
     window.addEventListener("focus", reload);
+    window.addEventListener("online", reload);
     window.addEventListener("redocx:refresh-call-notices", reload);
     document.addEventListener("visibilitychange", reload);
     return () => {
@@ -716,11 +728,12 @@ export default function TeamRealtimeProvider({ children }) {
       window.clearInterval(interval);
       document.removeEventListener("visibilitychange", reload);
       window.removeEventListener("focus", reload);
+      window.removeEventListener("online", reload);
       window.removeEventListener("redocx:refresh-call-notices", reload);
       setIncomingCall(null);
       setNotifications(current => current.filter(n => n.kind !== "schedule"));
     };
-  }, [canConnectRealtime, enqueueNotification, language, organizationId, user?.id]);
+  }, [canConnectRealtime, enqueueNotification, language, organizationId, user?.id, teamSocketHealthy]);
 
   useEffect(()=>{
     clearOtherRealtimeOutboxes(user?.id);
@@ -731,10 +744,27 @@ export default function TeamRealtimeProvider({ children }) {
   useEffect(()=>{
     if(!canConnectRealtime)return;
     replayScopeRef.current=`${user.id}:${organizationId}`;
-    const retry=()=>{if(document.visibilityState==="visible"){void replayMissedMessages().catch(()=>{});void flushDurableOutbox();}};
-    const interval=window.setInterval(retry,15000);window.addEventListener("focus",retry);
-    return()=>{replayScopeRef.current="";window.clearInterval(interval);window.removeEventListener("focus",retry);};
-  },[canConnectRealtime,organizationId,user?.id,replayMissedMessages,flushDurableOutbox]);
+    let lastReplay = -Infinity;
+    const retry = (force = false) => {
+      if (document.visibilityState !== "visible" || navigator.onLine === false) return;
+      // Outgoing messages retain the old retry cadence, even on a healthy socket.
+      void flushDurableOutbox();
+      const now = performance.now();
+      if (!force && teamSocketHealthy() && now - lastReplay < 55000) return;
+      lastReplay = now;
+      void replayMissedMessages().catch(() => { lastReplay = -Infinity; });
+    };
+    const resume = () => retry(true);
+    const interval = window.setInterval(() => retry(),15000);
+    window.addEventListener("focus",resume);
+    window.addEventListener("online",resume);
+    return () => {
+      replayScopeRef.current="";
+      window.clearInterval(interval);
+      window.removeEventListener("focus",resume);
+      window.removeEventListener("online",resume);
+    };
+  },[canConnectRealtime,organizationId,user?.id,replayMissedMessages,flushDurableOutbox,teamSocketHealthy]);
 
   useEffect(() => {
     if (!callError) return undefined;
@@ -838,7 +868,7 @@ export default function TeamRealtimeProvider({ children }) {
       return undefined;
     }
 
-    accountClosedByCleanupRef.current = false;
+    let accountClosed = false;
     accountAuthFailedRef.current = false;
 
     function clearAccountTimers() {
@@ -854,7 +884,7 @@ export default function TeamRealtimeProvider({ children }) {
     }
 
     function scheduleAccountReconnect() {
-      if (accountClosedByCleanupRef.current) return;
+      if (accountClosed) return;
 
       const attempt = accountReconnectAttemptRef.current + 1;
       accountReconnectAttemptRef.current = attempt;
@@ -876,12 +906,13 @@ export default function TeamRealtimeProvider({ children }) {
         const socketUrl = getAccountRealtimeWebSocketUrl();
         const token = await getAccountRealtimeWebSocketAuthToken();
 
-        if (accountClosedByCleanupRef.current) return;
+        if (accountClosed) return;
 
         const socket = new WebSocket(socketUrl);
         accountSocketRef.current = socket;
 
         socket.onopen = () => {
+          if (accountClosed || accountSocketRef.current !== socket) return;
           socket.send(JSON.stringify(withRealtimeContract({ type: "auth", token })));
 
           accountPingTimerRef.current = window.setInterval(() => {
@@ -903,6 +934,7 @@ export default function TeamRealtimeProvider({ children }) {
           if (!event || typeof event !== "object") return;
           if (!validateRealtimeServerEvent(event)) return;
 
+          if (accountSocketRef.current !== socket) return;
           if (event.type === "reauth.required") {
             void getAccountRealtimeWebSocketAuthToken({ forceRefresh: true })
               .then((refreshedToken) => {
@@ -965,9 +997,9 @@ export default function TeamRealtimeProvider({ children }) {
         };
 
         socket.onclose = (event) => {
-          if (accountSocketRef.current === socket) {
-            accountSocketRef.current = null;
-          }
+          if (accountSocketRef.current !== socket) return;
+          accountSocketRef.current = null;
+          dispatchTeamInvitationRealtimeEvent({type:"account.realtime.disconnected"});
 
           if (accountPingTimerRef.current) {
             window.clearInterval(accountPingTimerRef.current);
@@ -991,10 +1023,11 @@ export default function TeamRealtimeProvider({ children }) {
     }, REALTIME_CONNECT_DELAY_MS);
 
     return () => {
-      accountClosedByCleanupRef.current = true;
+      accountClosed = true;
       clearAccountTimers();
 
       if (accountSocketRef.current) {
+        dispatchTeamInvitationRealtimeEvent({type:"account.realtime.disconnected"});
         accountSocketRef.current.close(
           1000,
           "Account realtime provider unmounted",
@@ -1018,7 +1051,8 @@ export default function TeamRealtimeProvider({ children }) {
       return undefined;
     }
 
-    closedByCleanupRef.current = false;
+    const ackTimers = pendingMessageAckTimersRef.current;
+    let teamClosed = false;
     organizationAuthFailedRef.current = false;
 
     function clearTimers() {
@@ -1034,7 +1068,7 @@ export default function TeamRealtimeProvider({ children }) {
     }
 
     function scheduleReconnect() {
-      if (closedByCleanupRef.current) return;
+      if (teamClosed) return;
 
       const attempt = reconnectAttemptRef.current + 1;
       reconnectAttemptRef.current = attempt;
@@ -1057,12 +1091,14 @@ export default function TeamRealtimeProvider({ children }) {
         const socketUrl = getOrganizationRealtimeWebSocketUrl(organizationId);
         const token = await getOrganizationRealtimeWebSocketAuthToken();
 
-        if (closedByCleanupRef.current) return;
+        if (teamClosed) return;
 
         const socket = new WebSocket(socketUrl);
         socketRef.current = socket;
+        lastTeamFrameRef.current = -Infinity;
 
         socket.onopen = () => {
+          if (teamClosed || socketRef.current !== socket) return;
           socket.send(JSON.stringify(withRealtimeContract({ type: "auth", token })));
 
           pingTimerRef.current = window.setInterval(() => {
@@ -1084,6 +1120,8 @@ export default function TeamRealtimeProvider({ children }) {
           if (!event || typeof event !== "object") return;
           if (!validateRealtimeServerEvent(event)) return;
 
+          if (socketRef.current !== socket) return;
+          lastTeamFrameRef.current = performance.now();
           if (event.type === "reauth.required") {
             void getOrganizationRealtimeWebSocketAuthToken({ forceRefresh: true })
               .then((refreshedToken) => {
@@ -1308,9 +1346,8 @@ export default function TeamRealtimeProvider({ children }) {
         };
 
         socket.onclose = (event) => {
-          if (socketRef.current === socket) {
-            socketRef.current = null;
-          }
+          if (socketRef.current !== socket) return;
+          socketRef.current = null;
 
           if (pingTimerRef.current) {
             window.clearInterval(pingTimerRef.current);
@@ -1324,11 +1361,12 @@ export default function TeamRealtimeProvider({ children }) {
           }
 
           setConnectionState(
-            closedByCleanupRef.current ? "closed" : "reconnecting",
+            teamClosed ? "closed" : "reconnecting",
           );
           scheduleReconnect();
         };
       } catch {
+        if (teamClosed) return;
         setConnectionState("reconnecting");
         scheduleReconnect();
       }
@@ -1339,23 +1377,24 @@ export default function TeamRealtimeProvider({ children }) {
     }, REALTIME_CONNECT_DELAY_MS);
 
     return () => {
-      closedByCleanupRef.current = true;
+      teamClosed = true;
       clearTimers();
 
       if (socketRef.current) {
         socketRef.current.close(1000, "Provider unmounted");
         socketRef.current = null;
       }
-      for (const timer of pendingMessageAckTimersRef.current.values()) {
+      for (const timer of ackTimers.values()) {
         window.clearTimeout(timer);
       }
-      pendingMessageAckTimersRef.current.clear();
+      ackTimers.clear();
 
       setConnectionState("closed");
     };
   }, [
     canConnectRealtime,
     connectionKey,
+    enqueueNotification,
     flushDurableOutbox,
     organizationId,
     reloadAccount,
@@ -1395,11 +1434,11 @@ export default function TeamRealtimeProvider({ children }) {
         queuedAt: Date.now(),
       };
 
-      if (user?.id && organizationId) {
-        const existing = loadRealtimeOutbox(user.id, organizationId).filter(
+      if (currentUserId && organizationId) {
+        const existing = loadRealtimeOutbox(currentUserId, organizationId).filter(
           (queued) => queued.clientMessageId !== resolvedClientMessageId,
         );
-        saveRealtimeOutbox(user.id, organizationId, [...existing, item]);
+        saveRealtimeOutbox(currentUserId, organizationId, [...existing, item]);
       }
 
       const socket = socketRef.current;
@@ -1429,7 +1468,7 @@ export default function TeamRealtimeProvider({ children }) {
 
       return resolvedClientMessageId;
     },
-    [organizationId, sendPendingMessageOverRest, user?.id],
+    [organizationId, sendPendingMessageOverRest, currentUserId],
   );
 
   const commitActiveCall = useCallback((callPayload) => {

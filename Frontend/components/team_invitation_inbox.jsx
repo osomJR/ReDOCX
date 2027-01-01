@@ -25,10 +25,53 @@ function Inbox({userId}){
   useEffect(()=>{
     alive.current=true;
     try{window.sessionStorage.removeItem(`redocx:team-invitations:v1:${userId}`);}catch{}
-    const hint=()=>{if(document.visibilityState==="visible")void refresh();};
-    void refresh();const timer=window.setInterval(hint,15000);
-    window.addEventListener("focus",hint);document.addEventListener("visibilitychange",hint);window.addEventListener("team-invitation-realtime-event",hint);
-    return()=>{alive.current=false;generation.current++;controller.current?.abort();window.clearInterval(timer);window.removeEventListener("focus",hint);document.removeEventListener("visibilitychange",hint);window.removeEventListener("team-invitation-realtime-event",hint);};
+    // Healthy account sockets carry invitation events. Keep the short fallback
+    // when unavailable and a slower reconciliation poll when connected.
+    let pollTimer, hintTimer, connected=false;
+    const invalidate = () => { generation.current++; };
+    function visible() {
+      return document.visibilityState==="visible" && navigator.onLine!==false;
+    }
+    function schedule() {
+      window.clearTimeout(pollTimer);
+      const delay=(connected ? 120000 : 15000)*(0.9+Math.random()*0.2);
+      pollTimer=window.setTimeout(()=>{
+        if(visible()) void refresh();
+        schedule();
+      },delay);
+    }
+    function hint(event) {
+      if (event?.type==="team-invitation-realtime-event") {
+        if (event.detail?.type==="account.realtime.connected") connected=true;
+        if (event.detail?.type==="account.realtime.disconnected") connected=false;
+      }
+      schedule();
+      if (!visible()) return;
+      // One refresh per burst, including the last event while a read is in flight.
+      if (hintTimer!==undefined) return;
+      hintTimer=window.setTimeout(()=>{
+        hintTimer=undefined;
+        if(visible()) void refresh();
+      },150);
+    }
+    // Schedule the initial read through the same coalescer as foreground events.
+    hint();
+    window.addEventListener("focus",hint);
+    window.addEventListener("online",hint);
+    document.addEventListener("visibilitychange",hint);
+    window.addEventListener("team-invitation-realtime-event",hint);
+    return()=>{
+      alive.current=false;
+      // A late response is ignored even if the user has already remounted.
+      invalidate();
+      controller.current?.abort();
+      window.clearTimeout(pollTimer);
+      window.clearTimeout(hintTimer);
+      window.removeEventListener("focus",hint);
+      window.removeEventListener("online",hint);
+      document.removeEventListener("visibilitychange",hint);
+      window.removeEventListener("team-invitation-realtime-event",hint);
+    };
   },[refresh,userId]);
   const invitation=items[0];
   const receiptKey=invitation?`${invitation.invitation_id}:${invitation.invited_at}`:"";
